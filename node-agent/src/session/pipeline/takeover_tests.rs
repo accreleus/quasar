@@ -997,9 +997,7 @@ fn a_queued_codec_switch_reaches_the_reliable_lane_after_running() {
     let report = |running| {
         let seen = Mutex::new(Vec::new());
         crate::session::runner::report_switches(&host.transports, running, &|e| {
-            if !matches!(e, SessionEvent::MediaClient { .. }) {
-                seen.lock().unwrap().push(e)
-            }
+            seen.lock().unwrap().push(e)
         });
         seen.into_inner().unwrap()
     };

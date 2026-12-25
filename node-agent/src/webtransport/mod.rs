@@ -455,19 +455,41 @@ struct Entry {
     /// Kept for a token's lifetime after the session ends, so a late `hello` reads
     /// `session_ended` rather than `session_not_ready`.
     ended_at: Option<SystemTime>,
-    /// Token hashes of the connections whose `hello` was accepted and that have not ended,
-    /// oldest first (agent-api.md §media_client).
-    clients: Vec<String>,
-    /// `media_client` reports the runner has yet to take, in order: (token hash, attached).
-    /// No hash: the session has no client.
-    client_reports: Vec<(Option<String>, bool)>,
+    /// The token hash of the last connection whose `hello` was accepted, until it ends. A
+    /// connection it displaced is never the client again (agent-api.md §media_client).
+    client: Option<String>,
 }
+
+/// One `media_client` (agent-api.md §media_client). No hash: the session has no client.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClientReport {
+    pub(crate) session_id: String,
+    pub(crate) token_hash: Option<String>,
+    pub(crate) attached: bool,
+}
+
+impl ClientReport {
+    /// Where a session stands: its client, or that it has none.
+    pub(crate) fn standing(session_id: &str, client: Option<String>) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            attached: client.is_some(),
+            token_hash: client,
+        }
+    }
+}
+
+type ClientReports = tokio::sync::mpsc::UnboundedSender<ClientReport>;
 
 /// The WebTransport sessions this agent holds: their unredeemed token hashes and, once
 /// the encode chain exists, their video.
 #[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<String, Entry>>,
+    /// The current control-plane connection's queue, `None` when it takes no `media_client`.
+    /// Lock order: `sessions`, then this; sent to only under `sessions`, so the queue has the
+    /// order the clients came and went in.
+    reports: Mutex<Option<ClientReports>>,
 }
 
 /// Why a `hello` was refused: its `error.code`, and the close code that follows.
@@ -552,6 +574,27 @@ impl Registry {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The caller holds `sessions`. Never blocks: a queue nobody reads any more takes nothing.
+    fn report(&self, report: ClientReport) {
+        let reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reports) = &*reports {
+            let _ = reports.send(report);
+        }
+    }
+
+    /// A new control-plane connection takes the reports from here on: returns where every live
+    /// session stands. One step under the lock, so `reports` gets exactly what the snapshot
+    /// does not cover, and nothing queued for the last connection reaches this one.
+    pub(crate) fn report_to(&self, reports: Option<ClientReports>) -> Vec<ClientReport> {
+        let sessions = self.lock();
+        *self.reports.lock().unwrap_or_else(|e| e.into_inner()) = reports;
+        sessions
+            .iter()
+            .filter(|(_, entry)| entry.ended_at.is_none())
+            .map(|(id, entry)| ClientReport::standing(id, entry.client.clone()))
+            .collect()
+    }
+
     /// `session_assign` with `transport: "webtransport"`: the session and its first token.
     pub fn assign(&self, session_id: &str, hash: &str, expires_at: SystemTime) {
         let mut sessions = self.lock();
@@ -567,10 +610,10 @@ impl Registry {
                     hash: hash.to_ascii_lowercase(),
                     expires_at,
                 }],
-                client_reports: vec![(None, false)],
                 ..Entry::default()
             },
         );
+        self.report(ClientReport::standing(session_id, None));
     }
 
     /// `session_transport_token`: false for a session this agent does not hold.
@@ -867,39 +910,43 @@ impl Registry {
         entry.tokens.remove(index);
         // Under the lock that ordered the attach: a takeover's report follows the one it
         // displaced.
-        entry.clients.push(hash.clone());
-        entry.client_reports.push((Some(hash), true));
+        entry.client = Some(hash.clone());
+        self.report(ClientReport::standing(&hello.session_id, Some(hash)));
         Ok((media, attached))
     }
 
-    /// The connection that redeemed `token` ended: the one `detached` its `attached` is owed.
-    /// Nothing for a session that ended, which owes none.
-    fn client_left(&self, session_id: &str, token: &str) {
-        let hash = token_hash(token);
-        if let Some(entry) = self.lock().get_mut(session_id) {
-            if let Some(at) = entry.clients.iter().position(|h| *h == hash) {
-                entry.clients.remove(at);
-                entry.client_reports.push((Some(hash), false));
-            }
-        }
-    }
-
-    /// The session's `media_client` reports since the last call, in order.
-    pub(crate) fn take_client_reports(&self, session_id: &str) -> Vec<(Option<String>, bool)> {
-        self.lock()
+    /// A connection whose `hello` was accepted ended: the one `detached` its `attached` is
+    /// owed. Nothing for a session that ended, which owes none.
+    fn client_left(&self, session_id: &str, hash: &str) {
+        let mut sessions = self.lock();
+        let Some(entry) = sessions
             .get_mut(session_id)
-            .map(|entry| std::mem::take(&mut entry.client_reports))
-            .unwrap_or_default()
+            .filter(|e| e.ended_at.is_none())
+        else {
+            return;
+        };
+        if entry.client.as_deref() == Some(hash) {
+            entry.client = None;
+        }
+        self.report(ClientReport {
+            session_id: session_id.to_string(),
+            token_hash: Some(hash.to_string()),
+            attached: false,
+        });
     }
+}
 
-    /// Every live session with the token hash of its client, `None` for no client: what a
-    /// new control-plane connection is told. The last `hello` accepted is the client.
-    pub(crate) fn client_snapshot(&self) -> Vec<(String, Option<String>)> {
-        self.lock()
-            .iter()
-            .filter(|(_, entry)| entry.ended_at.is_none())
-            .map(|(id, entry)| (id.clone(), entry.clients.last().cloned()))
-            .collect()
+/// An accepted `hello`'s connection: its end is reported on drop, so a panic or an aborted
+/// task reports it too.
+struct AcceptedClient<'a> {
+    registry: &'a Registry,
+    session_id: &'a str,
+    hash: String,
+}
+
+impl Drop for AcceptedClient<'_> {
+    fn drop(&mut self) {
+        self.registry.client_left(self.session_id, &self.hash);
     }
 }
 
@@ -907,8 +954,7 @@ impl Registry {
 /// staged are returned, to be ended outside the lock.
 fn end_entry(entry: &mut Entry) -> [Option<Arc<Media>>; 2] {
     entry.tokens.clear();
-    entry.clients.clear();
-    entry.client_reports.clear();
+    entry.client = None;
     entry.ended_at.get_or_insert_with(SystemTime::now);
     entry.adopting = false;
     [entry.media.take(), entry.staged.take()]
@@ -1069,12 +1115,6 @@ impl Tap {
     /// injects and releases through.
     pub(crate) fn media(&self) -> &Arc<Media> {
         &self.media
-    }
-
-    /// The session's `media_client` reports since the last call. They are the registry's,
-    /// not this tap's: a rebuild's new tap takes what the old one's clients left behind.
-    pub(crate) fn take_client_reports(&self) -> Vec<(Option<String>, bool)> {
-        self.registry.take_client_reports(&self.session_id)
     }
 }
 
@@ -2267,6 +2307,11 @@ async fn authenticate(
             return;
         }
     };
+    let accepted = AcceptedClient {
+        registry,
+        session_id: &hello.session_id,
+        hash: token_hash(&hello.token),
+    };
     // #1294: the takeover displaces a loop that still owns the encoder, here rather than
     // under the registry lock `redeem` holds (the reset writes the encoder, and a rung
     // restore restarts its session), and before this client's `hello_ack` lets it feed.
@@ -2298,7 +2343,8 @@ async fn authenticate(
         Ok(Ok(()))
     ) {
         media.detach(client.id);
-        registry.client_left(&hello.session_id, &hello.token);
+        // Before the close, which waits on the peer.
+        drop(accepted);
         close_session(session, CLOSE_PROTOCOL, b"control stream stalled").await;
         return;
     }
@@ -2315,7 +2361,6 @@ async fn authenticate(
         governor,
     )
     .await;
-    registry.client_left(&hello.session_id, &hello.token);
 }
 
 fn quic_path(session: &Session) -> congestion::QuicPath {

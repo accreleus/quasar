@@ -42,6 +42,7 @@ use crate::session::signaling::SignalMsg;
 use crate::session::vulkan_fault::{self, GpuGlobalFaultDetector};
 use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
 use crate::vram::{VramCache, VramTarget};
+use crate::webtransport::ClientReport;
 
 const CRITICAL_EVENT_CAPACITY: usize = 256;
 const DIAGNOSTIC_EVENT_CAPACITY: usize = 128;
@@ -2361,14 +2362,11 @@ async fn connect_and_run(
     sessions.mgr.policy_agent = Some(policy);
     // #1771: the snapshots go out after `capacity`, the handshake's next message.
     let mut lifecycle_resend = sessions.mgr.lifecycle_connected(lifecycle_v1);
-    lifecycle_resend.extend(
-        sessions.mgr.media_clients_connected(
-            media_v1,
-            crate::webtransport::registry()
-                .map(|registry| registry.client_snapshot())
-                .unwrap_or_default(),
-        ),
-    );
+    let (clients, client_rx) = sessions
+        .mgr
+        .media_clients_connected(media_v1, crate::webtransport::registry().as_deref());
+    lifecycle_resend.extend(clients);
+    let mut client_rx = Some(client_rx);
     health.set_connected(true);
     // #128: the control plane is back, so the sessions held across the outage are
     // safe. Disarmed HERE rather than at the top of the reconnect loop: doing it
@@ -3019,6 +3017,14 @@ async fn connect_and_run(
                 info!("compat tools changed; re-sending capacity");
                 send_fresh_capacity(&mut tx, &mut *mgr).await?;
             }
+            report = recv_or_disabled_unbounded(&mut client_rx) => {
+                // Closed from the start when the control plane did not echo `media_client_v1`.
+                let Some(report) = report else {
+                    client_rx = None;
+                    continue;
+                };
+                send(&mut tx, &media_client(report)).await?;
+            }
             changed = recv_or_disabled(&mut console_access_rx) => {
                 if changed.is_none() {
                     console_access_rx = None;
@@ -3427,8 +3433,12 @@ struct SessionManager {
     hold_owner: u64,
     /// This connection's control plane echoed `session_lifecycle_v1` (#1763).
     lifecycle_v1: bool,
-    /// This connection's control plane echoed `media_client_v1` (amendment 121).
-    media_client_v1: bool,
+    /// This connection's `media_client` queue, when its control plane echoed
+    /// `media_client_v1` (amendment 121). The WebTransport registry sends to the same one.
+    client_reports: Option<mpsc::UnboundedSender<ClientReport>>,
+    /// Sessions assigned WebTransport that this agent cannot serve, so no registry entry
+    /// speaks for them. May name sessions that ended, until `prune_unserved`.
+    wt_unserved: HashSet<String>,
     /// `QUASAR_HOTLOAD_CROSS_TRANSPORT` (#1214): default off. When false, step (d) is
     /// unreachable even if a cross-transport adoption arrives.
     hotload_cross_transport: bool,
@@ -3996,6 +4006,19 @@ fn decline(owner: u64, id: &str, h: &mut RunningHandle) {
     });
 }
 
+fn media_client(report: ClientReport) -> AgentMsg {
+    AgentMsg::MediaClient {
+        session_id: report.session_id,
+        transport: "webtransport",
+        state: if report.attached {
+            "attached"
+        } else {
+            "detached"
+        },
+        token_hash: report.token_hash,
+    }
+}
+
 /// End `session_id`'s WebTransport registration, if it has one (idempotent).
 fn end_webtransport(session_id: &str) {
     if let Some(registry) = crate::webtransport::registry() {
@@ -4175,7 +4198,8 @@ impl SessionManager {
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
             lifecycle_v1: false,
-            media_client_v1: false,
+            client_reports: None,
+            wt_unserved: HashSet::new(),
             hotload_cross_transport: crate::session::settings::hotload_cross_transport(),
             #[cfg(test)]
             on_adopt_relabel: None,
@@ -4599,37 +4623,35 @@ impl SessionManager {
         }
     }
 
-    /// `media_client`, for a control plane that echoed the capability.
-    fn media_client_msg(
-        &self,
-        session_id: &str,
-        token_hash: Option<String>,
-        attached: bool,
-    ) -> Option<AgentMsg> {
-        self.media_client_v1.then(|| AgentMsg::MediaClient {
-            session_id: session_id.to_string(),
-            transport: "webtransport",
-            state: if attached { "attached" } else { "detached" },
-            token_hash,
-        })
-    }
-
-    /// A new connection: whether it takes `media_client`, and one for each of `sessions` (the
-    /// registry's snapshot), with its client or without. The control plane knows nothing of a
-    /// session on a new connection until then (agent-api.md §media_client).
+    /// A new connection: one `media_client` for each live WebTransport session, those this
+    /// agent cannot serve included, and the queue of what happens to them after. Both empty
+    /// when the control plane did not echo the capability. The control plane knows nothing of
+    /// a session on a new connection until then (agent-api.md §media_client).
     fn media_clients_connected(
         &mut self,
         echoed: bool,
-        sessions: Vec<(String, Option<String>)>,
-    ) -> Vec<AgentMsg> {
-        self.media_client_v1 = echoed;
-        sessions
-            .into_iter()
-            .filter_map(|(id, hash)| {
-                let attached = hash.is_some();
-                self.media_client_msg(&id, hash, attached)
-            })
-            .collect()
+        registry: Option<&crate::webtransport::Registry>,
+    ) -> (Vec<AgentMsg>, mpsc::UnboundedReceiver<ClientReport>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.client_reports = echoed.then_some(tx);
+        let mut standing = registry
+            .map(|r| r.report_to(self.client_reports.clone()))
+            .unwrap_or_default();
+        self.prune_unserved();
+        standing.extend(
+            self.wt_unserved
+                .iter()
+                .map(|id| ClientReport::standing(id, None)),
+        );
+        if !echoed {
+            standing.clear();
+        }
+        (standing.into_iter().map(media_client).collect(), rx)
+    }
+
+    fn prune_unserved(&mut self) {
+        self.wt_unserved
+            .retain(|id| self.pending.contains_key(id) || self.running.contains_key(id));
     }
 
     /// A new connection: whether it takes snapshots, and for each live session its last swap
@@ -5048,11 +5070,19 @@ impl SessionManager {
                             cfg.pyrowave = pyrowave;
                         }
                         // The session is sound; its client falls back to WebRTC (agent-api.md).
-                        _ => warn!(
-                            token = "webtransport-assign-unserved",
-                            "session {session_id}: assigned WebTransport, which this agent \
+                        _ => {
+                            warn!(
+                                token = "webtransport-assign-unserved",
+                                "session {session_id}: assigned WebTransport, which this agent \
                              cannot serve now; its client falls back to WebRTC"
-                        ),
+                            );
+                            // Queued, so it goes out after this assign's ack.
+                            if let Some(reports) = &self.client_reports {
+                                let _ = reports.send(ClientReport::standing(&session_id, None));
+                            }
+                            self.prune_unserved();
+                            self.wt_unserved.insert(session_id.clone());
+                        }
                     }
                 }
                 self.pending.insert(
@@ -6671,19 +6701,6 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
-        // No session report: it must never take the one parked-report slot below.
-        let event = match event {
-            SessionEvent::MediaClient {
-                token_hash,
-                attached,
-            } => {
-                return self
-                    .media_client_msg(session_id, token_hash, attached)
-                    .into_iter()
-                    .collect();
-            }
-            other => other,
-        };
         if let Some(h) = self.running.get_mut(session_id) {
             if h.proof_blocked() {
                 h.parked_report = Some(event);
@@ -6802,7 +6819,6 @@ impl SessionManager {
             | SessionEvent::LaunchState(_)
             | SessionEvent::Revealed(_)
             | SessionEvent::Budgets { .. } => Vec::new(),
-            SessionEvent::MediaClient { .. } => unreachable!("handled in relay"),
             swap @ (SessionEvent::Swapping
             | SessionEvent::SwapDone
             | SessionEvent::SwapRolledBack(_)) => {
@@ -7293,7 +7309,6 @@ impl SessionManager {
             | SessionEvent::LaunchState(_)
             | SessionEvent::Revealed(_)
             | SessionEvent::Budgets { .. } => unreachable!("snapshot-only events end in relay"),
-            SessionEvent::MediaClient { .. } => unreachable!("handled in relay"),
         };
         AgentMsg::SessionState {
             session_id: session_id.to_string(),
@@ -15779,24 +15794,67 @@ mod tests {
         assert_eq!(register["media_client_v1"], true);
     }
 
+    fn wt_assign_msg(session_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "session_assign", "id": format!("assign-{session_id}"),
+            "session_id": session_id, "gpu_index": 0,
+            "stream": {"width": 1920, "height": 1080, "fps": 60,
+                "bitrate_kbps": 15000, "h264_profile": "constrained-baseline"},
+            "transport": "webtransport", "wt_token_hash": "00",
+            "wt_token_expires_at": "2099-01-01T00:00:00Z"
+        })
+    }
+
     /// Amendment 121: `media_client` goes only to a control plane that echoed
-    /// `media_client_v1`, as its own message and never as a session report.
+    /// `media_client_v1`, whether the registry reports or an assign it cannot serve.
     #[test]
     fn media_client_is_sent_only_after_the_capability_echo() {
-        let (mut mgr, _warm) = warm_manager();
-        let report = |attached| SessionEvent::MediaClient {
-            token_hash: Some("ab".into()),
-            attached,
-        };
-        assert!(mgr.media_clients_connected(false, Vec::new()).is_empty());
-        assert!(mgr.relay("p0", report(true)).is_empty());
-        mgr.media_clients_connected(true, Vec::new());
-        let wire = |state: &str| {
-            serde_json::json!({"type": "media_client", "session_id": "p0",
-                "transport": "webtransport", "state": state, "token_hash": "ab"})
-        };
-        assert_eq!(as_wire(mgr.relay("p0", report(true))), [wire("attached")]);
-        assert_eq!(as_wire(mgr.relay("p0", report(false))), [wire("detached")]);
+        let (mut mgr, warm) = warm_manager();
+        mgr.gpu_inventory = vec![gpu(0, "software", None)];
+        let registry = crate::webtransport::Registry::default();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("before", "00", later);
+        let (sent, mut queue) = mgr.media_clients_connected(false, Some(&registry));
+        assert!(sent.is_empty());
+        registry.assign("after", "01", later);
+        assert!(acked(mgr.handle_control(
+            serde_json::from_value(wt_assign_msg("unserved")).unwrap(),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        )));
+        assert_eq!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    /// Amendment 121, case 1: a WebTransport session this agent cannot serve (no listener
+    /// runs in this process) is reported once at its assign and once per registration, as
+    /// having no client, until it ends.
+    #[test]
+    fn an_unserved_webtransport_session_is_reported_clientless() {
+        let (mut mgr, warm) = warm_manager();
+        mgr.gpu_inventory = vec![gpu(0, "software", None)];
+        let (_, mut queue) = mgr.media_clients_connected(true, None);
+        assert!(acked(mgr.handle_control(
+            serde_json::from_value(wt_assign_msg("s1")).unwrap(),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        )));
+        assert_eq!(queue.try_recv(), Ok(ClientReport::standing("s1", None)));
+        assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        let (sent, _queue) = mgr.media_clients_connected(true, None);
+        assert_eq!(
+            as_wire(sent),
+            [
+                serde_json::json!({"type": "media_client", "session_id": "s1",
+                "transport": "webtransport", "state": "detached"})
+            ]
+        );
+        mgr.pending.clear();
+        let (sent, _queue) = mgr.media_clients_connected(true, None);
+        assert!(sent.is_empty(), "an ended session: {sent:?}");
     }
 
     /// Amendment 121: after a registration every live WebTransport session is reported once,
@@ -15818,10 +15876,8 @@ mod tests {
         registry.probe_hello("ended", "t3").unwrap();
         registry.end("ended");
 
-        assert!(mgr
-            .media_clients_connected(false, registry.client_snapshot())
-            .is_empty());
-        let mut sent = as_wire(mgr.media_clients_connected(true, registry.client_snapshot()));
+        let (sent, _queue) = mgr.media_clients_connected(true, Some(&registry));
+        let mut sent = as_wire(sent);
         sent.sort_by_key(|m| m["session_id"].as_str().map(str::to_string));
         assert_eq!(
             sent,
@@ -15831,6 +15887,126 @@ mod tests {
                 serde_json::json!({"type": "media_client", "session_id": "without",
                     "transport": "webtransport", "state": "detached"}),
             ]
+        );
+    }
+
+    /// Amendment 121 on the socket: the snapshot follows `capacity`, a `hello` accepted later
+    /// reaches the control plane from the registry alone, and an assign's clientless report
+    /// follows its ack with no `session_start` and so no runner.
+    #[test]
+    fn media_clients_reach_the_control_plane_with_no_runner() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let _registry = TestRegistry;
+        let hash = crate::webtransport::Registry::token_hash_for_test;
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let later = SystemTime::now() + Duration::from_secs(600);
+        registry.assign("s0", &hash("t1"), later);
+        assert!(registry.add_token("s0", &hash("t2"), later));
+        assert!(registry.set_ready_synthetic("s0").is_some());
+        registry.probe_hello("s0", "t1").unwrap();
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let actor = dir.path().join("actor.sock");
+        let _actor = std::os::unix::net::UnixListener::bind(&actor).unwrap();
+        let release_mgr = ReleaseManager::owned(&actor);
+        let cp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let secret = dir.path().join("secret");
+        let cfg = Config {
+            control_plane_url: format!("ws://{}", cp.local_addr().unwrap()),
+            ..test_cfg(secret.to_str().unwrap(), Some("enrollment-token"))
+        };
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Every frame up to and including the next `media_client`.
+            fn to_media_client(
+                ws: &mut tungstenite::WebSocket<std::net::TcpStream>,
+            ) -> Vec<serde_json::Value> {
+                let mut seen: Vec<serde_json::Value> = Vec::new();
+                while seen.last().is_none_or(|v| v["type"] != "media_client") {
+                    if let Message::Text(t) = ws.read().expect("the agent stays connected") {
+                        seen.push(serde_json::from_str(&t).unwrap());
+                    }
+                }
+                seen
+            }
+            let (stream, _) = cp.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000,"media_client_v1":true}"#
+                    .into(),
+            ))
+            .unwrap();
+            let _ = seen_tx.send(to_media_client(&mut ws));
+            registry.probe_hello("s0", "t2").unwrap();
+            let _ = seen_tx.send(to_media_client(&mut ws));
+            ws.send(Message::Text(wt_assign_msg("s1").to_string().into()))
+                .unwrap();
+            let _ = seen_tx.send(to_media_client(&mut ws));
+            // Dropping `ws` closes the socket, which ends the attempt.
+        });
+
+        let (mut mgr, _warm) = warm_manager();
+        mgr.gpu_inventory = vec![gpu(0, "software", None)];
+        mgr.keep_gpu_inventory = true;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _facts = crate::buildinfo::INSTALL_FACTS_TEST_LOCK.lock().await;
+            let health = HealthState::new();
+            let image_mgr = test_image_mgr();
+            let mut sessions = HostSessions::new(
+                LiveRefs::default(),
+                health.clone(),
+                String::new(),
+                image_mgr.clone(),
+                release_mgr.clone(),
+            );
+            sessions.mgr = mgr;
+            let attempt = connect_and_run(
+                &cfg,
+                &health,
+                "",
+                "test",
+                &image_mgr,
+                &release_mgr,
+                &mut sessions,
+                false,
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(90), attempt).await;
+        });
+
+        let next = || {
+            seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the fake control plane saw a media_client")
+        };
+        let attached = |token: &str| {
+            serde_json::json!({"type": "media_client", "session_id": "s0",
+                "transport": "webtransport", "state": "attached", "token_hash": hash(token)})
+        };
+        let snapshot = next();
+        assert_eq!(snapshot.last(), Some(&attached("t1")));
+        assert!(snapshot.iter().any(|v| v["type"] == "capacity"));
+        assert_eq!(next().last(), Some(&attached("t2")));
+        let assigned = next();
+        assert_eq!(
+            assigned.last(),
+            Some(
+                &serde_json::json!({"type": "media_client", "session_id": "s1",
+                    "transport": "webtransport", "state": "detached"})
+            )
+        );
+        assert!(
+            assigned
+                .iter()
+                .any(|v| v["type"] == "ack" && v["id"] == "assign-s1" && v["ok"] == true),
+            "the ack comes first: {assigned:?}"
         );
     }
 
