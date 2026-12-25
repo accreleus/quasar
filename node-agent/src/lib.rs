@@ -75,3 +75,5 @@ pub(crate) mod test_lease;
 /// sink (see `test_log.rs`).
 #[cfg(test)]
 pub(crate) mod test_log;
+#[cfg(test)]
+pub(crate) mod test_skip;

@@ -33,14 +33,16 @@ type entLaunchFixture struct {
 	openAppID           string // an 'all'-entitled app, the positive control
 	pool                *pgxpool.Pool
 	hostID, gpuIDunused string
+	store               *Store
+	handler             http.Handler // the server's mux, for a request whose context the test owns
 }
 
 func newEntLaunchFixture(t *testing.T, pool *pgxpool.Pool) entLaunchFixture {
 	t.Helper()
 	ctx := context.Background()
-	srv, authSvc, _ := newMetricsServer(t, pool)
+	srv, authSvc, store := newMetricsServer(t, pool)
 
-	f := entLaunchFixture{base: srv.URL, pool: pool}
+	f := entLaunchFixture{base: srv.URL, pool: pool, store: store, handler: srv.Config.Handler}
 	if _, err := authSvc.Register(ctx, "entuser@t.local", "entuser", "quasar-fixture-pw-08"); err != nil {
 		t.Fatalf("register user: %v", err)
 	}

@@ -1,24 +1,82 @@
 package agentws
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"strings"
 
 	"github.com/accreleus/quasar/control-plane/internal/console"
 	"github.com/accreleus/quasar/control-plane/internal/preparation"
 )
 
-// envelope is used to peek at the type field before full decode.
-type envelope struct {
-	Type string `json:"type"`
+// errAmbiguousMember marks a frame that carries one of the members it is routed on twice, or
+// under a name that differs only in case.
+var errAmbiguousMember = errors.New("duplicate or case-variant member")
+
+// exactMembers returns the top-level members of a JSON object whose name is exactly one of
+// names. A second member of that name, or one that differs only in case, is errAmbiguousMember:
+// encoding/json matches names case-insensitively and keeps the last match, so it can read a
+// frame differently from the client the frame is relayed to. JSON null has no members.
+//
+// This is stricter than the contract's "ignore unknown fields": a case variant of a routed name
+// is an unknown member there, and here it drops the whole frame.
+func exactMembers(raw []byte, names ...string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]json.RawMessage, len(names))
+	if tok != nil {
+		if tok != json.Delim('{') {
+			return nil, errors.New("not a JSON object")
+		}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, _ := keyTok.(string)
+			var val json.RawMessage
+			if err := dec.Decode(&val); err != nil {
+				return nil, err
+			}
+			for _, name := range names {
+				if !strings.EqualFold(key, name) {
+					continue
+				}
+				if _, dup := found[name]; dup || key != name {
+					return nil, errAmbiguousMember
+				}
+				found[name] = val
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the JSON value")
+	}
+	return found, nil
 }
 
+// peekType reads a frame's `type` by its exact member name (exactMembers).
 func peekType(raw []byte) (string, error) {
-	var e envelope
-	if err := json.Unmarshal(raw, &e); err != nil {
+	m, err := exactMembers(raw, "type")
+	if err != nil {
 		return "", err
 	}
-	return e.Type, nil
+	var t string
+	if v, ok := m["type"]; ok {
+		if err := json.Unmarshal(v, &t); err != nil {
+			return "", err
+		}
+	}
+	return t, nil
 }
 
 // RegisterMsg is the first message the agent sends after every connect.
@@ -32,6 +90,7 @@ type RegisterMsg struct {
 	AdoptRestreamTransportV1 bool `json:"adopt_restream_transport_v1,omitempty"`
 	CompatToolsV1            bool `json:"compat_tools_v1,omitempty"`
 	SessionLifecycleV1       bool `json:"session_lifecycle_v1,omitempty"` // #1760
+	MediaClientV1            bool `json:"media_client_v1,omitempty"`      // amendment 121
 	// IdleReapStoppingV1: read only beside SessionLifecycleV1 (amendment 123).
 	IdleReapStoppingV1   bool            `json:"idle_reap_stopping_v1,omitempty"`
 	ConfigPolicyVersions map[string]int  `json:"config_policy_versions,omitempty"`
@@ -105,6 +164,8 @@ type RegisteredMsg struct {
 	// Echo of register.idle_reap_stopping_v1: the store keeps the never-connected
 	// reap's `failed` on a stopping row (session.keepsNeverConnectedFailure).
 	IdleReapStoppingV1 bool `json:"idle_reap_stopping_v1,omitempty"`
+	// Echo of register.media_client_v1 (amendment 121).
+	MediaClientV1 bool `json:"media_client_v1,omitempty"`
 }
 
 type ConfigPolicyStateMsg struct {

@@ -69,6 +69,7 @@ jobs:
       rust: ${{ steps.areas.outputs.rust }}
       site: ${{ steps.areas.outputs.site }}
       deploy: ${{ steps.areas.outputs.deploy }}
+      deps: ${{ steps.areas.outputs.deps }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,7 +89,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          all() { printf 'go=true\nweb=true\nrust=true\nsite=true\ndeploy=true\n' | tee -a "$GITHUB_OUTPUT"; }
+          all() { printf 'go=true\nweb=true\nrust=true\nsite=true\ndeploy=true\ndeps=true\n' | tee -a "$GITHUB_OUTPUT"; }
           if [ "$EVENT" != pull_request ]; then echo "$EVENT: every job runs"; all; exit 0; fi
           # A rename counts on both sides: moving a file out of web/ still concerns web.
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
@@ -96,7 +97,7 @@ jobs:
           # The files API lists at most 3000; a list that long may be cut short, so run everything.
           if [ "$(wc -l < "$RUNNER_TEMP/changed")" -ge 3000 ]; then echo "3000+ paths: every job runs"; all; exit 0; fi
           out="$(bash scripts/verify/ci-changed-areas.sh < "$RUNNER_TEMP/changed")"
-          [ "$(grep -c -E '^(go|web|rust|site|deploy)=(true|false)$' <<<"$out")" -eq 5 ] \
+          [ "$(grep -c -E '^(go|web|rust|site|deploy|deps)=(true|false)$' <<<"$out")" -eq 6 ] \
             || { echo "::error::ci-changed-areas.sh gave an unusable answer: $out"; exit 1; }
           echo "$out" | tee -a "$GITHUB_OUTPUT"
 
@@ -313,6 +314,26 @@ jobs:
           persist-credentials: false
       - name: Render the compose chains
         run: bash scripts/dev/test-compose-overlays.sh
+
+  # Known-vulnerable dependencies and Go toolchain (#1842): every push, and a pull request that
+  # touches a lock file. Not a check `main` requires. It can turn red with no change here, when an
+  # advisory is published;
+  # fix it, or accept it for a while in scripts/verify/accepted-advisories.txt.
+  dependency-audit:
+    name: dependency audit
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Audit
+        run: bash scripts/verify/security.sh
 
   # The web suite is three jobs so the slow part, vitest (about 4 min in one job, half of
   # it jsdom start-up per file), runs in two halves beside typecheck + build. `web` is the

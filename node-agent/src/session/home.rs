@@ -1224,7 +1224,7 @@ mod tests {
         if std::env::var_os("QUASAR_APP_PUID").is_some()
             || std::env::var_os("QUASAR_APP_PGID").is_some()
         {
-            return; // the host default is set for this process; the unset case cannot be observed
+            return crate::test_skip::self_skip("QUASAR_APP_PUID or QUASAR_APP_PGID is set");
         }
         let rootful = || Some(engine("docker", "rootful"));
         let owned = |owner| NestedOwnership::Owned { owner, root_uid: 0 };

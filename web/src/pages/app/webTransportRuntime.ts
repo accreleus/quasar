@@ -21,10 +21,11 @@ import { createWebGpuPresenter, type Presenter } from "../../webtransport/presen
 import { WtTelemetry, type WtTelemetryOptions } from "../../webtransport/telemetry";
 import { oldSharpenPreference } from "../../webtransport/transportSwitch";
 import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../pyrowave/stage";
+import type { FrameRecordings } from "../../frames/frameRecorder";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
 import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
-import type { Lateness } from "../../webtransport/feedback";
+import { REORDER_SEVERE_MS, type Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
   type SessionRuntime,
@@ -49,9 +50,10 @@ export const KEY_WAIT_MAX_MS = 30_000;
  *  window fired late or never). */
 export const REORDER_DAMAGE_S = 3;
 export const REORDER_WINDOW_S = 10;
-/** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
- *  (#1446). Lab pass 2: `delay 10ms 10ms` measured 17-19 ms, `delay 5ms 5ms` 9-10, so 15 leaves 5 ms margin. */
-export const REORDER_SEVERE_MS = 15;
+/** Fills at least REORDER_SEVERE_MS late before a second can be severe: a loss burst can hold back
+ *  two or three on a path that does not reorder (#1836). From 300 fills the 99th percentile needs as
+ *  many. The simulator's `reorder_verdict` (congestion/tests.rs) is a copy of this rule. */
+const REORDER_SEVERE_FILLS = 4;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
@@ -65,16 +67,21 @@ export function transportFailureDetail(code: string): string {
  * expectedDisplayTime, so WebTransport bench g2g includes present-to-display (#1791).
  * Outside a rAF callback (`inRaf = false`), the draw runs in the first rAF and is on screen by the
  * second; inside Playout's rAF callback (`inRaf = true`, #1790), the draw is already in this
- * rendering update, so one rAF reaches the display frame.
+ * rendering update, so one rAF reaches the display frame. Aborting `signal` cancels the pending rAF.
  */
 export function nextDisplayEpochMs(
   raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
   timeOrigin: number = performance.timeOrigin,
   inRaf = false,
+  signal?: AbortSignal,
+  caf: (id: number) => void = (id) => cancelAnimationFrame(id),
 ): Promise<number> {
   return new Promise((resolve) => {
-    if (inRaf) raf((t) => resolve(timeOrigin + t));
-    else raf(() => raf((t) => resolve(timeOrigin + t)));
+    let id = 0;
+    const stamp = () => (id = raf((t) => resolve(timeOrigin + t)));
+    if (inRaf) stamp();
+    else id = raf(stamp);
+    signal?.addEventListener("abort", () => caf(id));
   });
 }
 
@@ -109,6 +116,8 @@ export interface WebTransportRuntimeConfig {
   tierFps?: number;
   /** The page view's posted cumulative counters; a WebRTC fallback continues them. */
   counters?: PostedCounters;
+  /** The page view's per-frame recordings (`?frames=1`); null records nothing. */
+  frames?: FrameRecordings | null;
   /** The session wants PyroWave (`session.pyrowave.wanted`): offer it in `hello` if this browser can decode it. */
   pyrowave?: boolean;
   callbacks: Pick<SessionRuntimeCallbacks, "onDisconnectSuspected" | "onSessionTakenOver"> &
@@ -180,7 +189,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let inputSender: ReturnType<typeof webTransportInputSender> | null = null;
   let captured = false;
   let mouse: MouseSettings = NEUTRAL_MOUSE;
-  const telemetry = new WtTelemetry({ sessionId: cfg.sessionId, authToken: cfg.authToken, profileFps: cfg.tierFps, counters: cfg.counters, getCaptureMetrics: () => capture?.getMetrics() ?? null, ...deps.telemetry });
+  const frames = cfg.frames?.recorder("webtransport");
+  const telemetry = new WtTelemetry({ sessionId: cfg.sessionId, authToken: cfg.authToken, profileFps: cfg.tierFps, counters: cfg.counters, getCaptureMetrics: () => capture?.getMetrics() ?? null, onDisplayed: frames && ((ms) => frames.displayed(ms)), ...deps.telemetry });
   let postTimer: ReturnType<typeof setInterval> | null = null;
   // The trace is HTTP, not the transport's: bench windows are posted through it as on WebRTC.
   const tracer = deps.createTracer(cfg.sessionId, cfg.authToken);
@@ -221,7 +231,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  reorder rule saw in each, null where it did not hold. */
   let keyAsks = 0;
   let reorderSeconds: (string | null)[] = [];
-  /** When the last second with enough fills to judge found reordering severe; null since one did not. */
+  /** When the last second that gave a verdict found reordering severe; null since one did not. */
   let severeAt: number | null = null;
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
@@ -509,6 +519,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       presentRefAt = performance.now();
       shownAt ??= presentRefAt;
       telemetry.presented(captureUs);
+      frames?.presented(captureUs);
       if (!snapshot.firstFrame) set({ firstFrame: true, status: "streaming over WebTransport" });
     };
     if (pyroOffer && device) {
@@ -541,6 +552,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       onFrame: (frame, keyframe) => {
         const captureUs = frame.timestamp;
         telemetry.decodeOut(captureUs);
+        frames?.decodeOut(captureUs);
         pl.push(frame, captureUs, keyframe);
       },
       requestKeyframe: (reason) => transport?.requestKeyframe(reason),
@@ -557,8 +569,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  keyframe asked for; loss NACK or FEC repaired asks for none) while reordering was severe. Severe
    *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
    *  REORDER_SEVERE_MS or more at the 99th percentile (or at the 2nd-largest fill when under 100
-   *  fills, so a single outlier in a sparse second cannot mark the path severe). A second with too few fills to judge, as when
-   *  Chrome discards most late datagrams, takes the last verdict from enough fills if that is under
+   *  fills, so a single outlier in a sparse second cannot mark the path severe). A second with too few
+   *  fills to judge, as when Chrome discards most late datagrams, or one over the bar on under
+   *  REORDER_SEVERE_FILLS fills, takes the last verdict if that is under
    *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
    *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
    *  has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same
@@ -567,7 +580,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     const asks = keyAsks;
     keyAsks = 0;
     const now = performance.now();
-    if (late.p99Ms !== null) severeAt = late.p99Ms >= REORDER_SEVERE_MS ? now : null;
+    const over = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
+    if (late.p99Ms !== null && !(over && late.severe < REORDER_SEVERE_FILLS)) severeAt = over ? now : null;
     const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
     const counts =
       shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
@@ -666,12 +680,14 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           noteVideo(u.keyframe);
           telemetry.bytes(u.data.length);
           telemetry.decodeIn(u.captureUs);
+          frames?.decodeIn(u.captureUs);
           stage?.unit(u);
         },
         pyrowave: (f) => {
           if (destroyed || failed || t !== transport) return;
           noteVideo(true); // every PyroWave frame is intra
           for (const b of f.packets) telemetry.bytes(b.byteLength);
+          frames?.decodeIn(f.captureUs);
           pyroStage?.frame(f);
         },
         decoded: () => stage?.decoded ?? null,
@@ -699,11 +715,12 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           if (t === transport) telemetry.addRepaired(fragments - repairedOnThisConnection);
           repairedOnThisConnection = fragments;
         },
-        rtt: (ms, agentWallMs) => {
+        rtt: (ms, agentWallMs, hostFrames) => {
           if (t !== transport) return;
-          telemetry.pong(ms, agentWallMs);
+          telemetry.pong(ms, agentWallMs, hostFrames);
           pong = { at: performance.now(), rttMs: ms };
         },
+        frameClosed: frames?.closed,
         end: (e) => onEnd(t, e),
       });
     } catch (err) {
@@ -765,7 +782,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
           // Outside rAF: drawn in the first rAF, on screen by the second (#1791). Inside Playout's
           // rAF callback: drawn in this rendering update, on screen by the next rAF (#1790).
-          displayTime: () => nextDisplayEpochMs(undefined, undefined, benchInRaf),
+          displayTime: (signal) => nextDisplayEpochMs(undefined, undefined, benchInRaf, signal),
           extraWindowFields: () => {
             const out: Record<string, number> = {};
             const drops = telemetry.pyroWaveDrops();

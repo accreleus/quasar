@@ -21,7 +21,7 @@ use super::encoder_stall;
 use super::metrics::SessionMetrics;
 use super::pipeline::{RemoteDescriptionApplied, RemoteDescriptionFailure};
 use super::server;
-use super::signaling::{self, PcId, SignalMsg};
+use super::signaling::{self, IceCandidate, PcId, SignalMsg};
 use super::source::{AppSource, SessionResources};
 use super::vulkan_fault;
 use super::{pipeline, SessionConfig};
@@ -29,7 +29,8 @@ use super::{pipeline, SessionConfig};
 mod direct_display;
 use super::launch_helper::{HelperCommand, LaunchReports, STEAM_CLIENT_APPID};
 use super::owner::{
-    ice_is_connected, Owned, Owner, Ownership, VideoReading, VideoStatsReading, PEER_REJOIN_GRACE,
+    ice_is_connected, Binding, Connection, Owned, Owner, Ownership, VideoReading,
+    VideoStatsReading, PEER_REJOIN_GRACE,
 };
 use crate::messages::{AppExitPolicy, SessionKind, VideoTopology};
 
@@ -399,6 +400,12 @@ pub enum SessionEvent {
     },
     /// A signaling message (offer/ICE) to relay to the control plane.
     Signaling(SignalMsg),
+    /// Amendment 111 H5: `pc`'s transport failed, for the attachment `to` names. The agent
+    /// loop writes it only while `to` still stands on its connection (H1, H2, H8–H11).
+    TransportFailed {
+        pc: PcId,
+        to: Binding,
+    },
     /// Swap in progress; `session_state{running, detail:"swapping"}`.
     Swapping,
     /// Swap succeeded: the new app is the source AND has presented at least one frame
@@ -1046,6 +1053,11 @@ impl AdoptDecision {
 pub struct RelaySignal {
     pub session_id: String,
     pub msg: SignalMsg,
+    /// The envelope's `attachment_id` (agent-api.md §Signaling relay), when it is a
+    /// non-empty string.
+    pub attachment_id: Option<String>,
+    /// The control-plane connection that carried it.
+    pub connection: Connection,
 }
 
 /// A `session_assign` that adopts this runner's runtime (amendment 39, `adopt_session_id`).
@@ -1662,6 +1674,10 @@ const REPLACEMENT_WINDOW: Duration = Duration::from_secs(60);
 /// for libpulse's 30 s reply timeout (90 s with the mic's `pulsesink`).
 const AUDIO_REPLACE_BOUND: Duration = Duration::from_secs(2);
 
+/// How often a failed fingerprint check is reported again (#641). Trace reads cover the last
+/// 5 minutes by default, so a single event would drop out of sight while it still holds.
+const FINGERPRINT_REPORT_EVERY: Duration = Duration::from_secs(60);
+
 /// How many displaced peers each PC remembers. The relay leaks at most one frame per
 /// displaced socket, so a short chain of takeovers is all there is to recognise.
 const DISPLACED_REMEMBERED: usize = 4;
@@ -1721,8 +1737,9 @@ pub(crate) const RESTART_ANSWER_BOUND: Duration = Duration::from_secs(15);
 struct RestartGate {
     /// When the outstanding restart offer was asked of `webrtcbin`.
     outstanding: Option<Instant>,
-    /// That offer, once it went out.
-    sent: Option<String>,
+    /// The newest offer to go out since: its SDP and `offer_seq` (G4). Never an older one
+    /// than the answerable offer, or its answer would be refused (O3).
+    sent: Option<(String, u64)>,
     /// A request joined it before it went out.
     queued: bool,
 }
@@ -1735,7 +1752,7 @@ enum RestartAction {
     Join,
     /// Send the waiting offer again, unchanged: the request may come over a socket that
     /// never got it, and `webrtcbin` is not touched.
-    Resend(String),
+    Resend(String, u64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1754,7 +1771,7 @@ impl RestartGate {
             return RestartAction::Offer;
         }
         match &self.sent {
-            Some(sdp) => RestartAction::Resend(sdp.clone()),
+            Some((sdp, seq)) => RestartAction::Resend(sdp.clone(), *seq),
             None => {
                 self.queued = true;
                 RestartAction::Join
@@ -1770,10 +1787,10 @@ impl RestartGate {
         };
     }
 
-    /// A new offer (never a resend) for the PC went out: the outstanding one, if any.
-    fn offer_sent(&mut self, sdp: &str) {
-        if self.outstanding.is_some() && self.sent.is_none() {
-            self.sent = Some(sdp.to_string());
+    /// A new offer for the PC went out, the answerable one.
+    fn offer_sent(&mut self, sdp: &str, seq: u64) {
+        if self.outstanding.is_some() {
+            self.sent = Some((sdp.to_string(), seq));
         }
     }
 
@@ -1813,9 +1830,18 @@ struct Negotiation {
     /// The transport was asked for another offer since that answer.
     reoffered: bool,
     restart: RestartGate,
-    /// The `o=` version of the newest offer the transport sent: a resend repeats one.
-    offer_version: u64,
+    /// `offer_seq` of the newest offer that left for the peer.
+    left: u64,
+    /// The current transport's first offer has left for the peer (G2).
+    first_left: bool,
+    /// The `ice` messages the current transport has sent, each once, oldest first.
+    sent_ice: Vec<IceCandidate>,
 }
+
+/// How many of a transport's `ice` messages are kept to send again: what the control plane
+/// keeps for a session with no client socket (`relayBufMax`), so a longer repeat could not
+/// all reach a client that attaches later.
+const SENT_ICE_REMEMBERED: usize = 256;
 
 impl Negotiation {
     fn who(&self, answer: &str, dtls_started: bool) -> pipeline::AnswerFrom {
@@ -1831,26 +1857,40 @@ impl Negotiation {
         }
     }
 
-    fn offer_sent(&mut self, sdp: &str) {
-        // `o=<user> <session id> <version> ...`: `webrtcbin` raises the version per offer.
-        let version = sdp
-            .lines()
-            .find_map(|l| l.strip_prefix("o="))
-            .and_then(|o| o.split_whitespace().nth(2)?.parse::<u64>().ok());
-        if let Some(version) = version {
-            if version <= self.offer_version {
-                return;
-            }
-            self.offer_version = version;
+    /// `sdp`, numbered `seq`, is leaving for the peer. A resend, no newer than the last to
+    /// leave, is not the offer an outstanding restart waits for.
+    ///
+    /// Returns the `ice` messages to send again behind it (#1839): the peer it reaches may
+    /// never have had them. None behind the transport's first offer, whose candidates are
+    /// still to come: the record starts there, so an `ice` its predecessor had still queued
+    /// is not kept (a transport's candidates queue behind its first offer, G2).
+    fn offer_left(&mut self, sdp: &str, seq: u64) -> &[IceCandidate] {
+        if !std::mem::replace(&mut self.first_left, true) {
+            self.sent_ice.clear();
         }
-        self.restart.offer_sent(sdp);
+        if seq > self.left {
+            self.left = seq;
+            self.restart.offer_sent(sdp, seq);
+        }
+        &self.sent_ice
+    }
+
+    /// An `ice` message of the current transport is leaving for the peer. One sent again
+    /// passes here too and must not be kept twice.
+    // shortcut: an `ice` message does not name its transport, so one its predecessor made
+    // that leaves after the transport's first offer is kept as its own; tag it if that matters.
+    fn ice_left(&mut self, candidate: &IceCandidate) {
+        if self.sent_ice.len() < SENT_ICE_REMEMBERED && !self.sent_ice.contains(candidate) {
+            self.sent_ice.push(candidate.clone());
+        }
     }
 
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
     fn replaced(&mut self) -> Option<String> {
         self.reoffered = false;
         self.restart = RestartGate::default();
-        self.offer_version = 0;
+        self.first_left = false;
+        self.sent_ice.clear();
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -1965,7 +2005,17 @@ pub(crate) struct SessionTransports {
     video_stats_cache: VideoStatsCache,
     audio_id: Option<u64>,
     pub(crate) audio_webrtc: Option<gst::Element>,
+    /// The audio transport [`Self::take_from_webrtc`] muted. An id, so its replacement is
+    /// not muted.
+    muted_audio: Option<u64>,
     pub(crate) audio_pipeline: AudioPipelineGuard,
+    /// Per PC: the transport this session's viewer answered. An adoption clears it, and may
+    /// leave the previous viewer's transport in place until the new viewer answers.
+    answered: [Option<u64>; 2],
+    /// Per PC: the transport the last tick read as failing the fingerprint check.
+    fingerprint_failing: [Option<u64>; 2],
+    /// Per PC: the transport last reported by [`Self::fingerprint_reports`], and when.
+    fingerprint_reported: [Option<(u64, Instant)>; 2],
     /// Per PC (video, audio): replaced, and that offer not answered yet.
     unanswered: [bool; 2],
     /// Per PC: the ICE ufrags of the peers whose transport was retired, newest last.
@@ -2018,11 +2068,9 @@ impl pipeline::Transport for SessionTransports {
                     ownership.clone(),
                 )
             });
-        if let Some(tap) = &webtransport {
-            tap.media().set_metrics(Arc::downgrade(&session.metrics));
-        }
         let slot = pipeline::WebRtcSlot::new(session)?;
         if let Some(tap) = &webtransport {
+            slot.bind_metrics(tap.media());
             slot.share_input(Some(tap.media().clone()));
             slot.tap_audio_for_stream(Some(tap.audio()));
         }
@@ -2078,6 +2126,10 @@ impl SessionTransports {
             video_stats_cache: VideoStatsCache::default(),
             audio_id,
             audio_webrtc,
+            muted_audio: None,
+            answered: [None; 2],
+            fingerprint_failing: [None; 2],
+            fingerprint_reported: [None; 2],
             // #408: owned by a Drop-to-NULL guard from the moment the pipeline exists.
             audio_pipeline: AudioPipelineGuard::new(audio_pipeline),
             unanswered: [false; 2],
@@ -2107,6 +2159,10 @@ impl SessionTransports {
             self.slot.tap_audio_for_stream(None);
             drop(old);
         }
+        // Outside the `if`: a rebuilt runtime arrives with no sender and the old one's flag.
+        // The old tap must be gone before `attach_webtransport` below: its `end()` clears the
+        // flag (`Media::leave_pyrowave`), which a new tap's PyroWave client must never lose.
+        self.slot.clear_pyrowave();
         let (Some(to), Some((video, feed))) = (to, &self.wt_source) else {
             return Ok(());
         };
@@ -2248,9 +2304,49 @@ impl SessionTransports {
         }
     }
 
-    /// An offer for `pc` left for the peer (the runner's outbound pump).
-    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
-        self.negotiation[pc as usize].offer_sent(sdp);
+    /// The outbound pump's step for `msg`. False for an offer that is not the answerable
+    /// one any more (its transport was retired, or a newer offer was made since): its
+    /// answer would be refused (O3), so it does not leave (O2).
+    ///
+    /// An offer that is not its transport's first is followed by that transport's `ice`
+    /// messages again (`protocol/signaling.md` §Mid-session reconnection).
+    pub(crate) fn offer_leaves(&mut self, msg: &SignalMsg) -> bool {
+        let SignalMsg::Offer { sdp, pc, offer_seq } = msg else {
+            if let SignalMsg::Ice { candidate, pc } = msg {
+                self.negotiation[pc.unwrap_or_default() as usize].ice_left(candidate);
+            }
+            return true;
+        };
+        let pc = pc.unwrap_or_default();
+        let ans = self.ownership.lock().answerable(pc);
+        match offer_seq {
+            Some(seq) if ans == Some(*seq) => {
+                // On the queue this offer is leaving from, so behind it. Every resend (G5)
+                // costs these too: only the control plane's duplicate filter bounds that.
+                let again = self.negotiation[pc as usize].offer_left(sdp, *seq);
+                if !again.is_empty() {
+                    tracing::info!(
+                        token = "signaling-candidates-repeated",
+                        "{pc} PC: offer {seq} is followed by {} `ice` messages sent before",
+                        again.len()
+                    );
+                }
+                for candidate in again {
+                    let _ = self.slot.out_tx.send(SignalMsg::Ice {
+                        candidate: candidate.clone(),
+                        pc: Some(pc),
+                    });
+                }
+                true
+            }
+            _ => {
+                tracing::info!(
+                    token = "signaling-offer-superseded",
+                    "{pc} PC: dropped offer {offer_seq:?}; the answerable offer is {ans:?}"
+                );
+                false
+            }
+        }
     }
 
     fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
@@ -2258,6 +2354,53 @@ impl SessionTransports {
             PcId::Video => Some(&self.video.webrtc),
             PcId::Audio => self.audio_webrtc.as_ref(),
         }
+    }
+
+    /// Is the session sending media to `pc`'s transport: its peer is connected, and no
+    /// WebTransport client took the session from it?
+    fn sending_to(&self, pc: PcId) -> bool {
+        let routed = match pc {
+            PcId::Video => self.video.sending(),
+            PcId::Audio => self.audio_id != self.muted_audio,
+        };
+        routed && self.webrtc(pc).is_some_and(established)
+    }
+
+    /// The `webrtc.remote_description_failed` payloads due at `now`: one per PC whose peer
+    /// failed the DTLS fingerprint check (#641), and again every
+    /// [`FINGERPRINT_REPORT_EVERY`], only while the session sends that peer media. They
+    /// leave the host, so they must never carry a fingerprint, ICE credential or address.
+    pub(crate) fn fingerprint_reports(&mut self, now: Instant) -> Vec<serde_json::Value> {
+        let mut due = Vec::new();
+        for (pc, id) in [
+            (PcId::Video, Some(self.video.id)),
+            (PcId::Audio, self.audio_id),
+        ] {
+            let i = pc as usize;
+            let Some(id) = id else { continue };
+            // A report goes only to the session whose viewer answered this transport.
+            let failing = self.answered[i] == Some(id)
+                && self.sending_to(pc)
+                && self.webrtc(pc).and_then(pipeline::holds_inbound) == Some(true);
+            // Two ticks in a row: an ICE change already queued can publish `connected` just
+            // before webrtcbin makes the check and lets an honest peer's media in.
+            let before = std::mem::replace(&mut self.fingerprint_failing[i], failing.then_some(id));
+            let recent = self.fingerprint_reported[i].is_some_and(|(of, at)| {
+                of == id && now.duration_since(at) < FINGERPRINT_REPORT_EVERY
+            });
+            if !failing || before != Some(id) || recent {
+                continue;
+            }
+            self.fingerprint_reported[i] = Some((id, now));
+            due.push(serde_json::json!({
+                "pc": pc.to_string(),
+                "reason": "the certificate the client used in DTLS could not be matched to \
+                           its answer's a=fingerprint, as the host reads it",
+                "kind": "fingerprint_mismatch",
+                "benign": false,
+            }));
+        }
+        due
     }
 
     /// Video transport reading gathered outside the `Ownership` lock: ICE/PC state, whether
@@ -2378,6 +2521,20 @@ impl SessionTransports {
         }
     }
 
+    /// A takeover retires the current video transport, its last reading first and under one
+    /// lock: an ICE failure since the last tick counts against the transport it happened on
+    /// (`protocol/signaling-transport-failed.md` H8, D2). Not for an adoption's restream or
+    /// rebuild: the viewer it would speak of has left, and `adopted` clears the failure.
+    fn retire_video(&mut self) {
+        let now = Instant::now();
+        // Before the lock: the lock order is `webrtcbin` → `Ownership` (`Self::readings`).
+        let reading = self.video_reading(now);
+        let ownership = self.ownership.clone();
+        let mut own = ownership.lock();
+        self.note_video(&mut own, &reading, now);
+        own.retire_video_transport(self.video.id);
+    }
+
     /// The runner's failure note, now.
     #[cfg(test)]
     pub(crate) fn note_failures(&mut self) {
@@ -2448,6 +2605,8 @@ impl SessionTransports {
     /// record nothing for the new session, and a failure-held deadline ends.
     pub(crate) fn adopted(&mut self) {
         self.ownership.lock().adopted();
+        self.answered = [None; 2];
+        self.fingerprint_reported = [None; 2];
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
@@ -2511,7 +2670,28 @@ impl SessionTransports {
 
     pub(crate) fn inbound(
         &mut self,
+        msg: SignalMsg,
+        out_tx: &pipeline::OutTx,
+        srd_fail_tx: Option<&pipeline::SrdFailTx>,
+        srd_ok_tx: Option<&pipeline::SrdOkTx>,
+    ) -> anyhow::Result<Option<PcId>> {
+        self.inbound_from(
+            msg,
+            None,
+            &Connection::new(),
+            out_tx,
+            srd_fail_tx,
+            srd_ok_tx,
+        )
+    }
+
+    /// [`Self::inbound`] for a relayed message: `attachment_id` is its envelope's, and
+    /// `connection` the control-plane connection that carried it (amendment 111 H1).
+    pub(crate) fn inbound_from(
+        &mut self,
         mut msg: SignalMsg,
+        attachment_id: Option<&str>,
+        connection: &Connection,
         out_tx: &pipeline::OutTx,
         srd_fail_tx: Option<&pipeline::SrdFailTx>,
         srd_ok_tx: Option<&pipeline::SrdOkTx>,
@@ -2523,6 +2703,24 @@ impl SessionTransports {
             _ => PcId::Video,
         };
         let i = pc as usize;
+        // O3, ahead of everything an answer can change: this one is not a new peer, spends
+        // none of amendment 27's bound and does not end a restart exchange (G6).
+        // One that names no offer is read as before amendment 111 (O5).
+        if let SignalMsg::Answer {
+            offer_seq: Some(seq),
+            ..
+        } = &msg
+        {
+            let ans = self.ownership.lock().answerable(pc);
+            if ans != Some(*seq) {
+                tracing::info!(
+                    token = "signaling-answer-names-another-offer",
+                    "{pc} PC: dropped an answer to offer_seq {seq}; the answerable offer is \
+                     {ans:?}"
+                );
+                return Ok(None);
+            }
+        }
         let target = match pc {
             PcId::Video => Some(&self.video.webrtc),
             PcId::Audio => self.audio_webrtc.as_ref(),
@@ -2600,19 +2798,12 @@ impl SessionTransports {
                     "{pc} PC: the answer is from a peer this transport has not negotiated \
                      with — replacing the transport"
                 );
-                // Its last reading first, so a failure since the last tick is not lost with it.
-                match pc {
-                    PcId::Video => {
-                        let now = Instant::now();
-                        let reading = self.video_reading(now);
-                        let ownership = self.ownership.clone();
-                        self.note_video(&mut ownership.lock(), &reading, now);
-                    }
-                    PcId::Audio => {
-                        let (ice, routed) = self.audio_reading();
-                        let ownership = self.ownership.clone();
-                        self.note_audio(&mut ownership.lock(), ice, routed);
-                    }
+                // Its last reading first, so a failure since the last tick is not lost with it
+                // (video: `retire_video`).
+                if pc == PcId::Audio {
+                    let (ice, routed) = self.audio_reading();
+                    let ownership = self.ownership.clone();
+                    self.note_audio(&mut ownership.lock(), ice, routed);
                 }
                 if let Some(gone) = self.negotiation[i].replaced() {
                     let displaced = &mut self.displaced[i];
@@ -2623,7 +2814,7 @@ impl SessionTransports {
                 }
                 match pc {
                     PcId::Video => {
-                        self.ownership.lock().retire_video_transport(self.video.id);
+                        self.retire_video();
                         self.slot.replace_video(&mut self.video)?;
                         self.ownership.lock().set_video_transport(self.video.id);
                     }
@@ -2670,10 +2861,21 @@ impl SessionTransports {
                 msg = SignalMsg::RestartIce { pc: Some(pc) };
             }
             server::Inbound::Apply => {
-                // One that reaches a transport before its first offer is absorbed.
-                if matches!(msg, SignalMsg::RestartIce { .. })
-                    && target.is_some_and(pipeline::has_offered)
-                {
+                // No target: an absent audio PC, which `server` drops aloud (#523).
+                if matches!(msg, SignalMsg::RestartIce { .. }) && target.is_some() {
+                    // G2: absorbed until the transport's first offer has left: one made
+                    // sooner leaves after the first one's ICE candidates, which a browser
+                    // then loses. And until `webrtcbin` holds it: it would make none
+                    // (#535) while the gate waited 15 s on it.
+                    if !self.negotiation[i].first_left || !target.is_some_and(pipeline::has_offered)
+                    {
+                        tracing::info!(
+                            token = "signaling-restart-before-first-offer",
+                            "{pc} PC: ICE restart requested before the transport's first \
+                             offer left and was set — that offer answers it"
+                        );
+                        return Ok(None);
+                    }
                     match self.negotiation[i].restart.request(Instant::now()) {
                         RestartAction::Offer => {}
                         RestartAction::Join => {
@@ -2684,13 +2886,17 @@ impl SessionTransports {
                             );
                             return Ok(None);
                         }
-                        RestartAction::Resend(sdp) => {
+                        RestartAction::Resend(sdp, seq) => {
                             tracing::info!(
                                 token = "signaling-restart-resent",
                                 "{pc} PC: ICE restart requested again while the restart offer \
                                  awaits its answer — sending that offer again"
                             );
-                            let _ = out_tx.send(SignalMsg::Offer { sdp, pc: Some(pc) });
+                            let _ = out_tx.send(SignalMsg::Offer {
+                                sdp,
+                                pc: Some(pc),
+                                offer_seq: Some(seq),
+                            });
                             return Ok(None);
                         }
                     }
@@ -2700,16 +2906,33 @@ impl SessionTransports {
                 }
             }
         }
-        let answer = match &msg {
-            SignalMsg::Answer { sdp, .. } => Some(sdp.clone()),
-            _ => None,
+        let (answer, declared) = match &msg {
+            SignalMsg::Answer { sdp, accepts, .. } => (
+                Some(sdp.clone()),
+                attachment_id.filter(|_| accepts.iter().any(|a| a == signaling::TRANSPORT_FAILED)),
+            ),
+            _ => (None, None),
         };
-        let confirm = answer
+        let selects = answer
             .as_deref()
             .filter(|sdp| {
                 pc == PcId::Video && pipeline::names_a_peer(sdp) && pipeline::accepts_video(sdp)
             })
             .map(|_| self.on_confirmed());
+        let transport = match pc {
+            PcId::Video => Some(self.video.id),
+            PcId::Audio => self.audio_id,
+        };
+        // H1 before H13, both once webrtcbin applied the answer.
+        let confirm = answer.as_ref().and(transport).map(|transport| {
+            let binds = self.on_applied(pc, transport, connection, declared);
+            Box::new(move || {
+                binds();
+                if let Some(selects) = selects {
+                    selects();
+                }
+            }) as pipeline::OnConfirmed
+        });
         match server::apply_inbound_as_offerer(
             msg,
             &self.video.webrtc,
@@ -2718,12 +2941,17 @@ impl SessionTransports {
             srd_fail_tx,
             srd_ok_tx,
             confirm,
+            transport.map(|transport| (self.ownership.clone(), transport)),
         ) {
             // Recorded only now: an answer that does not parse was handed to nothing, and
             // must not stand for the peer the next answer is read against.
             Ok(()) => {
                 if let Some(answer) = answer {
                     self.negotiation[i].applied(answer);
+                    self.answered[i] = match pc {
+                        PcId::Video => Some(self.video.id),
+                        PcId::Audio => self.audio_id,
+                    };
                 }
             }
             Err(e) => tracing::warn!(
@@ -2732,6 +2960,27 @@ impl SessionTransports {
             ),
         }
         Ok(None)
+    }
+
+    /// What runs once webrtcbin applied an answer on `pc`'s `transport` (amendment 111
+    /// H1–H3): the transport is bound to the answer's attachment if it declared
+    /// `transport_failed`, and unbound if not. Read against this adoption, as
+    /// [`Self::on_confirmed`].
+    fn on_applied(
+        &self,
+        pc: PcId,
+        transport: u64,
+        connection: &Connection,
+        declared: Option<&str>,
+    ) -> pipeline::OnConfirmed {
+        let ownership = self.ownership.clone();
+        let epoch = ownership.lock().epoch();
+        let (connection, declared) = (connection.clone(), declared.map(str::to_string));
+        Box::new(move || {
+            ownership
+                .lock()
+                .answer_applied(pc, transport, epoch, &connection, declared);
+        })
     }
 
     /// What runs once webrtcbin applied a video answer naming a peer and accepting video
@@ -2769,7 +3018,7 @@ impl SessionTransports {
     /// A WebTransport client took the session from the peer of the current video transport
     /// since the last call: that peer's media stops, and the client holding signaling is told
     /// `taken_over` (`transport-webtransport.md` §Takeover). True when it happened.
-    pub(crate) fn take_from_webrtc(&self, out_tx: &pipeline::OutTx) -> bool {
+    pub(crate) fn take_from_webrtc(&mut self, out_tx: &pipeline::OutTx) -> bool {
         let displaced = self
             .webtransport
             .as_ref()
@@ -2780,6 +3029,7 @@ impl SessionTransports {
             return false;
         }
         self.slot.mute(&self.video);
+        self.muted_audio = self.audio_id;
         // Its audio transport is replaced too when a new WebRTC peer answers, so the probes
         // go with it.
         for pad in self.audio_webrtc.iter().flat_map(|a| a.sink_pads()) {
@@ -4470,6 +4720,9 @@ pub fn run_blocking(
         // `AppSource::first_frame` is an idempotent `AtomicBool` store rather than a
         // one-shot promise, so there is no double-satisfy crash path.
         while let Ok(msg) = sig_rx.try_recv() {
+            if !transports.offer_leaves(&msg) {
+                continue;
+            }
             if matches!(msg, SignalMsg::Offer { .. }) && !running {
                 running = true;
                 running_since = Some(Instant::now());
@@ -4521,9 +4774,6 @@ pub fn run_blocking(
                         cfg.stream.fps,
                     ),
                 });
-            }
-            if let SignalMsg::Offer { sdp, pc } = &msg {
-                transports.offer_sent(pc.unwrap_or_default(), sdp);
             }
             emit(SessionEvent::Signaling(msg));
         }
@@ -4681,6 +4931,8 @@ pub fn run_blocking(
         while let Ok(RelaySignal {
             session_id: relay_sid,
             msg,
+            attachment_id,
+            connection,
         }) = sig_in_rx.try_recv()
         {
             if held_since.is_some() {
@@ -4695,7 +4947,14 @@ pub fn run_blocking(
                 );
                 continue;
             }
-            match transports.inbound(msg, &sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx)) {
+            match transports.inbound_from(
+                msg,
+                attachment_id.as_deref(),
+                &connection,
+                &sig_tx,
+                Some(&srd_fail_tx),
+                Some(&srd_ok_tx),
+            ) {
                 Ok(None) => {}
                 // The idle reap watches the new video transport, which has yet to connect.
                 Ok(Some(PcId::Video)) => {
@@ -4729,6 +4988,16 @@ pub fn run_blocking(
                 Some(&srd_fail_tx),
                 Some(&srd_ok_tx),
             );
+            for payload in transports.fingerprint_reports(Instant::now()) {
+                diagnostic_tx.try_emit(
+                    session_id.clone(),
+                    TraceEvent {
+                        ts_unix_ms: now_unix_ms(),
+                        event: "webrtc.remote_description_failed",
+                        payload,
+                    },
+                );
+            }
         }
 
         // `sdp.answer_applied`: what the peer agreed to, per applied answer. Parsing runs
@@ -5088,12 +5357,15 @@ pub fn run_blocking(
         // as it is now (#1781). A parked or held runtime has no viewer to wait for, and
         // neither does a session inside its peer-rejoin grace (amendment 92): that grace owns
         // its own deadline.
+        // Amendment 111 H5. Emitted outside the owner lock: the event lane can block.
+        let mut reports = Vec::new();
         let reaped = held_since.is_none().then(|| {
             let now = Instant::now();
             let readings = transports.readings(now);
             let ownership = transports.ownership.clone();
             let mut own = ownership.lock();
             transports.note_failed_transports(&mut own, &readings, now);
+            reports = own.due_reports();
             let since = running_since
                 .filter(|_| own.grace.is_none() && kind != Some(SessionKind::Parked))?;
             let ice = readings.0.ice;
@@ -5126,6 +5398,14 @@ pub fn run_blocking(
             own.fire_idle_reap(age, "idle_timeout", reason);
             Some((reason, own.ever_connected, running_for))
         });
+        for (pc, to) in reports {
+            tracing::info!(
+                token = "transport-failed-reported",
+                "{pc} PC: ICE failed; told attachment {}",
+                to.attachment_id
+            );
+            emit(SessionEvent::TransportFailed { pc, to });
+        }
         if let Some((reason, ever_connected, running_for)) = reaped.flatten() {
             tracing::warn!(
                 token = "session-teardown-summary",
@@ -6161,6 +6441,7 @@ mod tests {
         in_place_plan, inherit_session_tools, InPlaceAction, InPlaceStep, ProgressThrottle,
         SwapRequest, IN_PLACE_LAUNCH_BOUND, IN_PLACE_QUIT_BOUND,
     };
+    use super::{IceCandidate, SENT_ICE_REMEMBERED};
 
     // #1214 round 3: a manager that never answers (blocked on a backpressured WebSocket
     // write) cannot hold the runner past the shared deadline, and loses the claim after it.
@@ -10048,6 +10329,50 @@ mod tests {
         );
     }
 
+    fn ice(n: usize) -> IceCandidate {
+        IceCandidate {
+            candidate: format!("candidate:{n} 1 UDP 1 192.0.2.1 {n} typ host"),
+            sdp_mid: Some("video0".into()),
+            sdp_m_line_index: Some(0),
+        }
+    }
+
+    /// #1839: a transport's `ice` messages follow each offer after its first, once each,
+    /// however often it offers; a new transport starts with none.
+    #[test]
+    fn a_later_offer_is_followed_by_the_transports_candidates_and_the_record_does_not_grow() {
+        let mut negotiation = Negotiation::default();
+        assert!(negotiation.offer_left("first", 1).is_empty());
+        let end = IceCandidate {
+            candidate: String::new(),
+            ..ice(0)
+        };
+        let sent = [ice(1), ice(2), end];
+        for candidate in sent.iter().chain(&sent[..1]) {
+            negotiation.ice_left(candidate);
+        }
+        for seq in [2, 3, 3] {
+            let again = negotiation.offer_left("later", seq).to_vec();
+            assert_eq!(again, sent, "offer {seq}");
+            // As the pump does: what is sent again passes it too.
+            again.iter().for_each(|c| negotiation.ice_left(c));
+        }
+
+        // The replaced transport's end-of-candidates was still queued: it leaves before the
+        // successor's first offer and is none of the successor's.
+        negotiation.replaced();
+        negotiation.ice_left(&sent[2]);
+        assert!(negotiation.offer_left("its first", 4).is_empty());
+        let own = [ice(9), sent[2].clone()];
+        own.iter().for_each(|c| negotiation.ice_left(c));
+        assert_eq!(negotiation.offer_left("its next", 5), own);
+
+        (0..2 * SENT_ICE_REMEMBERED).for_each(|n| negotiation.ice_left(&ice(100 + n)));
+        let kept = negotiation.offer_left("after a flood", 6);
+        assert_eq!(kept.len(), SENT_ICE_REMEMBERED);
+        assert_eq!(kept[..2], own, "the earliest are kept");
+    }
+
     #[test]
     fn a_correction_is_applied_once_the_transport_was_asked_to_offer_again() {
         let mut negotiation = Negotiation::default();
@@ -10082,7 +10407,7 @@ mod tests {
                 RestartAction::Join
             ]
         );
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 7);
         gate.answered();
         assert_eq!(
             gate.expire(now + RESTART_ANSWER_BOUND),
@@ -10103,7 +10428,7 @@ mod tests {
         assert_eq!(gate.request(now), RestartAction::Offer);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Join);
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 7);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Offer);
     }
@@ -10115,9 +10440,11 @@ mod tests {
         let mut gate = RestartGate::default();
         let t0 = Instant::now();
         assert_eq!(gate.request(t0), RestartAction::Offer);
-        gate.offer_sent("v=0 offer");
-        gate.offer_sent("v=0 other");
-        assert_eq!(gate.request(t0), RestartAction::Resend("v=0 offer".into()));
+        gate.offer_sent("v=0 offer", 7);
+        assert_eq!(
+            gate.request(t0),
+            RestartAction::Resend("v=0 offer".into(), 7)
+        );
         assert_eq!(
             gate.expire(t0 + RESTART_ANSWER_BOUND),
             RestartExpiry::GaveUp
@@ -10128,18 +10455,36 @@ mod tests {
     #[test]
     fn a_resent_offer_is_not_taken_for_the_next_one() {
         let mut negotiation = Negotiation::default();
-        let offer = |v: u32| format!("v=0\r\no=- 42 {v} IN IP4 0.0.0.0\r\n");
         let now = Instant::now();
         assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
-        negotiation.offer_sent(&offer(2));
+        negotiation.offer_left("v=0 a", 2);
         negotiation.restart.answered();
         assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
-        negotiation.offer_sent(&offer(2));
-        negotiation.offer_sent(&offer(3));
+        negotiation.offer_left("v=0 a", 2);
+        assert_eq!(negotiation.restart.request(now), RestartAction::Join);
+        negotiation.offer_left("v=0 b", 3);
         assert_eq!(
             negotiation.restart.request(now),
-            RestartAction::Resend(offer(3))
+            RestartAction::Resend("v=0 b".into(), 3),
+            "G5: with the number it went out under"
         );
+    }
+
+    /// G4 with O3: a request joined an offer, the peer's association ended
+    /// (`release_restarts`) and the next request made a second offer before the first
+    /// left. The offer sent again is the newer, answerable one; an answer to the older
+    /// would be refused on every retry until the gate lapses.
+    #[test]
+    fn g4_the_restart_offer_sent_again_is_the_newest_to_leave() {
+        let mut gate = RestartGate::default();
+        let now = Instant::now();
+        assert_eq!(gate.request(now), RestartAction::Offer);
+        assert_eq!(gate.request(now), RestartAction::Join);
+        assert!(std::mem::take(&mut gate).queued);
+        assert_eq!(gate.request(now), RestartAction::Offer);
+        gate.offer_sent("v=0 a", 7);
+        gate.offer_sent("v=0 b", 8);
+        assert_eq!(gate.request(now), RestartAction::Resend("v=0 b".into(), 8));
     }
 
     #[test]

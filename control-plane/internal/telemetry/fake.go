@@ -234,7 +234,7 @@ func (f *Fake) Events(_ context.Context, sessionID string, r Range, fl Filter) (
 	}
 	var out []Event
 	for _, e := range f.events[sessionID] {
-		if !inRange(e.TsUnixMs, r) {
+		if !inRange(e.TsUnixMs, r) || !InTrace(e.Type) {
 			continue
 		}
 		if len(want) > 0 && !want[e.Type] {

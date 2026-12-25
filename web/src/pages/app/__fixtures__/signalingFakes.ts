@@ -142,7 +142,7 @@ export class Ws {
   readyState = 0;
   sent: Frame[] = [];
   onopen: (() => void) | null = null;
-  onclose: ((e: { code: number }) => void) | null = null;
+  onclose: ((e: { code: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((e: MessageEvent<string>) => void) | null = null;
   constructor(readonly url: string) {
@@ -167,9 +167,9 @@ export class Ws {
     this.onopen?.();
   }
   /** The control plane closes it. */
-  end(code: number) {
+  end(code: number, reason?: string) {
     this.readyState = Ws.CLOSED;
-    this.onclose?.({ code });
+    this.onclose?.({ code, reason });
   }
   get(frame: Frame) {
     this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<string>);

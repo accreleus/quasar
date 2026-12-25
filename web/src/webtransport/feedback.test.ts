@@ -244,25 +244,25 @@ describe("FeedbackRecorder", () => {
     }
 
     it("returns null below REORDER_MIN_SAMPLES fills", () => {
-      expect(measure([20, 20, 20, 20, 20, 20, 20])).toEqual({ samples: 7, p99Ms: null });
+      expect(measure([20, 20, 20, 20, 20, 20, 20])).toEqual({ samples: 7, p99Ms: null, severe: 7 });
     });
 
-    it("uses the 2nd-largest fill below 100 fills so one outlier cannot set severity, while 2 at the bar do", () => {
+    it("uses the 2nd-largest fill below 100 fills, so one outlier does not set the p99, and counts the fills at the bar", () => {
       // Sparse (n = 10): 1 outlier at 20 ms among nine 2 ms fills -> 2nd-largest is 2 ms (bucket 0).
-      expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 2, 20])).toEqual({ samples: 10, p99Ms: 0 });
+      expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 2, 20])).toEqual({ samples: 10, p99Ms: 0, severe: 1 });
       // Sparse (n = 10): 1 at 20 ms + 1 at 14 ms (just under 15 ms bar) -> 2nd-largest is 14 ms (bucket 10).
-      expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 14, 20])).toEqual({ samples: 10, p99Ms: 10 });
+      expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 14, 20])).toEqual({ samples: 10, p99Ms: 10, severe: 1 });
       // Sparse boundary (n = 10): exactly 2 fills at 15 ms -> 2nd-largest is 15 ms (bucket 15).
-      expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 15, 15])).toEqual({ samples: 10, p99Ms: 15 });
+      expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 15, 15])).toEqual({ samples: 10, p99Ms: 15, severe: 2 });
     });
 
     it("uses the true 99th percentile once at least 100 fills are in the window", () => {
       // n = 100: ceil(0.99 * 100) = 99 (2nd-largest, continuous with sparse).
-      expect(measure([...Array(99).fill(2), 20])).toEqual({ samples: 100, p99Ms: 0 });
-      expect(measure([...Array(98).fill(2), 20, 20])).toEqual({ samples: 100, p99Ms: 20 });
+      expect(measure([...Array(99).fill(2), 20])).toEqual({ samples: 100, p99Ms: 0, severe: 1 });
+      expect(measure([...Array(98).fill(2), 20, 20])).toEqual({ samples: 100, p99Ms: 20, severe: 2 });
       // n = 200: ceil(0.99 * 200) = 198 (3rd-largest).
-      expect(measure([...Array(198).fill(2), 20, 20])).toEqual({ samples: 200, p99Ms: 0 });
-      expect(measure([...Array(197).fill(2), 20, 20, 20])).toEqual({ samples: 200, p99Ms: 20 });
+      expect(measure([...Array(198).fill(2), 20, 20])).toEqual({ samples: 200, p99Ms: 0, severe: 2 });
+      expect(measure([...Array(197).fill(2), 20, 20, 20])).toEqual({ samples: 200, p99Ms: 20, severe: 3 });
     });
   });
 });

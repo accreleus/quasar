@@ -145,6 +145,7 @@ describe("probeCapabilities", () => {
     const caps: DeviceCapabilities = await probeCapabilities();
 
     expect(caps.client_type).toBe("web");
+    expect(caps.media_engine).toBe("browser");
     expect(caps.codecs).toBeDefined();
     expect(typeof caps.max_decode_height).toBe("number");
     // browser: a real brand chosen (not the GREASE "Not.A/Brand").

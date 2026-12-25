@@ -21,6 +21,12 @@ import (
 // (409), ErrRungCodecNotAvailable (400), ErrCodecUnsupportedByHost (409), plus
 // the scheduler's admission errors.
 func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp LaunchParams) (LaunchResult, error) {
+	// A repeat is answered before the launch is judged: none of the checks or
+	// side effects below may run for it. scheduleAttempt reads again under the
+	// user lock, which is what decides a race.
+	if err := idempotentReplay(ctx, c.store.pool, userID, lp.IdempotencyKey, lp.RequestHash); err != nil {
+		return LaunchResult{}, err
+	}
 	app, err := c.store.GetLaunchApp(ctx, lp.AppID)
 	if err != nil {
 		return LaunchResult{}, err
@@ -252,6 +258,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		AppImage: app.Image(),
 		// A PyroWave slot is taken under the scheduler's locks (§The PyroWave ceiling).
 		PyroWaveCandidate: pyrowaveCandidate(launchProfile, lp),
+		IdempotencyKey:    lp.IdempotencyKey,
+		IdempotencyHash:   lp.RequestHash,
 	}
 	if app.IsDerived() && app.ExternalSource == "steam" {
 		p.CompatGameID = app.ExternalID
@@ -367,6 +375,13 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		}
 		return LaunchResult{}, err
 	}
+	if lp.IdempotencyKey != "" {
+		// The key is bound from here: a client that has gone must find its launch
+		// live on the repeat, not failed by this request's cancelled reads.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
 	if p.claim != nil {
 		sess.AdoptSessionID = p.claim.id
 		// The claim ended the parked row by SQL, with no afterTerminal to drop its entries.
@@ -466,6 +481,9 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	return LaunchResult{Session: sess, SignalingToken: tok.Plaintext, TokenExpiresAt: tok.ExpiresAt, Notice: sess.notice, Transport: transport}, nil
 }
 
+// keyedLaunchFinishTimeout bounds a keyed launch once it no longer follows its request.
+const keyedLaunchFinishTimeout = 30 * time.Second
+
 // mintLaunchTransport mints the first transport token when the plan chose WebTransport, sets it
 // on sess for the assign dispatch and returns the options for the 201. Nil for a WebRTC session,
 // including one whose plan write failed: sess then still holds the inserted webrtc values.
@@ -473,7 +491,7 @@ func (c *Coordinator) mintLaunchTransport(ctx context.Context, sess *Session, ps
 	if sess.Transport != transportWebTransport || ps.plan == nil || ps.plan.Endpoint == nil {
 		return nil, nil
 	}
-	grant, err := c.store.MintTransportToken(ctx, sess.ID)
+	grant, err := c.store.MintTransportToken(ctx, sess.ID, deref(sess.DeviceID))
 	if err != nil {
 		return nil, err
 	}

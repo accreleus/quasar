@@ -40,9 +40,11 @@ const (
 	CodeParentAppDisabled    = "parent_app_disabled"            // 409
 	CodeProfileIneligible    = "profile_ineligible"             // 409
 	CodeProfileNotLaunchable = "profile_not_launchable_for_app" // 409
+	CodeIdempotencyKeyReused = "idempotency_key_reused"         // 409, control-api.md §Launch idempotency key
 	CodeRegistrationClosed   = "registration_closed"            // 403
 	CodeInvalidInvite        = "invalid_invite"                 // 400, non-enumerating
 	CodeClientTooOld         = "client_too_old"                 // 426
+	CodeMediaEngineTooOld    = "media_engine_too_old"           // 426, amendment 125
 	CodeAlreadyInstalled     = "already_installed"              // 409
 	CodeDigestUnresolved     = "digest_unresolved"              // 409
 	CodeNotInstalled         = "not_installed"                  // 404

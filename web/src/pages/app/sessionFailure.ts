@@ -10,6 +10,7 @@
 
 import type { Session } from "../../api/types";
 import { failurePresentation } from "../../components/SessionFailureDetail";
+import { FRAME_REFUSED_ADVICE, FRAME_REFUSED_TITLE } from "../../webrtc/recovery";
 import { legacyAppNeverPresented, legacyGameExited, legacyVideoRefused } from "./legacyLifecycle";
 import { isHostLost, isTyped } from "./sessionLifecycle";
 
@@ -160,6 +161,17 @@ export function unreachableFailure(detail?: string): LaunchFailure {
     title: "Could not reach the stream",
     message:
       "The connection to the host could not be established from this device. Check your network, then launch again.",
+    detail,
+  };
+}
+
+/** The relay refused a frame this browser sent (WS close 1003). `unreachable` in every
+ *  way but the copy: the network is not at fault. */
+export function refusedFailure(detail?: string): LaunchFailure {
+  return {
+    kind: "unreachable",
+    title: FRAME_REFUSED_TITLE,
+    message: FRAME_REFUSED_ADVICE,
     detail,
   };
 }

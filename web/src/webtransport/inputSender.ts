@@ -16,7 +16,7 @@ export interface InputWire {
   controlDesiredSize?(): number | null;
 }
 
-/** After this long without another datagram, or without another `gp` after a reliable one that replaced a datagram, the latest state is sent again reliably. */
+/** A state last sent as a datagram, or sent reliably while an older datagram may still arrive, is sent again reliably once it has been the newest for this long. */
 export const SETTLE_MS = 100;
 
 const encoder = new TextEncoder();
@@ -25,34 +25,36 @@ const full = (size: number | null | undefined) => size != null && size <= 0;
 export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): InputSender & { dispose(): void } {
   /** The last button values sent per pad; every one is a value, triggers are analog. */
   const pads = new Map<number, number[]>();
-  /** The latest state of what was last sent as a datagram, or of a reliable `gp` that replaced one, until it has been repeated reliably. */
-  const settling = new Map<string, { msg: InputMsg; timer: ReturnType<typeof setTimeout> }>();
+  /** Per pad and for `ma`, while a datagram may still arrive: the latest state, to be repeated reliably; no `msg`, nothing to repeat. */
+  const settling = new Map<string, { msg?: InputMsg; timer: ReturnType<typeof setTimeout> }>();
   let pendingMotion: InputMsg | undefined;
   let scheduledReady: Promise<void> | undefined;
   let disposed = false;
   const scratch = new Uint8Array(1200);
   scratch[0] = CHANNEL_INPUT;
 
-  const drop = (key: string): InputMsg | undefined => {
-    const s = settling.get(key);
-    if (!s) return undefined;
-    clearTimeout(s.timer);
-    settling.delete(key);
-    return s.msg;
-  };
-  const settleLater = (key: string, msg: InputMsg) => {
-    drop(key);
+  const settleKey = (msg: InputMsg) => (msg.t === "ma" ? "ma" : `gp:${typeof msg.i === "number" ? msg.i : 0}`);
+  const settle = (msg: InputMsg, json = JSON.stringify(msg)) => {
+    const key = settleKey(msg);
+    clearTimeout(settling.get(key)?.timer);
     settling.set(key, {
-      msg,
+      msg: JSON.parse(json) as InputMsg,
       timer: setTimeout(() => {
+        const latest = settling.get(key)?.msg;
         settling.delete(key);
+        if (!latest) return;
         if (key === "ma" && pendingMotion?.t === "ma") pendingMotion = undefined;
-        wire.reliable(msg);
+        wire.reliable(latest);
       }, settleMs),
     });
   };
-  const settleAbsolute = (msg: InputMsg) => settleLater("ma", { t: "ma", x: msg.x, y: msg.y });
-  const padKey = (msg: InputMsg) => `gp:${typeof msg.i === "number" ? msg.i : 0}`;
+  /** Takes the position out of its repeat, but still remembers that a datagram may be in flight. */
+  const takeAbsolute = (): InputMsg | undefined => {
+    const s = settling.get("ma");
+    const msg = s?.msg;
+    if (s) s.msg = undefined;
+    return msg;
+  };
 
   const lossy = (msg: InputMsg): boolean => {
     switch (msg.t) {
@@ -83,6 +85,7 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
       pendingMotion = undefined;
     }
     if (msg.t === "mm" || msg.t === "ma") {
+      if (msg.t === "mm") takeAbsolute(); // repeating the older position would undo this move
       if (msg.t === "mm" && pendingMotion?.t === "mm") {
         msg = {
           ...msg,
@@ -91,15 +94,12 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
           seq: msg.seq ?? pendingMotion.seq,
           tc: msg.tc ?? pendingMotion.tc,
         };
-      } else if (msg.t === "mm" && pendingMotion?.t === "ma") {
-        // A late absolute settle could overwrite the new relative motion.
-        drop("ma");
       }
       pendingMotion = undefined;
       const writer = wire.datagramState?.();
       if (!relative && writer && full(writer.desiredSize)) {
         pendingMotion = { ...msg }; // capture mutates and reuses its motion objects
-        if (msg.t === "ma") settleAbsolute(msg);
+        if (msg.t === "ma") settle(msg);
         const ready = writer.ready;
         // One callback per readiness promise, including when a closed writer reports zero.
         if (scheduledReady !== ready) {
@@ -123,22 +123,19 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
       const { read, written } = encoder.encodeInto(json, scratch.subarray(1));
       // read < json.length: it overran the scratch; the wire decides the real limit.
       if (read === json.length && wire.datagram(scratch.slice(0, 1 + written))) {
-        if (msg.t === "ma") settleAbsolute(msg);
-        else if (msg.t === "gp") settleLater(padKey(msg), JSON.parse(json) as InputMsg);
+        if (msg.t === "ma" || msg.t === "gp") settle(msg, json);
         return; // mm and ms are relative: nothing to settle
       }
     }
     // A datagram `ma` can lose or trail the click, so repeat the position before the click.
     if (msg.t === "mb") {
       if (pendingMotion?.t === "ma") pendingMotion = undefined;
-      const abs = drop("ma");
+      const abs = takeAbsolute();
       if (abs) wire.reliable(abs);
-    } else if (msg.t === "ma") drop("ma");
-    else if (msg.t === "gp") {
-      // A reliable gp that replaces a settling datagram: a datagram sent before it can still
-      // arrive after it, and the host keeps a datagram's axes, so repeat the reliable state
-      // after the settle window to correct a late datagram.
-      if (drop(padKey(msg))) settleLater(padKey(msg), JSON.parse(JSON.stringify(msg)) as InputMsg);
+    } else if ((msg.t === "ma" || msg.t === "gp") && settling.has(settleKey(msg))) {
+      // A datagram sent before this state can still arrive after it, and the host would apply its
+      // position or axes, so repeat this state after the settle window.
+      settle(msg);
     }
     wire.reliable(msg);
   }
@@ -154,7 +151,8 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
     dispose() {
       disposed = true;
       pendingMotion = undefined;
-      for (const key of [...settling.keys()]) drop(key);
+      for (const s of settling.values()) clearTimeout(s.timer);
+      settling.clear();
     },
   };
 }

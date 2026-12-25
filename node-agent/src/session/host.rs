@@ -207,13 +207,7 @@ impl SessionHost {
         let device_nodes = self
             .devices
             .as_ref()
-            .map(|d| {
-                vec![
-                    d.keyboard_path.clone(),
-                    d.mouse_path.clone(),
-                    d.gamepad_path.clone(),
-                ]
-            })
+            .map(|d| d.device_nodes())
             .unwrap_or_default();
         let params = LaunchParams {
             session_id: &self.session_id,

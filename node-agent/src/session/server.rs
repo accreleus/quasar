@@ -205,9 +205,10 @@ fn handle_inbound(
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
     on_confirmed: Option<pipeline::OnConfirmed>,
+    numbering: pipeline::OfferNumbering,
 ) -> Result<()> {
     match msg {
-        SignalMsg::Answer { sdp, pc } => {
+        SignalMsg::Answer { sdp, pc, .. } => {
             if role != Role::Offerer {
                 tracing::warn!(
                     token = "signaling-unexpected-answer",
@@ -234,7 +235,7 @@ fn handle_inbound(
                 on_confirmed,
             )?;
         }
-        SignalMsg::Offer { sdp, pc } => {
+        SignalMsg::Offer { sdp, pc, .. } => {
             if role != Role::Answerer {
                 tracing::warn!(
                     token = "signaling-unexpected-offer",
@@ -317,13 +318,15 @@ fn handle_inbound(
             // This demo/relay-shared transport never threads a session id through
             // to here; a rare ICE-restart offer's "offer created" line stays
             // untagged (session="").
-            pipeline::restart_ice(target, out_tx.clone(), pc, String::new());
+            pipeline::restart_ice(target, out_tx.clone(), pc, String::new(), numbering);
         }
         SignalMsg::Error { message, .. } => tracing::warn!(
             token = "signaling-peer-error",
             "peer signaled error: {message}"
         ),
         SignalMsg::Bye => tracing::info!("peer signaled bye"),
+        // Host -> client only.
+        SignalMsg::TransportFailed { .. } => {}
     }
     Ok(())
 }
@@ -414,7 +417,7 @@ pub(crate) fn classify_inbound(
     from: impl FnOnce(&str) -> AnswerFrom,
 ) -> Inbound {
     match msg {
-        SignalMsg::Answer { sdp, pc } => {
+        SignalMsg::Answer { sdp, pc, .. } => {
             let from_displaced = pipeline::ice_ufrag(sdp)
                 .is_some_and(|ufrag| displaced.iter().any(|gone| gone == ufrag));
             if from_displaced {
@@ -440,6 +443,7 @@ pub(crate) fn classify_inbound(
 /// the P1-7 relay path (runner.rs drains inbound relay messages and calls this).
 /// Only the offerer applies answers; offers are ignored (we created the offer).
 /// `audio_webrtc` routes `pc: "audio"` messages to the audio webrtcbin (#304).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_inbound_as_offerer(
     msg: SignalMsg,
     webrtc: &gst::Element,
@@ -448,6 +452,7 @@ pub(crate) fn apply_inbound_as_offerer(
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
     on_confirmed: Option<pipeline::OnConfirmed>,
+    numbering: pipeline::OfferNumbering,
 ) -> anyhow::Result<()> {
     handle_inbound(
         msg,
@@ -458,6 +463,7 @@ pub(crate) fn apply_inbound_as_offerer(
         srd_fail_tx,
         srd_ok_tx,
         on_confirmed,
+        numbering,
     )
 }
 
@@ -508,6 +514,7 @@ where
                                 msg, webrtc, audio_webrtc, role, out_tx, Some(&srd_fail_tx),
                                 // The P1-5 demo/loopback path emits no trace events (it
                                 // has no session id and no control plane to send to).
+                                None,
                                 None,
                                 None,
                             )?,
@@ -588,10 +595,7 @@ mod inbound_tests {
     use crate::session::signaling::{IceCandidate, PcId, SignalMsg};
 
     fn answer(pc: PcId, ufrag: &str) -> SignalMsg {
-        SignalMsg::Answer {
-            sdp: format!("v=0\r\na=ice-ufrag:{ufrag}\r\n"),
-            pc: Some(pc),
-        }
+        SignalMsg::answer(format!("v=0\r\na=ice-ufrag:{ufrag}\r\n"), Some(pc))
     }
 
     fn ice() -> SignalMsg {

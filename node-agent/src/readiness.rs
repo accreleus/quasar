@@ -2244,7 +2244,7 @@ mod tests {
     fn a_host_where_no_render_node_opens_fails_listing_every_candidate() {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
-            return; // root opens anything; nothing to assert
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let root = FakeRoot::new("no-usable-gpu");
         root.file("dev/dri/renderD128", "")

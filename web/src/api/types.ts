@@ -34,6 +34,9 @@ export type LoginResponse = Omit<Schemas["LoginResponse"], "expires_at"> & {
 
 export interface MeResponse {
   user: User;
+  /** The server honours `Idempotency-Key` on a launch; absent on an older one
+   *  (control-api.md §Launch idempotency key). */
+  launch_idempotency_v1?: boolean;
 }
 
 /** semantics: control-api.md §errors */

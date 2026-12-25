@@ -39,6 +39,7 @@ pub(super) fn connect_negotiation_needed(
     out_tx: OutTx,
     pc: PcId,
     session_id: String,
+    numbering: OfferNumbering,
 ) {
     let weak = webrtc.downgrade();
     let offered = std::sync::atomic::AtomicBool::new(false);
@@ -49,7 +50,14 @@ pub(super) fn connect_negotiation_needed(
             return None;
         }
         tracing::info!("negotiation needed ({pc} PC) — creating offer");
-        create_offer(&webrtc, out_tx.clone(), pc, session_id.clone());
+        create_offer_with_options(
+            &webrtc,
+            out_tx.clone(),
+            pc,
+            None,
+            session_id.clone(),
+            numbering.clone(),
+        );
         None
     });
 }
@@ -78,17 +86,23 @@ fn munge_offer_sdp(sdp: &str) -> String {
         .join("\r\n")
 }
 
-fn create_offer(webrtc: &gst::Element, out_tx: OutTx, pc: PcId, session_id: String) {
-    create_offer_with_options(webrtc, out_tx, pc, None, session_id);
-}
+/// The session's ownership and the id of the transport making the offer: its offers are
+/// numbered as they are made (amendment 111 O1). `None` outside a session runtime.
+pub(crate) type OfferNumbering = Option<(Arc<crate::session::owner::Ownership>, u64)>;
 
 /// Generate a new offer with fresh ICE credentials while keeping the live
 /// pipeline and transceivers intact.
-pub(crate) fn restart_ice(webrtc: &gst::Element, out_tx: OutTx, pc: PcId, session_id: String) {
+pub(crate) fn restart_ice(
+    webrtc: &gst::Element,
+    out_tx: OutTx,
+    pc: PcId,
+    session_id: String,
+    numbering: OfferNumbering,
+) {
     let options = gst::Structure::builder("offer-options")
         .field("ice-restart", true)
         .build();
-    create_offer_with_options(webrtc, out_tx, pc, Some(options), session_id);
+    create_offer_with_options(webrtc, out_tx, pc, Some(options), session_id, numbering);
 }
 
 fn create_offer_with_options(
@@ -97,6 +111,7 @@ fn create_offer_with_options(
     pc: PcId,
     options: Option<gst::Structure>,
     session_id: String,
+    numbering: OfferNumbering,
 ) {
     let webrtc2 = webrtc.clone();
     let promise = gst::Promise::with_change_func(move |reply| {
@@ -110,7 +125,8 @@ fn create_offer_with_options(
                 return;
             }
         };
-        webrtc2.emit_by_name::<()>("set-local-description", &[&sdp, &None::<gst::Promise>]);
+        // Before the number is taken: an offer that cannot be sent must not become the
+        // answerable one.
         let sdp_text = match sdp.sdp().as_text() {
             Ok(t) => t,
             Err(e) => {
@@ -121,6 +137,18 @@ fn create_offer_with_options(
                 return;
             }
         };
+        // The guard must not outlive this statement: `webrtcbin` is called below.
+        let offer_seq = numbering
+            .as_ref()
+            .map(|(ownership, transport)| ownership.lock().offer_created(pc, *transport));
+        if offer_seq == Some(None) {
+            tracing::info!(
+                token = "signaling-offer-from-retired-transport",
+                "{pc} PC: dropped an offer its retired transport made"
+            );
+            return;
+        }
+        webrtc2.emit_by_name::<()>("set-local-description", &[&sdp, &None::<gst::Promise>]);
         let text = munge_offer_sdp(&sdp_text);
         // The TWCC negotiation surface (extmap + rtcp-fb): both absent is normal with ABR
         // off, but with ABR armed either one missing means rtpgccbwe is blind. The
@@ -134,10 +162,7 @@ fn create_offer_with_options(
             text.contains("transport-cc"),
             text.contains(super::ABS_CAPTURE_TIME_URI),
         );
-        let _ = out_tx.send(SignalMsg::Offer {
-            sdp: text,
-            pc: Some(pc),
-        });
+        let _ = out_tx.send(SignalMsg::offer(text, pc, offer_seq.flatten()));
     });
     webrtc.emit_by_name::<()>("create-offer", &[&options, &promise]);
 }
@@ -233,10 +258,7 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
             }
         };
         tracing::info!("answer created ({} bytes) — sending to agent", text.len());
-        let _ = out_tx.send(SignalMsg::Answer {
-            sdp: text,
-            pc: None,
-        });
+        let _ = out_tx.send(SignalMsg::answer(text, None));
     });
     webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
 }
@@ -921,7 +943,7 @@ fn record_media_evidence(
 /// #302). The `Connected`/`Completed` line is the transport-established acceptance signal.
 ///
 /// `devices` is `None` on the test-src pipeline and the answerer. When present,
-/// `Failed`/`Closed`/`Disconnected` triggers `release_all()` so a key held at disconnect
+/// `Failed`/`Closed`/`Disconnected` triggers `release_viewer()` so a key held at disconnect
 /// does not stay stuck in the compositor and game; releasing on a transient `Disconnected`
 /// is intentional, since a stuck key is worse than a dropped hold. With `webtransport` the
 /// release goes through the session's media client: it lifts nothing unless this transport's
@@ -937,6 +959,7 @@ pub(super) fn connect_state_logging(
 ) {
     let ice_trace = trace_tx.clone();
     let ice_sid = session_id.clone();
+    let dtls_owner = ice_owner.clone();
     // Survives ICE restarts: a failure after the first connection is a dropped session.
     let connected_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     webrtc.connect_notify(Some("ice-connection-state"), move |webrtc, _pspec| {
@@ -988,6 +1011,11 @@ pub(super) fn connect_state_logging(
         tracing::info!("peer connection state: {state:?}");
         if state == gstreamer_webrtc::WebRTCPeerConnectionState::Connected {
             tracing::info!("✅ PEER CONNECTION CONNECTED");
+            // `connected` needs the DTLS handshake complete (amendment 111 H6). Recorded
+            // under the lock the ICE failure edge takes, so the two observations are ordered.
+            if let Some((ref ownership, pc, transport)) = dtls_owner {
+                ownership.lock().record_dtls(pc, transport);
+            }
         }
         if matches!(
             state,
@@ -1000,7 +1028,7 @@ pub(super) fn connect_state_logging(
                 .as_ref()
                 .is_some_and(|side| side.disconnected(gone));
             if let Some(d) = devices.as_ref().filter(|_| !gated) {
-                if let Err(e) = d.release_all() {
+                if let Err(e) = d.release_viewer() {
                     tracing::warn!(
                         token = "disconnect-release-all-failed",
                         "release_all on disconnect failed: {e:#}"
@@ -1029,9 +1057,25 @@ pub(super) fn connect_state_logging(
     });
 }
 
+/// The DataChannel `pong` (protocol/input.md §Clock sync), with amendment 122's `frames`
+/// when the session has counters.
+fn data_channel_pong(
+    id: i64,
+    host_ts: i64,
+    frames: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut pong = serde_json::json!({ "t": "pong", "id": id, "ts": host_ts });
+    if let Some(frames) = frames {
+        pong["frames"] = frames;
+    }
+    pong
+}
+
 /// Wire the "input" DataChannel: log open, and translate each inbound message into device
 /// input via `sink` (`None` under `use_test_src`). With `webtransport`, only while this
-/// transport's peer holds the session.
+/// transport's peer holds the session. `metrics` feeds `pong.frames`; it is weak because
+/// the channel belongs to the encode pipeline, whose elements the metrics' hooks hold.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn connect_data_channel_open(
     data_channel: &glib::Object,
     sink: InputSink,
@@ -1040,6 +1084,7 @@ pub(super) fn connect_data_channel_open(
     width: i32,
     height: i32,
     transport_mode: &'static str,
+    metrics: Option<std::sync::Weak<SessionMetrics>>,
 ) {
     let label: String = data_channel.property("label");
 
@@ -1071,8 +1116,11 @@ pub(super) fn connect_data_channel_open(
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as i64;
-                    let pong = serde_json::json!({ "t": "pong", "id": id, "ts": host_ts });
-                    let pong_str = pong.to_string();
+                    let frames = metrics
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .map(|m| m.pong_frames());
+                    let pong_str = data_channel_pong(id, host_ts, frames).to_string();
                     if let Ok(ch) = values[0].get::<glib::Object>() {
                         ch.emit_by_name::<()>("send-string", &[&pong_str]);
                     }
@@ -1405,7 +1453,7 @@ pub(crate) fn dtls_started(webrtc: &gst::Element) -> bool {
 /// place the verdict shows: no property, signal or bus message, and DTLS reads
 /// `connected` either way. One receive bin per `webrtcbin` (`max-bundle`). `None` when
 /// it is not there to ask, which must read as no verdict.
-fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
+pub(crate) fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
     let receive = webrtc
         .downcast_ref::<gst::Bin>()?
         .children()
@@ -1622,16 +1670,35 @@ pub(crate) fn apply_remote_description(
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer,
-        finish_remote_description, make_webrtcbin, munge_offer_sdp, refuses_video,
-        remote_description_error, remote_description_failure_reason, set_audio_receive_latency,
-        signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
+        answer_from, answer_is_duplicate, data_channel_pong, enable_video_fec,
+        error_is_stale_answer, finish_remote_description, make_webrtcbin, munge_offer_sdp,
+        refuses_video, remote_description_error, remote_description_failure_reason,
+        set_audio_receive_latency, signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
     };
     use gstreamer as gst;
     use gstreamer::prelude::*;
 
     fn init() {
         gst::init().unwrap();
+    }
+
+    /// Amendment 122: without counters the pong is an older host's, byte for byte in
+    /// meaning; with them it gains `frames` and nothing else.
+    #[test]
+    fn the_data_channel_pong_carries_frames_only_when_the_session_has_counters() {
+        assert_eq!(
+            data_channel_pong(17, 5, None),
+            serde_json::json!({ "t": "pong", "id": 17, "ts": 5 })
+        );
+        let metrics = crate::session::metrics::SessionMetrics::new("off", 60);
+        metrics.record_compositor_frame(None);
+        assert_eq!(
+            data_channel_pong(17, 5, Some(metrics.pong_frames())),
+            serde_json::json!({
+                "t": "pong", "id": 17, "ts": 5,
+                "frames": { "captured": 1, "encoded": 0 },
+            })
+        );
     }
 
     /// A standalone webrtcbin with transceiver 0 realized. webrtcbin creates it lazily on
