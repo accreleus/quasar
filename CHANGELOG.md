@@ -83,7 +83,7 @@ own; the two do not move together, and that is deliberate.
 - The Home layout editor can save again when the stored layout holds a section kind this server does not know (after a downgrade, say). It names that section, leaves it out of the list and removes it on Save; before, the server refused the whole layout (#1840).
 - Home and Library no longer say "Your library is empty" for a moment before the library starts to load (#1845).
 - Home no longer draws the library and then pushes it down when your layout arrives: it shows "Loading…" until the layout is known (#1846).
-- The Home layout editor also handles a section whose settings this server does not accept, and a layout with only sections it does not know: it names them, and Save removes them. The notice is now announced by screen readers (#1851).
+- The Home layout editor can also save a layout whose section carries extra settings this server does not accept (it keeps the section and clears those settings), and one with only sections it does not know. Its notice says what Save clears or removes, and that a removed section cannot be added back there; screen readers now announce it (#1851).
 - **Dev tooling:** the `user-account` validation journey reads the username from the current profile card; it waited for a heading the card no longer has and timed out (#1841).
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
 - The launch flash was blocky in Safari on large screens (#1819).

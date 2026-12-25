@@ -13,7 +13,7 @@ import { Switch } from "../../../components/TextField";
 import { moveItem } from "../../../lib/moveItem";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
-import { HOME_KIND_LABEL, isSaveable, type HomeKind } from "./homeLayout";
+import { HOME_KIND_LABEL, isKnown, type HomeKind } from "./homeLayout";
 
 const SOURCE_LINE: Record<HomeScope, Record<HomeLayout["source"], string>> = {
   "/me/home": {
@@ -40,15 +40,23 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   // null = untouched: the rows follow the server.
   const [draft, setDraft] = useState<HomeSection[] | null>(null);
   const stored = layout.data?.sections ?? [];
-  const sections = draft ?? stored.filter(isSaveable);
-  // A read serves what a newer server stored; a write refuses it.
-  const unsupported = stored.filter((s) => !isSaveable(s));
+  const sections = draft ?? stored.filter((s) => isKnown(s.kind));
+  // A read serves what a newer server stored; a write refuses the whole layout for an unknown kind or any params.
+  const unsupported = stored.filter((s) => !isKnown(s.kind));
+  const withParams = sections.filter((s) => Object.keys(s.params).length > 0);
+  const titles = (list: HomeSection[]) => list.map((s) => s.title).join(", ");
+  const notice = [
+    unsupported.length > 0 && `Not supported here, removed when you save, and cannot be added back here: ${titles(unsupported)}`,
+    withParams.length > 0 && `Extra settings not supported here, and cleared when you save: ${titles(withParams)}`,
+  ]
+    .filter(Boolean)
+    .join(". ");
 
   const applied = (next: HomeLayout) => {
     layout.setData(() => next);
     setDraft(null);
   };
-  const save = useAdminAction(() => putHomeLayout(token ?? "", scope, sections), {
+  const save = useAdminAction(() => putHomeLayout(token ?? "", scope, sections.map((s) => ({ ...s, params: {} }))), {
     success: "Home layout saved",
     failure: "Could not save the Home layout",
     onSuccess: applied,
@@ -112,10 +120,7 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
         );
       })}
       {/* Mounted before it has text: a live region that arrives filled is not announced. */}
-      <p className="hint m0 mt3" aria-live="polite">
-        {unsupported.length > 0 &&
-          `Not supported here, and removed when you save: ${unsupported.map((s) => s.title).join(", ")}`}
-      </p>
+      <p className="hint m0 mt3" aria-live="polite">{notice}</p>
       {layout.data && (
         <div className="row between wrap gap3 mt3">
           <p className="hint m0" role="status">
