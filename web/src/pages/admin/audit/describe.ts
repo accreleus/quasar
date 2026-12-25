@@ -37,6 +37,7 @@ const ACTION_VERBS: Record<string, string> = {
   "host.drain": "drained",
   "host.idle_apply.approve": "approved an idle apply on",
   "host.idle_apply.cancel": "cancelled an idle apply on",
+  "host.journal.accept_restored": "accepted restored journal history on",
   "host.policy.update": "changed policy settings on",
   "host.policy.retry": "retried a settings group on",
   "host.readiness_override.cleared": "cleared a readiness override on",

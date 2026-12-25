@@ -208,6 +208,35 @@ loads the dump into a fresh database, starts that version's control plane and wa
 report healthy; a restart part-way continues it. Details: `docs/configuration.md` "A migrating
 control-plane update, and `restore`".
 
+**After a restore, the database is older than the hosts' agents.** From 0.6.9 on, the control
+plane handles both things that follow:
+
+- **Setting changes.** An agent refuses a change numbered lower than one it already took. When
+  each agent reconnects, the control plane renumbers that host's settings above the agent's.
+  Saved values do not change. A renumbered setting shows as pending until the host confirms it;
+  one that needs a host restart waits for your approval, even if the value is the same.
+  A setting you changed after the restore and before its host reconnected can still be
+  refused by the host (`revision_conflict`) when one of its values is Automatic or left to the
+  deployment setting. It shows as failed, or, if it needs a host restart, stays pending after
+  you approve it: save it again.
+  A setting that needs a host restart is offered for approval again when the restored record
+  says it is applied and the host verifiably runs something else.
+- **A host held for "Agent journal review".** A host that restarted for a setting change after
+  the dump was taken stays `draining`: its agent's journal records a change the database has no
+  record of. In Fleet, open the host and choose **Review entries** on that line, check the
+  list, and accept it as restored history. The host takes sessions again within a few seconds.
+  Accepting changes no setting and runs nothing on the host.
+  - A change the agent is still working on cannot be accepted. Open the list again when the
+    agent has finished it.
+  - An `uncertain` entry cannot be accepted, and there is no repair for it yet. Removing the
+    host and adding it again does not help: the agent keeps its journal on the machine, and the
+    re-added host stays held.
+
+**Both need the version you go back to to be 0.6.9 or later**, because the control plane that
+runs after a restore is the older one. A restore back to 0.6.8 or earlier has neither: there a
+held host needs the manual steps in the 0.6.8 release notes ("Known limits"), and setting
+changes are refused until enough later edits pass the agent's numbering.
+
 After a restore, **Apply history** shows an update that had worked as failed: "The update worked
 and was then rolled back", reason `rolled_back` in the API. The dump holds that update still in
 progress, so the restored control plane asks the recovery actor how it ended. The actor is not

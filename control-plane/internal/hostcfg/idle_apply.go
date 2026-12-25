@@ -168,6 +168,9 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	if snapshotKind == "verified" {
 		factKind = "last_verified_group_digest"
 	}
+	// This connection's verified snapshot outranks the recorded application: a
+	// restored database can record one the host has since left. A seed proves neither.
+	applied := status == "applied" && !(snapshotKind == "verified" && appliedDigest != nil && snapshotDigest != *appliedDigest)
 	preview.Prerequisites = append(preview.Prerequisites, ApprovalFact{Kind: factKind, ID: snapshotDigest})
 	acceptedDigest, err := acceptedAttemptSetDigest(ctx, db, hostID, group)
 	if err != nil {
@@ -223,7 +226,7 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	if err != nil {
 		return nil, err
 	}
-	if status == "applied" && !slices.ContainsFunc(choices, func(row choiceRow) bool {
+	if applied && !slices.ContainsFunc(choices, func(row choiceRow) bool {
 		selected, _ := policyGroup(row.key)
 		return selected == group && row.source == "automatic"
 	}) {
@@ -349,7 +352,7 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	// A failed group stays offerable: after a released recovery hold its snapshot
 	// is no proof of what runs.
 	if len(automaticKeys) != 0 && appliedDigest != nil && *appliedDigest == calculated &&
-		(status == "applied" || status == "pending" && snapshotKind == "verified" && snapshotDigest == calculated) {
+		(applied || status == "pending" && snapshotKind == "verified" && snapshotDigest == calculated) {
 		preview.active = &activeResolution{connection: *gateConnection, observedAt: snapshotAt}
 		return preview, nil
 	}
@@ -364,9 +367,20 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	return preview, nil
 }
 
+// knownAcceptedAttemptsSQL is the one definition of the accepted records the
+// control plane knows on host $1: started attempts, and restored history an
+// administrator ever accepted, which has no attempt row (#1865). The agent never
+// prunes a record and hashes every one, so the journal omission check and the
+// accepted_attempts digest both read this and nothing else. A history row whose
+// entry changed since stays in it: until that is reviewed the journal gate is not
+// complete and no grant is built, and once complete each row reads as the journal does.
+const knownAcceptedAttemptsSQL = `(SELECT id::text AS id,group_key,scope,phase FROM host_config_attempts
+		WHERE host_id=$1::uuid AND started_at IS NOT NULL
+		UNION ALL SELECT attempt_id::text,group_key,'restart',phase FROM host_journal_restored_history
+		WHERE host_id=$1::uuid AND accepted_at IS NOT NULL) known`
+
 func acceptedAttemptSetDigest(ctx context.Context, db idleQueryDB, hostID, group string) (string, error) {
-	rows, err := db.Query(ctx, `SELECT id::text,phase FROM host_config_attempts
-		WHERE host_id=$1::uuid AND group_key=$2 AND started_at IS NOT NULL ORDER BY id::text`, hostID, group)
+	rows, err := db.Query(ctx, `SELECT id,phase FROM `+knownAcceptedAttemptsSQL+` WHERE group_key=$2 ORDER BY id`, hostID, group)
 	if err != nil {
 		return "", err
 	}
