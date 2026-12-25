@@ -29,7 +29,7 @@ func (h *Handler) handleIdleApply(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid idle approval")
 		return
 	}
-	attempt, err := h.store.ApproveIdleApply(r.Context(), r.PathValue("id"), req.Group, req.ApprovalReview)
+	attempt, err := h.store.ApproveIdleApply(r.Context(), r.PathValue("id"), req.Group, req.ApprovalReview, actorID(r))
 	switch {
 	case err == nil:
 		httpx.WriteJSON(w, http.StatusAccepted, attempt)
@@ -74,7 +74,7 @@ func (h *Handler) handleCancelIdleApply(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid attempt ID")
 		return
 	}
-	attempt, err := h.store.CancelIdleApply(r.Context(), r.PathValue("id"), r.PathValue("attempt_id"))
+	attempt, err := h.store.CancelIdleApply(r.Context(), r.PathValue("id"), r.PathValue("attempt_id"), actorID(r))
 	switch {
 	case err == nil && attempt.Phase == "cancel_pending":
 		httpx.WriteJSON(w, http.StatusAccepted, attempt)
