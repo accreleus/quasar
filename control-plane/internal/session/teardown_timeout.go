@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -190,29 +192,63 @@ func (c *Coordinator) teardownReleased(hostID string, ids []string, err error) {
 	for _, id := range ids {
 		c.log.Info("host finished a session that ended before it said so; its GPU and home are free",
 			"host_id", hostID, "session_id", id)
-		c.fireConsoleReeval(&hostID, id)
+	}
+	// Not fireConsoleReeval: the row's end already ran it, and a second run
+	// would record a user's stop again after the display had cleared it.
+	if len(ids) > 0 && c.ConsoleRecheck != nil {
+		go c.ConsoleRecheck(context.Background(), hostID)
 	}
 }
 
 // logTeardownHolds names the held sessions when a launch is refused for capacity:
 // a held GPU shows free slots, and nothing else in the log says why it took none.
-func (c *Coordinator) logTeardownHolds(ctx context.Context) {
-	if c == nil {
-		return
+// pinHost is the host the launch was pinned to, "" for none: then no hold is
+// known to be the cause, and the line says only that they are in force.
+func (c *Coordinator) logTeardownHolds(ctx context.Context, pinHost string) {
+	msg := "launch refused for capacity on a host with a GPU held by a session that host has not finished ending"
+	if pinHost == "" {
+		msg = "launch refused for capacity; teardown holds in force"
 	}
+	for _, h := range c.teardownHoldsToLog(ctx, pinHost) {
+		c.log.Warn(msg, "session_id", h.id, "host_id", h.host, "gpu_id", h.gpu, "held_s", h.heldSecs)
+	}
+}
+
+type loggedHold struct {
+	id, host, gpu string
+	heldSecs      int
+}
+
+// teardownHoldsToLog is the holds on pinHost (every host for "") not returned in
+// the last minute: a refused launch is retried every few seconds.
+func (c *Coordinator) teardownHoldsToLog(ctx context.Context, pinHost string) []loggedHold {
 	rows, err := c.store.pool.Query(ctx, `SELECT id::text, host_id::text, gpu_id::text,
 		COALESCE(extract(epoch FROM now() - ended_at), 0)::int
-		FROM sessions WHERE teardown_held AND host_id IS NOT NULL AND gpu_id IS NOT NULL`)
+		FROM sessions WHERE teardown_held AND host_id IS NOT NULL AND gpu_id IS NOT NULL
+		  AND ($1::text = '' OR host_id::text = $1::text)`, pinHost)
 	if err != nil {
-		return
+		return nil
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, host, gpu string
-		var heldSecs int
-		if rows.Scan(&id, &host, &gpu, &heldSecs) == nil {
-			c.log.Warn("launch refused for capacity while a GPU is held by a session its host has not finished ending",
-				"session_id", id, "host_id", host, "gpu_id", gpu, "held_s", heldSecs)
-		}
+	holds, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (loggedHold, error) {
+		var h loggedHold
+		return h, row.Scan(&h.id, &h.host, &h.gpu, &h.heldSecs)
+	})
+	if err != nil {
+		return nil
 	}
+	now := time.Now()
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	if c.holdLogged == nil {
+		c.holdLogged = map[string]time.Time{}
+	}
+	maps.DeleteFunc(c.holdLogged, func(_ string, at time.Time) bool { return now.Sub(at) >= time.Minute })
+	holds = slices.DeleteFunc(holds, func(h loggedHold) bool {
+		_, recent := c.holdLogged[h.id]
+		return recent
+	})
+	for _, h := range holds {
+		c.holdLogged[h.id] = now
+	}
+	return holds
 }

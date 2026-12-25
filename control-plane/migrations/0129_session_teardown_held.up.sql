@@ -1,5 +1,5 @@
--- #1880 (schema.md, amendment 124): a session the control plane ended at the teardown
--- bound while its host still listed it. Read by placement and by the home guard.
+-- #1880 (schema.md, amendment 124): a session the control plane ended, at the teardown
+-- bound or in a reconnect reap, before its host said so. Read by placement and the home guard.
 BEGIN;
 
 ALTER TABLE sessions ADD COLUMN teardown_held boolean NOT NULL DEFAULT false;

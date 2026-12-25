@@ -136,6 +136,9 @@ type Coordinator struct {
 	// the declined runtime's dimensions until a retried proof succeeds (under
 	// stopMu).
 	unappliedProofs map[string]map[string]struct{}
+	// holdLogged: teardown-held session id -> when logTeardownHolds last named
+	// it (under stopMu).
+	holdLogged map[string]time.Time
 
 	// forgetters hold per-session in-memory state to drop when a session goes
 	// terminal (#402). Written once at construction, read-only after, so no lock
@@ -148,6 +151,10 @@ type Coordinator struct {
 	// would cycle. nil is a valid no-op, and it is only ever called after the
 	// transition commits — never on the lifecycle transaction's critical path.
 	ConsoleReeval func(ctx context.Context, hostID, sessionID string)
+
+	// ConsoleRecheck re-runs console auto-start on a host with no session end to
+	// record; wired to agentws.Handler.ConsoleHoldReleased. nil is a no-op.
+	ConsoleRecheck func(ctx context.Context, hostID string)
 }
 
 // NewCoordinator builds a Coordinator.

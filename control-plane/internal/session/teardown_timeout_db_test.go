@@ -240,6 +240,32 @@ func TestAClaimOfAParkedSessionPassesATeardownHoldOnItsGPU(t *testing.T) {
 	}
 }
 
+// The hold log names only the refused launch's pinned host, and each hold once a minute.
+func TestTeardownHoldsAreLoggedForThePinnedHostOnceAMinute(t *testing.T) {
+	r := newReapServer(t, "holdlog@test.local", "holdloguser")
+	ctx := context.Background()
+	sess := r.running(t, r.s.appID, false)
+	must(t, exec(t, r.pool, `UPDATE sessions SET state = 'stopped', ended_at = now(), end_reason = 'other',
+		teardown_held = true WHERE id = $1::uuid`, sess.ID))
+
+	if got := r.coord.teardownHoldsToLog(ctx, "00000000-0000-4000-8000-000000001880"); len(got) != 0 {
+		t.Fatalf("a launch pinned to another host is told of %+v", got)
+	}
+	got := r.coord.teardownHoldsToLog(ctx, r.s.hostID)
+	if len(got) != 1 || got[0].id != sess.ID || got[0].host != r.s.hostID {
+		t.Fatalf("holds for the pinned host = %+v, want the one session %s", got, sess.ID)
+	}
+	if again := r.coord.teardownHoldsToLog(ctx, ""); len(again) != 0 {
+		t.Fatalf("the same hold is named again within a minute: %+v", again)
+	}
+	r.coord.stopMu.Lock()
+	r.coord.holdLogged[sess.ID] = time.Now().Add(-time.Minute)
+	r.coord.stopMu.Unlock()
+	if later := r.coord.teardownHoldsToLog(ctx, ""); len(later) != 1 {
+		t.Fatalf("an unpinned launch a minute later is told of %+v, want the hold", later)
+	}
+}
+
 func TestStoppingRetryAfterNeverPointsPastTheBound(t *testing.T) {
 	r := newReapServer(t, "teardownretry@test.local", "teardownretry")
 	app := seedManagedApp(t, r.pool, `{"image":"teardown:1"}`)

@@ -58,8 +58,8 @@
 //! ([`step_allowance`], less [`after_quit_reserve`]). An engine call and a pipeline
 //! NULL cannot be interrupted from their own thread: past the deadline the agent's
 //! sweep stops the runtime's containers itself ([`kill_due`]), again every
-//! [`KILL_RETRY`] until none is left, and still reports nothing until the runner
-//! has finished, so nothing is reported free that is not.
+//! [`KILL_RETRY`] while the runner has not finished (it can still start one), and
+//! reports nothing until it has, so nothing is reported free that is not.
 //!
 //! # Audio ordering
 //!
@@ -94,8 +94,8 @@ pub const TEARDOWN_BOUND: Duration = Duration::from_secs(90);
 
 /// Kept back from the game-quit wait for what follows it: a container stop of
 /// `stop_timeout` (`QUASAR_APP_STOP_TIMEOUT_SECS`), [`STOP_RETRY_BUDGET`] and one
-/// more stop. 32 s at the default; from 39 s up it exceeds the bound, and the
-/// forced stop at the deadline can cut the configured grace short.
+/// more stop. 32 s at the default. At 39 s it equals the bound and the quit wait
+/// gets nothing; above that the forced stop at the deadline can cut the grace short.
 pub fn after_quit_reserve(stop_timeout: Duration) -> Duration {
     stop_timeout * 2 + STOP_RETRY_BUDGET
 }
@@ -105,8 +105,7 @@ const KILL_RETRY: Duration = Duration::from_secs(30);
 
 struct Clock {
     deadline: Instant,
-    /// When the sweep may next force the containers; `None` while one runs, and
-    /// for good once none is left.
+    /// When the sweep may next force the containers; `None` while one runs.
     next_kill: Option<Instant>,
     /// Forced stops started so far.
     kills: u32,
@@ -169,12 +168,12 @@ pub fn kill_due(runtime: &str, now: Instant) -> Option<u32> {
     })
 }
 
-/// A forced stop ended. `gone`: no container of the runtime is left, so nothing
-/// is forced again; otherwise the sweep may try once more after [`KILL_RETRY`].
-pub fn kill_done(runtime: &str, gone: bool) {
+/// A forced stop ended; the sweep forces again after [`KILL_RETRY`]. Also when it
+/// found no container: a runner stuck before its launch can still start one.
+pub fn kill_done(runtime: &str) {
     with_clocks(|clocks| {
         if let Some(clock) = clocks.get_mut(runtime) {
-            clock.next_kill = (!gone).then(|| Instant::now() + KILL_RETRY);
+            clock.next_kill = Some(Instant::now() + KILL_RETRY);
         }
     })
 }
@@ -183,12 +182,11 @@ pub fn kill_done(runtime: &str, gone: bool) {
 /// panic too: an attempt that never did would be the last.
 pub struct KillAttempt {
     pub runtime: String,
-    pub gone: bool,
 }
 
 impl Drop for KillAttempt {
     fn drop(&mut self) {
-        kill_done(&self.runtime, self.gone);
+        kill_done(&self.runtime);
     }
 }
 
@@ -828,7 +826,7 @@ mod tests {
         assert_eq!(kill_due("bound-b", now), None, "inside the bound");
         assert_eq!(kill_due("bound-b", at), Some(1));
         assert_eq!(kill_due("bound-b", far), None, "one is running");
-        kill_done("bound-b", false);
+        kill_done("bound-b");
         assert_eq!(kill_due("bound-b", Instant::now()), None, "the retry waits");
         assert_eq!(kill_due("bound-b", Instant::now() + KILL_RETRY), Some(2));
         forget("bound-b");
@@ -836,12 +834,13 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_stop_that_left_no_container_is_the_last() {
-        let far = Instant::now() + TEARDOWN_BOUND * 4;
+    fn a_container_that_appears_after_an_empty_forced_stop_is_forced_later() {
         let at = deadline("bound-c");
         assert_eq!(kill_due("bound-c", at), Some(1));
-        kill_done("bound-c", true);
-        assert_eq!(kill_due("bound-c", far), None, "nothing is left to force");
+        // The stop found no container; the runner is still stuck and may start one.
+        kill_done("bound-c");
+        assert_eq!(kill_due("bound-c", Instant::now()), None, "the retry waits");
+        assert_eq!(kill_due("bound-c", Instant::now() + KILL_RETRY), Some(2));
         forget("bound-c");
     }
 
@@ -853,7 +852,6 @@ mod tests {
         // As the kill thread's unwind drops it.
         drop(KillAttempt {
             runtime: "bound-d".into(),
-            gone: false,
         });
         assert_eq!(kill_due("bound-d", far), Some(2));
         forget("bound-d");

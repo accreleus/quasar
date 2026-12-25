@@ -7009,7 +7009,7 @@ impl SessionManager {
     /// containers from here, off the control loop. The entry stays in `running`, so it is
     /// still listed in heartbeats and no terminal is sent: the runner may hold the GPU,
     /// and a container that would not stop holds the home (agent-api.md, amendment 124).
-    /// `attempt` counts from 1; a later one follows a stop that left containers behind.
+    /// `attempt` counts from 1; one follows every 30 s while the runner has not ended.
     fn force_overdue_teardown(&self, session_id: &str, runtime_id: String, attempt: u32) {
         if attempt == 1 {
             error!(
@@ -7025,9 +7025,8 @@ impl SessionManager {
         let spawned = std::thread::Builder::new()
             .name("quasar-td-kill".into())
             .spawn(move || {
-                let mut kill = crate::session::teardown::KillAttempt {
+                let kill = crate::session::teardown::KillAttempt {
                     runtime: runtime_id,
-                    gone: false,
                 };
                 let gone = retire.as_ref().map_or_else(
                     || {
@@ -7039,12 +7038,11 @@ impl SessionManager {
                     },
                     |retire| retire(&kill.runtime),
                 );
-                kill.gone = gone;
                 if gone {
                     info!(
                         token = "session-teardown-containers-gone",
                         "session {session_id}: no container of the overdue teardown is left \
-                         (attempt {attempt}); waiting for its runner"
+                         (attempt {attempt}); checking again while its runner has not ended"
                     );
                 } else {
                     warn!(
@@ -7059,7 +7057,7 @@ impl SessionManager {
                 token = "session-teardown-kill-unspawned",
                 "could not start the overdue teardown's container stop for {unspawned}: {e}"
             );
-            crate::session::teardown::kill_done(&unspawned, false);
+            crate::session::teardown::kill_done(&unspawned);
         }
     }
 

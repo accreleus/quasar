@@ -688,7 +688,6 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		// right after a peer's DELETE bounces here for the ~15 s that teardown
 		// takes. Retry-After lets a polling client wait rather than error (#494).
 		retryAfter, reason := capacityExhaustedRetryAfterSeconds, ""
-		h.coord.logTeardownHolds(r.Context())
 		var claim *ParkedClaimRefusedError
 		if errors.As(err, &claim) {
 			retryAfter = parkedClaimRetryAfterSeconds
