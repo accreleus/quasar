@@ -168,6 +168,11 @@ func TestAnAdopterWhoseStopRanOverTheTeardownBoundOwesItsProof(t *testing.T) {
 	if _, err := f.store.EndOverdueStop(ctx, q); err != nil {
 		t.Fatalf("end the overdue stop: %v", err)
 	}
+	// An agent leaves out of its heartbeat an adopter still waiting for the old runtime
+	// (agent.rs, running_ids), which ends the teardown hold before either proof.
+	if ids, err := f.store.ReleaseTeardownHolds(ctx, f.hostID, []string{k}); err != nil || len(ids) != 1 || ids[0] != q {
+		t.Fatalf("released teardown holds = %v, %v, want the adopter's", ids, err)
+	}
 
 	f.proof(k)
 	f.wantHolder(t, "after the old runtime's proof", q)
