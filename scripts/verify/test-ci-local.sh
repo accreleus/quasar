@@ -274,12 +274,11 @@ image '[ "$1" != exec ] || { cat > "$0.stdin"; exit 9; }'             # the prep
 expect 9 "" env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-rust.sh" start img
 grep -q '^for element in interpipesink waylanddisplaysrc; do$' "$work/bin/docker.stdin" || fail "ci-rust.sh sent no preparation"
 d="$work/prune/node-agent/target/debug"
-mkdir -p "$work/prune/scripts/verify" "$d"/{incremental,deps,.fingerprint/quasar-a,.fingerprint/serde-b,build}
+mkdir -p "$work/prune/scripts/verify" "$d"/{incremental,build/{quasar-a,gst-plugin-pyrowave,serde}/h/out}
 cp "$repo/scripts/verify/ci-cargo-prune.sh" "$work/prune/scripts/verify/"
-touch "$d"/{quasar,deps/libserde.rlib,deps/libquasar.rlib}
-for f in "$d"/deps/{a_test,libm.so}; do stub "$f" :; done
+touch "$d"/{quasar,build/serde/h/out/libserde.rlib}
 expect 0 "" bash "$work/prune/scripts/verify/ci-cargo-prune.sh"
-[ "$(cd "$d" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "./.fingerprint ./.fingerprint/serde-b ./build ./deps ./deps/libm.so ./deps/libserde.rlib " ] ||
+[ "$(cd "$d" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "./build ./build/serde ./build/serde/h ./build/serde/h/out ./build/serde/h/out/libserde.rlib " ] ||
   fail "ci-cargo-prune.sh left: $(cd "$d" && find . -mindepth 1)"
 
 # ── ci-local.sh ──────────────────────────────────────────────────────────────
