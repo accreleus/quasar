@@ -436,7 +436,7 @@ struct ScanHostEnv {
     deadline: Instant,
     #[cfg(test)]
     root_owner_override: Option<(u32, u32)>,
-    /// Fails the descriptor open of `root_path` after the home walk, as a swap could.
+    /// Drops the home's descriptor after the home walk.
     #[cfg(test)]
     fail_root_open: bool,
 }
@@ -588,26 +588,17 @@ fn scan_root_path_with(
         ));
     }
 
-    match probe_dir(&root_path) {
-        // Any metadata error reads as not provisioned yet: nothing to scan, not an error.
-        DirProbe::Missing => {
-            return Ok(ScanOutcome {
-                entries: Vec::new(),
-                incomplete: false,
-                counts: SkipCounts::default(),
-            });
-        }
-        DirProbe::Real => {}
-        DirProbe::SymlinkOrNotDir => {
-            debug!(
-                token = "library-scan-path-not-a-dir",
-                "library-scan: scan {} root_path is not a real directory — refusing", scan.scan_id
-            );
-            return Err(root_not_a_dir());
-        }
-    }
+    let Some(home) = open_home(configured_root, &root_path)? else {
+        // Not provisioned yet: nothing to scan, not an error.
+        return Ok(ScanOutcome {
+            entries: Vec::new(),
+            incomplete: false,
+            counts: SkipCounts::default(),
+        });
+    };
 
     let mut home_walk = walk_home_until(
+        &home,
         &root_path,
         &scan.relative_roots,
         scan.max_entries,
@@ -632,7 +623,7 @@ fn scan_root_path_with(
     let mut counts = SkipCounts::default();
     // Without the home's descriptor the amendment-115 reads are skipped and the home
     // walk's result stands.
-    let root = home_walk.root.take();
+    let root = Some(home);
     #[cfg(test)]
     let root = root.filter(|_| !env.fail_root_open);
     let Some((root_fd, root_owner)) = root.and_then(|fd| {
@@ -676,28 +667,43 @@ fn has_traversal(p: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-enum DirProbe {
-    Missing,
-    Real,
-    SymlinkOrNotDir,
-}
-
-/// Probe a path without following a final symlink. Distinguishes "doesn't
-/// exist yet" (nothing to scan) from "exists but is a symlink or not a
-/// directory" (refused — no more trusted than the control plane's path itself).
-fn probe_dir(path: &Path) -> DirProbe {
-    match std::fs::symlink_metadata(path) {
-        Err(_) => DirProbe::Missing,
-        Ok(m) if m.file_type().is_symlink() => DirProbe::SymlinkOrNotDir,
-        Ok(m) if m.is_dir() => DirProbe::Real,
-        Ok(_) => DirProbe::SymlinkOrNotDir,
+/// Opens the home at `root_path` by stepping down from `configured_root`, so a
+/// `{user}` or `{app}` folder swapped for a symlink fails the scan instead of leading it
+/// out of the root. The configured root is the operator's own path and may be a symlink.
+///
+/// `None` is a home that is absent, or unreachable through a directory's permissions.
+/// Any other error fails the scan, as in [`read_failure`].
+fn open_home(configured_root: &Path, root_path: &Path) -> Result<Option<std::fs::File>, ScanError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let rel = root_path.strip_prefix(configured_root).map_err(|_| {
+        ScanError::new(CLASS_ROOT_OUTSIDE, "root_path outside configured home root")
+    })?;
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(configured_root);
+    let home = root.and_then(|root| {
+        rel.iter().try_fold(root, |dir, name| {
+            crate::nofollow_dir::path_dir_at(&dir, name)
+        })
+    });
+    match home {
+        Ok(home) => Ok(Some(home)),
+        Err(e) if crate::nofollow_dir::is_symlink_or_not_dir(&e) => Err(root_not_a_dir()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(read_failure(root_path, &e)),
     }
 }
 
 #[derive(Default)]
 struct HomeWalkResult {
-    /// The home itself, for the amendment-115 reads. `None` if it was gone.
-    root: Option<std::fs::File>,
     entries: Vec<ManifestEntry>,
     seen_dirs: HashSet<PathBuf>,
     seen_inodes: HashSet<(u64, u64)>,
@@ -738,6 +744,7 @@ fn walk_until(
     deadline: Instant,
 ) -> Result<Vec<ManifestEntry>, ScanError> {
     walk_home_until(
+        &crate::nofollow_dir::open_dir(root_path).unwrap(),
         root_path,
         relative_roots,
         max_entries,
@@ -748,6 +755,7 @@ fn walk_until(
 }
 
 fn walk_home_until(
+    root: &std::fs::File,
     root_path: &Path,
     relative_roots: &[String],
     max_entries: usize,
@@ -755,6 +763,7 @@ fn walk_home_until(
     deadline: Instant,
 ) -> Result<HomeWalkResult, ScanError> {
     walk_home_until_with_hook(
+        root,
         root_path,
         relative_roots,
         max_entries,
@@ -771,6 +780,7 @@ fn walk_home_until(
 ///
 /// `on_open` runs with a directory's path once it is open and before it is read.
 fn walk_home_until_with_hook(
+    root: &std::fs::File,
     root_path: &Path,
     relative_roots: &[String],
     max_entries: usize,
@@ -779,14 +789,6 @@ fn walk_home_until_with_hook(
     on_open: &dyn Fn(&Path),
 ) -> Result<HomeWalkResult, ScanError> {
     let mut walk = HomeWalkResult::default();
-    let root = match crate::nofollow_dir::open_dir(root_path) {
-        Ok(fd) => fd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(walk),
-        Err(e) if crate::nofollow_dir::is_symlink_or_not_dir(&e) => {
-            return Err(root_not_a_dir());
-        }
-        Err(e) => return Err(read_failure(root_path, &e)),
-    };
 
     // Each directory is read as soon as it is open: a home can hold any number of
     // `steamapps` directories, and queueing their descriptors could exhaust the agent's.
@@ -814,7 +816,7 @@ fn walk_home_until_with_hook(
         }
         // Grows by each component as it is opened, so a failure names the one that caused it.
         let mut path = root_path.to_path_buf();
-        match open_rel_dir_nofollow_with_hook(&root, rel, |seg| path.push(seg)) {
+        match open_rel_dir_nofollow_with_hook(root, rel, |seg| path.push(seg)) {
             Ok(DirResolveFd::Dir(dir)) => {
                 if walk.seen_dirs.insert(path.clone()) {
                     full = collect(dir, path)?;
@@ -828,7 +830,7 @@ fn walk_home_until_with_hook(
     }
 
     find_steamapps_dirs(
-        &root,
+        root,
         root_path,
         1,
         deadline,
@@ -846,7 +848,6 @@ fn walk_home_until_with_hook(
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
-    walk.root = Some(root);
     Ok(walk)
 }
 
@@ -4900,7 +4901,9 @@ pub(crate) mod tests {
         assert!(reader.calls().is_empty());
 
         // 2. Expired deadline during the new vdf/mount phase sets incomplete, does NOT fail scan.
+        let root_fd = crate::nofollow_dir::open_dir(&user_home).unwrap();
         let mut home_walk = walk_home_until(
+            &root_fd,
             &user_home,
             &task.relative_roots,
             task.max_entries,
@@ -4910,7 +4913,6 @@ pub(crate) mod tests {
         .unwrap();
         let mut counts = SkipCounts::default();
         let home_comps = parse_container_path("/home/quasar").unwrap();
-        let root_fd = crate::nofollow_dir::open_dir(&user_home).unwrap();
         extend_with_library_folders(
             &task,
             &user_home,
@@ -5208,6 +5210,95 @@ pub(crate) mod tests {
             .exists());
     }
 
+    /// `{root}/{user}/{app}` with one manifest, and a directory outside the root holding
+    /// the same `{app}` with another.
+    fn home_and_outside(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let (homes, outside) = (dir.join("homes"), dir.join("outside"));
+        for (user, appid) in [(homes.join("u1"), "111111"), (outside.clone(), "999999")] {
+            write(
+                &user.join(format!("steam/steamapps/appmanifest_{appid}.acf")),
+                &synth_manifest(appid),
+            );
+        }
+        let home = homes.join("u1/steam");
+        (homes, home, outside)
+    }
+
+    fn scanned_ids(homes: &Path, home: &Path) -> Result<Vec<String>, ScanError> {
+        // With and without the amendment-115 reads.
+        let [plain, with_folders] = [None, Some("/home/quasar")].map(|container| {
+            scan_root_path_with(
+                &make_task(home, container, vec![]),
+                &make_env(homes, ""),
+                &NoopMountReader,
+            )
+            .map(|o| {
+                o.entries
+                    .into_iter()
+                    .map(|e| e.external_id)
+                    .collect::<Vec<_>>()
+            })
+        });
+        assert_eq!(plain, with_folders);
+        plain
+    }
+
+    #[test]
+    fn a_folder_swapped_between_the_home_root_and_the_home_fails_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, home, outside) = home_and_outside(dir.path());
+        assert_eq!(scanned_ids(&homes, &home).unwrap(), ["111111"]);
+
+        let user = homes.join("u1");
+        fs::rename(&user, dir.path().join("moved")).unwrap();
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        // A target without the app folder must fail too, not read as an absent home.
+        for target in [&outside, &empty] {
+            std::os::unix::fs::symlink(target, &user).unwrap();
+            assert_eq!(scanned_ids(&homes, &home), Err(root_not_a_dir()));
+            fs::remove_file(&user).unwrap();
+        }
+        // The swap is real: the path leads to a library outside the root.
+        std::os::unix::fs::symlink(&outside, &user).unwrap();
+        assert!(home.join("steamapps/appmanifest_999999.acf").exists());
+        fs::remove_file(&user).unwrap();
+
+        fs::write(&user, "").unwrap();
+        assert_eq!(scanned_ids(&homes, &home), Err(root_not_a_dir()));
+        fs::remove_file(&user).unwrap();
+
+        // The app folder itself.
+        fs::create_dir(&user).unwrap();
+        std::os::unix::fs::symlink(outside.join("steam"), &home).unwrap();
+        assert_eq!(scanned_ids(&homes, &home), Err(root_not_a_dir()));
+    }
+
+    #[test]
+    fn a_configured_home_root_that_is_a_symlink_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, _, _) = home_and_outside(dir.path());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&homes, &link).unwrap();
+        assert_eq!(
+            scanned_ids(&link, &link.join("u1/steam")).unwrap(),
+            ["111111"]
+        );
+    }
+
+    /// Stepping down needs only search permission on each folder, as a path lookup does.
+    #[test]
+    fn a_home_root_that_can_be_entered_but_not_listed_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, home, _) = home_and_outside(dir.path());
+        chmod(dir.path(), 0o755);
+        for path in [&homes, &homes.join("u1")] {
+            chmod(path, 0o711);
+        }
+        let ids = as_unprivileged(|| scanned_ids(&homes, &home));
+        assert_eq!(ids.unwrap(), ["111111"]);
+    }
+
     /// Every directory the home walk reads, swapped for a symlink out of the home after
     /// it was opened: the walk still reads the directory it opened.
     #[test]
@@ -5239,6 +5330,7 @@ pub(crate) mod tests {
             };
             let swapped = std::cell::Cell::new(false);
             let walk = walk_home_until_with_hook(
+                &crate::nofollow_dir::open_dir(&home).unwrap(),
                 &home,
                 &roots,
                 512,
