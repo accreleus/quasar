@@ -1237,9 +1237,45 @@ pub(crate) fn committed_refuses_video(webrtc: &gst::Element) -> bool {
 
 fn refuses_video(sdp: &gstreamer_sdp::SDPMessageRef) -> bool {
     sdp.medias().any(|m| {
-        m.media() == Some("video")
-            && (m.port() == 0 || m.attributes().any(|a| a.key() == "inactive"))
+        m.media() == Some("video") && (m.port() == 0 || m.attribute_val("inactive").is_some())
     })
+}
+
+/// webrtcbin would act on this attribute, and no client of ours sends it.
+const UNSUPPORTED_ATTRIBUTE: &[u8] = b"key-mgmt";
+
+/// Not `SDPAttribute::key`: that panics on a name that is not UTF-8, and GStreamer's parser
+/// cuts a name at 8191 bytes, through a character if it falls there.
+fn is_unsupported(attribute: &gstreamer_sdp::SDPAttribute) -> bool {
+    let raw: *const gstreamer_sdp::SDPAttribute = attribute;
+    // SAFETY: SDPAttribute is a transparent wrapper of GstSDPAttribute, and the `key` of an
+    // attribute in a parsed message is a NUL-terminated string it owns.
+    let name = unsafe {
+        std::ffi::CStr::from_ptr((*raw.cast::<gstreamer_sdp::ffi::GstSDPAttribute>()).key)
+    };
+    name.to_bytes() == UNSUPPORTED_ATTRIBUTE
+}
+
+/// Parse a client's SDP and drop its unsupported attributes, at session level and in every
+/// media section. Done on the parsed message, so the names compared are the ones webrtcbin
+/// will read: the parser skips blanks that a search of the text would trip over.
+fn parse_remote_sdp(text: &str) -> Result<gstreamer_sdp::SDPMessage> {
+    let mut sdp = gstreamer_sdp::SDPMessage::parse_buffer(text.as_bytes())
+        .map_err(|e| anyhow!("failed to parse SDP: {e:?}"))?;
+    // Last to first: a removal moves the later ones down.
+    for i in (0..sdp.attributes_len()).rev() {
+        if sdp.attribute(i).is_some_and(is_unsupported) {
+            sdp.remove_attribute(i)?;
+        }
+    }
+    for media in sdp.medias_mut() {
+        for i in (0..media.attributes_len()).rev() {
+            if media.attribute(i).is_some_and(is_unsupported) {
+                media.remove_attribute(i)?;
+            }
+        }
+    }
+    Ok(sdp)
 }
 
 /// Does this webrtcbin message mean "you already answered this negotiation"?
@@ -1569,8 +1605,7 @@ pub(crate) fn apply_remote_description(
         }
     }
 
-    let sdp = gstreamer_sdp::SDPMessage::parse_buffer(sdp_text.as_bytes())
-        .map_err(|e| anyhow!("failed to parse SDP: {e:?}"))?;
+    let sdp = parse_remote_sdp(sdp_text)?;
     let desc = gstreamer_webrtc::WebRTCSessionDescription::new(sdp_type, sdp);
 
     // One promise for both roles: the only place a webrtcbin refusal is observable.
@@ -1677,6 +1712,120 @@ mod tests {
             assert_eq!(read, refused, "parse_answer: {text}");
             assert_eq!(refuses_video(&parsed), refused, "{text}");
         }
+    }
+
+    /// A two-section description with `session` and the two `media` strings put in at the
+    /// start and the end of the attributes of its three levels.
+    fn description_with(session: &str, media: [&str; 2]) -> String {
+        let section = |kind: &str, mid: &str, pt: u8, codec: &str, extra: &str| {
+            format!(
+                "m={kind} 9 UDP/TLS/RTP/SAVPF {pt}\r\nc=IN IP4 0.0.0.0\r\n{extra}\
+                 a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
+                 a=fingerprint:sha-256 {}\r\na=setup:actpass\r\na=mid:{mid}\r\n\
+                 a=sendonly\r\na=rtcp-mux\r\na=rtpmap:{pt} {codec}\r\n{extra}",
+                ["AB"; 32].join(":")
+            )
+        };
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n{session}\
+             a=group:BUNDLE video0 audio1\r\n{session}{}{}",
+            section("video", "video0", 96, "H264/90000", media[0]),
+            section("audio", "audio1", 111, "OPUS/48000/2", media[1]),
+        )
+    }
+
+    #[test]
+    fn a_clients_description_is_parsed_without_unsupported_attributes() {
+        init();
+        let clean = description_with("", ["", ""]);
+        let want = gstreamer_sdp::SDPMessage::parse_buffer(clean.as_bytes())
+            .unwrap()
+            .as_text()
+            .unwrap();
+        let (one, bare, blanks) = (
+            "a=key-mgmt:unused\r\n",
+            "a=key-mgmt\r\n",
+            "  a= \tkey-mgmt:unused\r\n",
+        );
+        let several = format!("{one}{one}{bare}{blanks}");
+        for dirty in [
+            description_with("", ["", ""]),
+            description_with(one, ["", ""]),
+            description_with("", [one, ""]),
+            description_with("", ["", one]),
+            description_with(bare, [bare, bare]),
+            description_with(blanks, [blanks, blanks]),
+            description_with(&several, [&several, &several]),
+            description_with(&several, [&several, &several]).replace("\r\n", "\n"),
+        ] {
+            let parsed = super::parse_remote_sdp(&dirty).unwrap();
+            assert_eq!(parsed.as_text().unwrap(), want, "{dirty}");
+        }
+
+        let near = "a=key-mgmt2:1\r\na=x-key-mgmt:1\r\na=keymgmt:1\r\n";
+        let kept = description_with(near, [near, near]);
+        assert_eq!(
+            super::parse_remote_sdp(&kept).unwrap().as_text().unwrap(),
+            gstreamer_sdp::SDPMessage::parse_buffer(kept.as_bytes())
+                .unwrap()
+                .as_text()
+                .unwrap(),
+            "other attributes stay"
+        );
+    }
+
+    /// The parser cuts a name at 8191 bytes: here in the middle of a two-byte character.
+    #[test]
+    fn an_attribute_name_cut_inside_a_character_is_read_without_a_panic() {
+        init();
+        let long = format!("a={}:1\r\n", "\u{e9}".repeat(4096));
+        let video = format!("{long}a=key-mgmt:unused\r\na=inactive\r\n");
+        let parsed = super::parse_remote_sdp(&description_with(&long, [&video, &long])).unwrap();
+        assert!(refuses_video(&parsed));
+        let video = parsed.media(0).unwrap();
+        assert_eq!(video.attribute_val("key-mgmt"), None);
+        let left = super::parse_remote_sdp(&description_with("", ["", ""])).unwrap();
+        assert_eq!(
+            video.attributes_len(),
+            left.media(0).unwrap().attributes_len() + 4,
+            "the long name and `inactive`, twice each"
+        );
+    }
+
+    /// The description a real webrtcbin holds after `apply_remote_description`.
+    #[test]
+    fn webrtcbin_is_never_handed_an_unsupported_attribute() {
+        init();
+        if !super::super::elements_or_skip(&["webrtcbin", "nicesrc", "dtlsdec"]) {
+            return;
+        }
+        let webrtc = make_webrtcbin().expect("webrtcbin not found");
+        webrtc.set_state(gst::State::Ready).unwrap();
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let one = "a=key-mgmt:unused\r\n";
+        super::apply_remote_description(
+            &webrtc,
+            &description_with(one, [one, one]),
+            gstreamer_webrtc::WebRTCSDPType::Offer,
+            None,
+            PcId::Video,
+            Some(fail_tx),
+            None,
+            Some(Box::new(move || {
+                let _ = tx.send(());
+            })),
+        )
+        .unwrap();
+        let applied = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let held = webrtc
+            .property::<Option<gstreamer_webrtc::WebRTCSessionDescription>>("remote-description")
+            .map(|d| d.sdp().as_text().unwrap());
+        webrtc.set_state(gst::State::Null).unwrap();
+        assert!(applied.is_ok(), "{:?}", fail_rx.try_recv());
+        let held = held.expect("webrtcbin holds the offer");
+        assert!(held.contains("a=mid:audio1"), "{held}");
+        assert!(!held.contains("key-mgmt"), "{held}");
     }
 
     /// #1781 (amendment 111 H13): an answer accepts video only when it carries a video
