@@ -159,9 +159,10 @@ func (b *RelayBus) Register(sessionID string, ch chan<- RelayFrame) BrowserSigna
 // RegisterSocket is Register with the socket's mint order and R1's bound. An error means it
 // registered nothing and the current socket stays: ErrLaterMintAttached if that socket's token
 // was minted after mintedAt (on equal times the later registration wins), or ctx's error if ctx
-// is done while it still waits for an addressed write on the socket it would displace. abort is for this socket's own later displacement: it is called,
-// at most once per displacement, if an addressed write here holds one up for DisplaceWait. It
-// must be safe beside the write and safe to call twice.
+// is done while it still waits for an addressed write on the socket it would displace. abort is
+// for this socket's own later displacement: it is called, at most once per displacement, if an
+// addressed write here holds one up for DisplaceWait. It must be safe beside the write and safe
+// to call twice.
 func (b *RelayBus) RegisterSocket(ctx context.Context, sessionID string, mintedAt time.Time, ch chan<- RelayFrame, abort func()) (BrowserSignals, error) {
 	// Random, not a counter: a session outlives a control-plane restart, and R1 forbids reuse.
 	reg := browserReg{ch: ch, attachmentID: rand.Text(), mintedAt: mintedAt, displaced: make(chan struct{}), terminal: make(chan struct{}),
