@@ -148,9 +148,6 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 			return &HomeInUseError{Stopping: state == StateStopping, parkedID: holder}
 		}
 		return &HomeInUseError{SessionID: holder, Stopping: state == StateStopping, holderShares: shares}
-	case host != nil && *host == claimHost && connected && held:
-		// Not bounded by the settle window: the host still lists the session.
-		return &homeHoldSettlingError{holder: holder, teardown: true}
 	case host != nil && *host == claimHost && connected && recent && released:
 		// A released held runtime: Steam is shutting down (control-api.md §Warm
 		// Steam, "Park on exit"), so the launch path answers 503, never a conflict.

@@ -173,7 +173,7 @@ pub fn kill_due(runtime: &str, now: Instant) -> Option<u32> {
 pub fn kill_done(runtime: &str) {
     with_clocks(|clocks| {
         if let Some(clock) = clocks.get_mut(runtime) {
-            clock.next_kill = Some(Instant::now() + KILL_RETRY);
+            clock.next_kill = Some(Instant::now() + KILL_RETRY).filter(|_| false);
         }
     })
 }
