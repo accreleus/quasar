@@ -44,7 +44,7 @@ func TestDeleteUserHeldHomeRefusesWithoutTombstone(t *testing.T) {
 			t.Errorf("clear test hold: %v", cleanupErr)
 		}
 	})
-	_, err = svc.DeleteUser(ctx, u.ID)
+	err = svc.DeleteUser(ctx, "", u.ID)
 	if !errors.Is(err, ErrHomeCleanupPending) {
 		t.Fatalf("held user delete = %v", err)
 	}
@@ -182,7 +182,7 @@ func TestDeleteUserNudgesEveryHostHoldingAHome(t *testing.T) {
 
 	fake := &fakeReaper{}
 	svc.SetHomeReaper(fake)
-	if _, err := svc.DeleteUser(ctx, u.ID); err != nil {
+	if err := svc.DeleteUser(ctx, "", u.ID); err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
 
@@ -227,7 +227,7 @@ func TestDeleteUserWithNoHomesDoesNotNudge(t *testing.T) {
 	}
 	fake := &fakeReaper{}
 	svc.SetHomeReaper(fake)
-	if _, err := svc.DeleteUser(ctx, u.ID); err != nil {
+	if err := svc.DeleteUser(ctx, "", u.ID); err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
 	if len(fake.hosts) != 0 {

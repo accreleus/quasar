@@ -194,6 +194,8 @@ func TestReaperDeletesExpiredIdentityWithSessionsAndDevices(t *testing.T) {
 		{"auth_tokens", `SELECT count(*) FROM auth_tokens WHERE user_id::text = $1`},
 		{"user_devices", `SELECT count(*) FROM user_devices WHERE user_id::text = $1`},
 		{"sessions", `SELECT count(*) FROM sessions WHERE user_id::text = $1`},
+		// A sweep is not an operator action, so it records none.
+		{"admin_activity", `SELECT count(*) FROM admin_activity WHERE target_id = $1`},
 	} {
 		var c int
 		if err := pool.QueryRow(ctx, q.sql, got.User.ID).Scan(&c); err != nil {

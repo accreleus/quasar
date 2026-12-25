@@ -100,12 +100,12 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	// Historical failures: launch-profile ids (presentation side) and rung ids
 	// (one codec's decode side), see Store.ProfileFailures. An unresolved scope
 	// means no history, never the coarse per-user key.
-	var historical, historicalRungs map[string]bool
+	var historical, historicalRungs, historicalRetryDue map[string]bool
 	if scopeErr == nil {
-		if chains, rungs, err := h.store.ProfileFailures(r.Context(), user.ID, scope.DeviceKey); err != nil {
+		if chains, rungs, retryDue, err := h.store.ProfileFailures(r.Context(), user.ID, scope.DeviceKey); err != nil {
 			slog.Warn("AS10-11: profile failures load failed, evaluating without history", "user_id", user.ID, "err", err)
 		} else {
-			historical, historicalRungs = chains, rungs
+			historical, historicalRungs, historicalRetryDue = chains, rungs, retryDue
 		}
 	}
 
@@ -141,7 +141,7 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Warn("profile host codecs load failed, evaluating without host capabilities", "err", err)
 	}
-	ev := profile.EvaluateLaunchProfiles(catalog, profile.EvalInput{Probe: pr, HostCaps: hostCaps, HistoricalFailures: historical, HistoricalRungFailures: historicalRungs})
+	ev := profile.EvaluateLaunchProfiles(catalog, profile.EvalInput{Probe: pr, HostCaps: hostCaps, HistoricalFailures: historical, HistoricalRungFailures: historicalRungs, HistoricalRetryDue: historicalRetryDue})
 	// The effective transport is read once, as a launch does; a failed read plans WebRTC.
 	defaultTransport, err := h.store.DefaultTransport(r.Context())
 	if err != nil {
@@ -151,6 +151,24 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, toProfilesResponse(ev, pyrowaveMenuInputs{
 		probe: scope.Probe, hostLists: !hostCaps.NoPyroWave, defaultTransport: defaultTransport, now: time.Now(),
 	}))
+}
+
+// handleAdminClearPerformanceHistory serves
+// DELETE /v1/admin/users/{id}/performance-history.
+func (h *Handler) handleAdminClearPerformanceHistory(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	caller, _ := auth.UserFromContext(r.Context())
+	cleared, err := h.store.ClearPerformanceFailures(r.Context(), caller.ID, id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "user not found")
+		return
+	case err != nil:
+		slog.Error("clear performance history failed", "user_id", id, "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not clear the performance history")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
 // pyrowaveMenuInputs is everything the pyrowave block reads, gathered by the handler.

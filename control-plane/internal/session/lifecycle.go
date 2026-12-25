@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -269,7 +270,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			}
 		}
 	}
-	live := s.State == StateRunning && local.AgentConn != ""
+	live := slices.Contains(tokenMintStates, s.State) && local.AgentConn != ""
 	out.Reconnectable = reconnectableResp{Signaling: live, Transport: live && s.Transport == "webtransport"}
 	switch s.State {
 	case StateStopping, StateStopped, StateFailed:
