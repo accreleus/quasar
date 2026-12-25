@@ -833,3 +833,22 @@ export type JobRunNowRequest = Schemas["JobRunNowRequest"];
 
 /** The run is queued, not executed inline. */
 export type JobRunNowAccepted = Schemas["JobRunNowAccepted"];
+
+// ── Library drives (control-api.md §Library drives) ──────────────────────────
+
+export type LibraryDrive = Schemas["LibraryDrive"];
+
+export type LibraryDriveList = Schemas["LibraryDriveList"];
+
+/** A drive that is gone but whose directory stays reserved until it is released. */
+export type RetiredLibraryDrive = LibraryDriveList["retired"][number];
+
+export type LibraryDriveWrite = Schemas["LibraryDriveWrite"];
+
+export type LibraryDrivePatch = Schemas["LibraryDrivePatch"];
+
+export type LibraryDriveSubjectWrite = Schemas["LibraryDriveSubjectWrite"];
+
+export type LibraryDriveFolderList = Schemas["LibraryDriveFolderList"];
+
+export type LibraryDriveFolder = LibraryDriveFolderList["items"][number];

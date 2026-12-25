@@ -168,6 +168,8 @@ function renderPage() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocked.listLibraryDrives.mockResolvedValue({ items: [], retired: [] });
+  mocked.listAllHosts.mockResolvedValue([]);
   mocked.listImages.mockResolvedValue({ images: [] } as never);
   mocked.getSettings.mockResolvedValue(settingsResponse());
   mocked.getLibraryStatus.mockResolvedValue(libraryStatus());
@@ -609,6 +611,24 @@ describe("SourcesTab — Manual apps row", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Open Apps" }));
 
     await waitFor(() => expect(lastLocation).toBe("/admin/library/apps?source=manual"));
+  });
+});
+
+describe("SourcesTab — Library drives", () => {
+  it("offers a drive for a root Steam app, and not for a game tile", async () => {
+    mocked.listAdminApps.mockResolvedValue({
+      items: [app({ id: "tile", parent_app_id: "steam" }), app({ id: "steam", library_provider: "steam" })],
+      next_cursor: null,
+    });
+    renderPage();
+    expect(await screen.findByText("No library drives yet.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add drive" })).toBeEnabled();
+  });
+
+  it("offers none without a Steam app", async () => {
+    renderPage();
+    expect(await screen.findByText("No library drives yet.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add drive" })).toBeDisabled();
   });
 });
 

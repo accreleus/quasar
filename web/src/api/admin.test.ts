@@ -288,3 +288,27 @@ describe("cancelling a paged read", () => {
     expect(mockFetch.mock.calls[0][1]?.signal).toBe(ctrl.signal);
   });
 });
+
+describe("library drives", () => {
+  const body = { name: "n", app_id: "a", host_id: "h", host_path: "/mnt/d", container_path: "/mnt/g", enabled: true };
+  const base = "/admin/library-drives";
+  const calls: [string, () => Promise<unknown>, string, Record<string, unknown>][] = [
+    ["list", () => adminApi.listLibraryDrives("tok"), base, {}],
+    ["create", () => adminApi.createLibraryDrive("tok", body), base, { method: "POST", body }],
+    ["update", () => adminApi.updateLibraryDrive("tok", "d1", { enabled: false }), `${base}/d1`, { method: "PATCH", body: { enabled: false } }],
+    ["retire", () => adminApi.retireLibraryDrive("tok", "d1"), `${base}/d1`, { method: "DELETE" }],
+    ["release", () => adminApi.releaseLibraryDrive("tok", "d1"), `${base}/d1/release`, { method: "POST" }],
+    [
+      "assign",
+      () => adminApi.setLibraryDriveAssignments("tok", "d1", [{ subject_type: "all" }]),
+      `${base}/d1/assignments`,
+      { method: "PUT", body: { subjects: [{ subject_type: "all" }] } },
+    ],
+    ["folders", () => adminApi.listLibraryDriveFolders("tok", "d1"), `${base}/d1/folders`, {}],
+  ];
+
+  it.each(calls)("%s asks the route the contract names", async (_name, call, path, options) => {
+    await call();
+    expect(mockFetch).toHaveBeenCalledWith(path, { ...options, token: "tok" });
+  });
+});

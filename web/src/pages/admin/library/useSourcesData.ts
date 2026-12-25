@@ -28,6 +28,8 @@ export interface UseSourcesDataResult {
   settings: UseSettingsResult;
   status: LibraryStatus | null;
   refreshStatus: () => void;
+  /** Every root app that is a Steam provider; `steamApp` is the first. */
+  steamApps: AdminApp[];
   steamApp: AdminApp | null;
   counts: SteamCounts;
   manualCount: number;
@@ -63,8 +65,8 @@ export function useSourcesData(artworkSecretName: string): UseSourcesDataResult 
     [],
   );
   const appsData = apps.data ?? [];
-  const steamApp =
-    appsData.find((a) => a.library_provider === STEAM_PROVIDER_KIND && !a.parent_app_id) ?? null;
+  const steamApps = appsData.filter((a) => a.library_provider === STEAM_PROVIDER_KIND && !a.parent_app_id);
+  const steamApp = steamApps[0] ?? null;
   const steamAppId = steamApp?.id ?? null;
 
   const unpublished = useResource<LibraryUnpublishedItem[]>(
@@ -105,6 +107,7 @@ export function useSourcesData(artworkSecretName: string): UseSourcesDataResult 
     settings,
     status: status.data ?? null,
     refreshStatus: status.refresh,
+    steamApps,
     steamApp,
     counts: steamCounts(appsData, unpublishedData, steamAppId),
     manualCount: manualAppCount(appsData),

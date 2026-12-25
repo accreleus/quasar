@@ -77,6 +77,12 @@ import type {
   ProviderEntitlementMode,
   ProviderEntitlementModeEnvelope,
   ProviderEntitlementModePendingEnvelope,
+  LibraryDrive,
+  LibraryDriveFolderList,
+  LibraryDriveList,
+  LibraryDrivePatch,
+  LibraryDriveSubjectWrite,
+  LibraryDriveWrite,
   LibraryRulesResponse,
   LibraryRuleWriteRequest,
   LibraryRuleWriteResult,
@@ -1408,4 +1414,48 @@ export function setCompatToolDefault(token: string, toolId: string | null): Prom
     body: { tool_id: toolId },
     token,
   });
+}
+
+// ── Library drives (control-api.md §Library drives) ──────────────────────────
+
+export function listLibraryDrives(token: string, signal?: AbortSignal): Promise<LibraryDriveList> {
+  return apiFetch<LibraryDriveList>("/admin/library-drives", { token, signal });
+}
+
+export function createLibraryDrive(token: string, body: LibraryDriveWrite): Promise<LibraryDrive> {
+  return apiFetch<LibraryDrive>("/admin/library-drives", { method: "POST", body, token });
+}
+
+export function updateLibraryDrive(token: string, id: string, body: LibraryDrivePatch): Promise<LibraryDrive> {
+  return apiFetch<LibraryDrive>(`/admin/library-drives/${id}`, { method: "PATCH", body, token });
+}
+
+/** The drive's directory stays reserved until {@link releaseLibraryDrive}. */
+export function retireLibraryDrive(token: string, id: string): Promise<void> {
+  return apiFetch<void>(`/admin/library-drives/${id}`, { method: "DELETE", token });
+}
+
+export function releaseLibraryDrive(token: string, id: string): Promise<void> {
+  return apiFetch<void>(`/admin/library-drives/${id}/release`, { method: "POST", token });
+}
+
+/** Replaces the whole set: a subject left out is unassigned. */
+export function setLibraryDriveAssignments(
+  token: string,
+  id: string,
+  subjects: LibraryDriveSubjectWrite[],
+): Promise<LibraryDrive> {
+  return apiFetch<LibraryDrive>(`/admin/library-drives/${id}/assignments`, {
+    method: "PUT",
+    body: { subjects },
+    token,
+  });
+}
+
+export function listLibraryDriveFolders(
+  token: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<LibraryDriveFolderList> {
+  return apiFetch<LibraryDriveFolderList>(`/admin/library-drives/${id}/folders`, { token, signal });
 }

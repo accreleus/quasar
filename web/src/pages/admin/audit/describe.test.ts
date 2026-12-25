@@ -108,6 +108,30 @@ describe("actionSentence", () => {
     expect(actionVerb("compat_tool.sessions_stopped")).toBe("recorded the sessions stopped by the removal of");
   });
 
+  it("names a library drive's retirement and release apart", () => {
+    const row = (action: string) =>
+      item({ action, target_type: "library_drive", target_id: "d-1", names: { "d-1": "Games HDD" } });
+    expect(actionSentence(row("library_drive.delete"))).toBe("salty2011 retired library drive Games HDD");
+    expect(actionSentence(row("library_drive.release"))).toBe(
+      "salty2011 released the directory of library drive Games HDD",
+    );
+  });
+
+  it("says a refused library drive path was the system's doing, on the drive that declared it", () => {
+    const refused = item({
+      actor_user_id: null,
+      actor_username: null,
+      action: "library_drive.refused",
+      target_type: "library_drive",
+      target_id: "d-1",
+      details: { name: "Games HDD", path: "/mnt/pool/games", is_alias: true, reason: "root_in_use" },
+      names: { "d-1": "Games HDD" },
+    });
+    expect(actionSentence(refused)).toBe(
+      "The system recorded a path that a host refused, declared on library drive Games HDD",
+    );
+  });
+
   it("omits the noun where the verb already names the object", () => {
     const tombstoned = item({
       action: "storage.home.tombstone",
