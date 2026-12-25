@@ -7392,6 +7392,9 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
     );
 }
 
+/// Both `SendTimes` tests call it directly. Its wiring in `stream` and `feed` (the `queued` call,
+/// the `handed` call, the resend filter, where `lead` is read) is not covered: the summary leaves
+/// only as a debug log line, which no stream test here captures.
 #[test]
 fn send_times_summarise_encoder_output_to_each_frames_first_and_last_hand_over() {
     let t0 = std::time::Instant::now();
