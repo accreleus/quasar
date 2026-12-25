@@ -23,18 +23,18 @@ export type RecoveryPhase =
   | "signaling-lost";
 
 /**
- * Why recovery reached `phase: "failed"`, when the runtime must distinguish
- * non-rebuildable client failures from path/signaling losses without matching
- * prose (#1789, amendment 110 / 111 C15b).
+ * Why recovery reached `phase: "failed"`, when no rebuild may follow: a client-side
+ * DTLS failure (#1789, amendment 110 / 111 C15b), or the user's Cancel. Without one,
+ * `failed` is a path or signaling loss, which the runtime answers with a rebuild.
  */
-export type RecoveryFailureKind = "dtls";
+export type RecoveryFailureKind = "dtls" | "cancelled";
 
 export interface RecoveryState {
   phase: RecoveryPhase;
   attempt: number;
   maxAttempts: number;
   message: string;
-  /** Set on `phase: "failed"` for a non-rebuildable client-side failure. */
+  /** Set on `phase: "failed"` when no rebuild may follow. */
   failureKind?: RecoveryFailureKind;
   /** There is no attempt a user could stop: the notice offers no Cancel. */
   noCancel?: true;
@@ -224,7 +224,7 @@ export class RecoveryController {
   }
 
   cancel(): void {
-    this.terminal("Recovery cancelled");
+    this.terminal("Recovery cancelled", "cancelled");
   }
 
   close(): void {

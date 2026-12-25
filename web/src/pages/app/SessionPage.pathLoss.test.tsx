@@ -165,6 +165,30 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     await advance(6_000);
     expect(screen.getByRole("button", { name: "Cancel" })).not.toBeNull();
   });
+
+  it("Cancel stops the recovery: no mint follows, and the banner says so (#1853)", async () => {
+    await streaming();
+    await act(async () => Pc.all.at(-2)!.ice("disconnected"));
+    await advance(6_000);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(Ws.all).toHaveLength(1);
+    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Recovery cancelled");
+    expect(screen.getByRole("button", { name: "Back to library" })).not.toBeNull();
+  });
+
+  it("says stopped only once it has stopped (#1853)", async () => {
+    const { ws } = await streaming();
+    mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(5_000);
+    expect(screen.queryByText("Connection recovery stopped")).toBeNull();
+    expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
+    await advance(115_000);
+    expect(screen.queryByText("Recovering connection")).toBeNull();
+    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Reconnect failed");
+  });
 });
 
 describe("SessionPage — a launch that has had no offer", () => {

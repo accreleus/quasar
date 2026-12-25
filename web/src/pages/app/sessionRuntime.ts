@@ -126,6 +126,12 @@ const ICE_UP: readonly string[] = ["connected", "completed"];
 // the larger budget costs nothing in the genuinely-dead case.
 const MINT_RETRY_BUDGET_MS = 120_000;
 const RECONNECT_FAILED_MESSAGE = "Reconnect failed — this session can no longer be resumed";
+const SESSION_ENDED: RecoveryState = {
+  phase: "failed",
+  attempt: 0,
+  maxAttempts: 0,
+  message: "The session has ended.",
+};
 
 /** The page's own reason for the end goes first, but a socket the control plane leaves open
  *  after the host's `bye` must not leave a frozen picture with no way out. */
@@ -672,6 +678,10 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     reconnectGaveUp = true;
     transport?.signalingUnrecoverable(message);
     set({ status: message });
+    // A controller that a path loss already stopped does not report again.
+    if (snapshot.recovery?.phase !== "failed") {
+      set({ recovery: { phase: "failed", attempt: 0, maxAttempts: 0, message } });
+    }
     finishEpisode();
     cfg.callbacks.onReconnectFailed(detail);
   }
@@ -714,6 +724,11 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     reconnectGaveUp = true;
     cancelMintRetryWait();
     transport?.hostEnded?.();
+    // The rebuild that `reconnecting` stood for is off, and with the input channel gone the
+    // notice is the only way out (#812): it does not wait for the page's read.
+    if (reconnectIntent === "reseat" && snapshot.recovery?.phase === "reconnecting") {
+      set({ recovery: SESSION_ENDED });
+    }
     finishEpisode();
     return cfg.callbacks.onDisconnectSuspected();
   }
@@ -727,9 +742,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       reportBestEffortFailure("silent-debug", "session: read the end reason", err);
     }
     if (snapshot.recovery?.phase === "superseded") return;
-    set({
-      recovery: { phase: "failed", attempt: 0, maxAttempts: 0, message: "The session has ended." },
-    });
+    set({ recovery: SESSION_ENDED });
   }
 
   // Bounded retry around the mint (#128): a control-plane restart fails the
@@ -842,11 +855,13 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
 
   /** `signaling-lost` says that the picture is live. It is not during a media recovery, or
-   *  before the host has answered an attach. */
+   *  before the host has answered an attach. And the controller's `failed` is not the end while
+   *  a rebuild follows it: the page shows `failed` as "stopped" (#1853). */
   function publishRecovery(next: RecoveryState): void {
+    const rebuildFollows = next.phase === "failed" && !next.failureKind && !reconnectGaveUp;
     set({
       recovery:
-        next.phase === "signaling-lost" && (episode.attaching || episode.running)
+        rebuildFollows || (next.phase === "signaling-lost" && (episode.attaching || episode.running))
           ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…", noCancel: true }
           : next,
     });
@@ -902,9 +917,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     }
 
     if (next.phase !== "failed") return;
-    if (next.failureKind === "dtls") {
-      // #1789 (amendment 110 / 111 C15b): DTLS failure is the client's own
-      // failure — report it and end reconnection with no rebuild.
+    if (next.failureKind) {
+      // A DTLS failure is the client's own (#1789, amendment 110 / 111 C15b), and a Cancel is
+      // the user's: report it and end reconnection with no rebuild.
       cancelMintRetryWait();
       abandonReconnect(next.message, next.message);
       return;

@@ -161,7 +161,7 @@ describe("RecoveryController", () => {
     vi.runAllTimers();
 
     expect(retry).not.toHaveBeenCalled();
-    expect(states.at(-1)?.message).toBe("Recovery cancelled");
+    expect(states.at(-1)).toMatchObject({ phase: "failed", failureKind: "cancelled", message: "Recovery cancelled" });
   });
 
   describe("#128 — signalling health is tracked apart from media health", () => {

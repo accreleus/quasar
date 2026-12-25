@@ -627,6 +627,86 @@ describe("the episode (C12, C12b, C13, C14)", () => {
   });
 });
 
+describe("the user cancels the recovery (#1853)", () => {
+  const CANCELLED = { phase: "failed", message: "Recovery cancelled" };
+  const recovery = (page: ReturnType<typeof startPage>) => page.runtime().getSnapshot().recovery;
+
+  it("during the ladder: no mint, no socket and no restart_ice follow, and leaving still says bye", async () => {
+    const { page, ws, video } = await live();
+    video.lose();
+    await tick();
+    expect(recovery(page)?.phase).toBe("reconnecting");
+    const asked = ws.of("restart_ice").length;
+    page.runtime().cancelRecovery();
+    await tick(2 * E);
+    expect(page.mint).not.toHaveBeenCalled();
+    expect(Ws.all).toHaveLength(1);
+    expect(ws.of("restart_ice")).toHaveLength(asked);
+    expect(page.episode.running).toBe(false);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+    page.runtime().destroy();
+    expect(ws.of("bye")).toHaveLength(1);
+  });
+
+  it("while a re-attach's mint is pending: its token is not used", async () => {
+    const { page, ws, video } = await live();
+    let answer = (_: unknown) => {};
+    page.mint.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    ws.end(1006);
+    await tick();
+    video.lose();
+    expect(recovery(page)?.phase).toBe("degraded");
+    page.runtime().cancelRecovery();
+    answer({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } });
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(1);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+
+  it("on a rebuild that shows no media: no further rebuild", async () => {
+    const { page, ws2, video } = await rebuilding();
+    await connect(ws2);
+    await tick(REPLACEMENT_RETRY_DELAYS_MS[0]);
+    expect(recovery(page)?.phase).toBe("reconnecting");
+    page.runtime().cancelRecovery();
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.reseats).toBe(1);
+    expect(video.closed).toBe(true);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+});
+
+describe("`failed` is shown only once nothing more is tried (#1853)", () => {
+  it("a rebuild whose mints fail reads as reconnecting until E, then as failed", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await tick(E - 1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({
+      phase: "reconnecting",
+      message: "Connection lost. Reconnecting…",
+      noCancel: true,
+    });
+    await tick(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({
+      phase: "failed",
+      message: expect.stringContaining("Reconnect failed"),
+    });
+  });
+
+  it("a re-seat the page commits after the host's bye shows the end, not a reconnect", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick();
+    ws.get({ type: "bye" });
+    page.commit.run!();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
+  });
+});
+
 describe("the session ended at the host (C14b)", () => {
   const ENDED = { phase: "failed", message: "The session has ended." };
 
