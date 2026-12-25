@@ -1241,7 +1241,7 @@ fn refuses_video(sdp: &gstreamer_sdp::SDPMessageRef) -> bool {
     })
 }
 
-/// webrtcbin would act on this attribute, and no client of ours sends it.
+/// No client of ours sends this attribute.
 const UNSUPPORTED_ATTRIBUTE: &[u8] = b"key-mgmt";
 
 /// Not `SDPAttribute::key`: that panics on a name that is not UTF-8, and GStreamer's parser
