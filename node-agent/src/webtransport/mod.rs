@@ -2684,6 +2684,9 @@ async fn stream(
                             (rate.fec)(FecEvent::Sent { video: video_payload(&datagrams), repair });
                         }
                         datagrams.extend(repairs);
+                        if unit.keyframe && !unit.pyrowave && control.estimator.keyframe_room(now) {
+                            governor.keyframe(now, datagrams.iter().map(|d| d.len() as u64).sum());
+                        }
                     }
                     let logged = if unit.pyrowave { pyro.is_some() } else { control.is_some() };
                     let keyframe = unit.keyframe || unit.pyrowave;
