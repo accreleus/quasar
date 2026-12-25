@@ -714,8 +714,9 @@ launch profile's one rung of the codec; otherwise it expires. A presentation
 failure hides the whole launch profile for 24 hours. After that the profile is
 offered again as risky, with the reason. It is not recommended while the device has a
 fresh probe and another profile is fully eligible. A launch that names no profile
-skips a saved or instance default that is hidden this way, or that the device cannot
-run at all (admins excepted). A smooth session on any of its
+skips a saved or instance default that is hidden this way, that the device cannot run
+at all, or that is no longer offered to users (admins excepted). With a codec chosen by
+hand only the last of these is skipped. A smooth session on any of its
 rungs clears the failure; another failing one hides the profile for 24 hours more.
 With neither, the failure expires after the same 14 days. Expired rows are kept for
 diagnostics. An admin can clear all of a user's failures from People ▸ Users.

@@ -31,8 +31,9 @@ export function launchPlan(i: {
   const auto = model.space.entriesByCodec.get("auto") ?? [];
   const row = (id: string | null | undefined) => (id ? auto.find((e) => e.profileId === id) : undefined);
 
-  // The pin is never skipped. A default outside the app's menu is, and so is one the server
-  // calls ineligible, except for an admin (amendment 129). The server's verdict, not the row's:
+  // The pin is never skipped. A default outside the app's menu is (an admin's internal default too,
+  // which the server does start), and so is one the server calls ineligible, except for an admin
+  // (amendment 129). The server's verdict, not the row's:
   // a row is also ineligible when only this browser lacks H.264.
   // With overrides off the account default is not honoured, for anyone (#721).
   const pin = app.profile_policy !== "inherit" ? app.default_profile_id || null : null;
