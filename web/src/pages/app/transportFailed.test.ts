@@ -2126,7 +2126,8 @@ describe("what the old socket had queued (C6)", () => {
   });
 });
 
-describe("the page reads a terminal state (C14b)", () => {
+// The web client's own rule beside C14b, which names a mint's `409` and `bye`.
+describe("the page reads a terminal state", () => {
   const ENDED = { phase: "failed", message: "The session has ended." };
   const away = () => new ApiError(503, "agent_not_connected", "the host agent is reconnecting");
   type Page = ReturnType<typeof startPage>;

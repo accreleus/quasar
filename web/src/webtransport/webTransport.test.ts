@@ -2314,6 +2314,19 @@ describe("createWebTransportRuntime fallback", () => {
       expect(callbacks.onTransportFailed).toHaveBeenCalledWith("The session ended.");
     });
 
+    it("the page's terminal read after a failed reconnect fell back replaces the reconnecting notice", async () => {
+      const { agent, callbacks, rt } = await offline();
+      agent.refuseHandshake = true;
+      networkBack();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(callbacks.onFallback).toHaveBeenCalledTimes(1);
+      expect(rt.getSnapshot().recovery?.phase).toBe("reconnecting");
+      rt.noteSessionEnded();
+      expect(rt.getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
+      expect(callbacks.onFallback).toHaveBeenCalledTimes(1);
+      expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
+    });
+
     it("cancels the wait and ignores later online events", async () => {
       const { agent, rt, callbacks } = await offline();
       rt.cancelRecovery();

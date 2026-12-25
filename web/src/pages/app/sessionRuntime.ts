@@ -106,7 +106,7 @@ const IDLE_SNAPSHOT: SessionRuntimeSnapshot = {
   takeoverRefused: null,
 };
 
-export { IDLE_SNAPSHOT };
+export { IDLE_SNAPSHOT, SESSION_ENDED };
 
 /** ICE states that mean the media path is up. */
 const ICE_UP: readonly string[] = ["connected", "completed"];
@@ -730,8 +730,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     finishEpisode();
   }
 
-  /** C14b, learned from the session read. A takeover or a recovery that already failed keeps
-   *  its own notice. */
+  /** The web client's own rule beside C14b: a terminal session read ends the session as a
+   *  mint's `409` does. A takeover or a recovery that already failed keeps its own notice. */
   function noteSessionEnded(): void {
     if (destroyed || reconnectGaveUp || episode.finished) return;
     // First: a runtime seated after this one shows the verdict the episode finishes with.
@@ -817,8 +817,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         signaling.token,
       ) ?? Promise.resolve<RebindOutcome>("terminal"));
       if (halted()) return;
-      // Also how a 4401 or 4404 on the attach reaches the mint, whose 409 is the only
-      // proof that the session ended (amendment 111, C14b).
+      // Also how a 4401 or 4404 on the attach reaches the mint: the close code is no proof that
+      // the session ended. The mint's 409 is (amendment 111, C14b), or a terminal session read
+      // (noteSessionEnded).
       if (currentIntent() === "reseat") continue;
 
       // The recovery controller latches itself stopped on its terminal phase,

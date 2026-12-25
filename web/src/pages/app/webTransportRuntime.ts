@@ -27,6 +27,7 @@ import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia
 import type { Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
+  SESSION_ENDED,
   type SessionRuntime,
   type SessionRuntimeCallbacks,
   type SessionRuntimeSnapshot,
@@ -265,6 +266,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     return closing;
   };
 
+  /** Handed to WebRTC, and still the page's runtime until that has its coordinates. */
+  let fellBack = false;
+
   // A failure the contract falls back on hands the session to WebRTC; the rest end this view.
   const fail = (code: string, terminal = false, message?: string, err?: unknown) => {
     if (failed || destroyed) return;
@@ -272,6 +276,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     const closed = stop();
     const reason = terminal ? null : fallbackReason(code);
     if (reason) {
+      fellBack = true;
       const cause = fallbackCause(code, err);
       console.warn("webtransport: falling back to WebRTC:", cause);
       // WebRTC's own input path takes over; nothing is left capturing for this connection.
@@ -987,7 +992,11 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     cancelRecovery() {
       if (recovering) fail("stream_lost", true, "Connection recovery cancelled.");
     },
-    noteSessionEnded: () => fail("session_ended"),
+    noteSessionEnded() {
+      // The page drops the fallback of an ended session, so no WebRTC runtime clears the notice.
+      if (fellBack) set({ status: SESSION_ENDED.message, recovery: SESSION_ENDED });
+      else fail("session_ended");
+    },
     hasMicSlot: () => micSlot && !failed && !destroyed,
     async attachMicTrack(track) {
       // Nothing may start after stop(): the transport is closed and nobody would tear it down.
