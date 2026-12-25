@@ -118,7 +118,9 @@ func (h *Handler) policyViewForConnection(ctx context.Context, hostID string, vi
 				group.Fresh = group.Status == "applied" && group.EvidenceConnection != nil && *group.EvidenceConnection == connection
 				view.Groups[key] = group
 			}
-			if hardware := view.Groups["hardware"]; hardware.Fresh && baselineErr == nil && baseline != nil {
+			hardware := view.Groups["hardware"]
+			sameConnection := hardware.EvidenceConnection != nil && *hardware.EvidenceConnection == connection
+			if (hardware.Fresh || hardware.Reoffered && sameConnection) && baselineErr == nil && baseline != nil {
 				if effective, err := h.store.GetEffective(ctx, hostID); err == nil {
 					resolved, verified := verifiedHardwareValues(hardware, view.Choices, baseline, effective)
 					if verified {

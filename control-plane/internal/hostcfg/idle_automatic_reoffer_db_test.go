@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,7 +18,7 @@ func applyHardware(t *testing.T, store *Store, hostID, connection, next string, 
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("candidate: %+v %v", preview, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); err != nil {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.ObserveIdleHeartbeat(ctx, hostID, connection, []string{}); err != nil {
@@ -55,10 +56,10 @@ func reconnectHardware(t *testing.T, store *Store, hostID, connection, active st
 	}
 }
 
-func reportHardware(t *testing.T, store *Store, hostID, connection string, gpus json.RawMessage) PolicyGroup {
+func reportHardware(t *testing.T, store *Store, hostID, connection string, gpus, readiness json.RawMessage) PolicyGroup {
 	t.Helper()
 	ctx := context.Background()
-	if err := store.ObserveHardwareReport(ctx, hostID, connection, gpus, automaticHardwarePass); err != nil {
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, gpus, readiness); err != nil {
 		t.Fatal(err)
 	}
 	view, err := store.GetPolicy(ctx, hostID)
@@ -86,15 +87,20 @@ func storedHardwareGroup(t *testing.T, store *Store, hostID string) string {
 	return row
 }
 
-func appliedVulkanHost(t *testing.T) (*Store, string, string, []JournalInventoryEntry) {
+// The host's media probe on the applied encoder crashed and the vendor's own encoder passed.
+var automaticHardwareFallback = json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:01:00Z"},
+	{"id":"encoder_fallback_gpu0","status":"warn","source":"host_probe","observed_at":null}]`)
+var automaticHardwareFailed = json.RawMessage(`[{"id":"media_probe_gpu0","status":"fail","source":"host_probe","observed_at":"2026-09-23T16:02:00Z"}]`)
+
+func appliedAutomaticHost(t *testing.T, gpus json.RawMessage) (*Store, string, string, []JournalInventoryEntry) {
 	t.Helper()
 	store, hostID, first, ctx := automaticHardwareReviewSetup(t)
-	if err := store.ObserveHardwareReport(ctx, hostID, first, automaticHardwareNotExcluded, automaticHardwarePass); err != nil {
+	if err := store.ObserveHardwareReport(ctx, hostID, first, gpus, automaticHardwarePass); err != nil {
 		t.Fatal(err)
 	}
 	connection := "00000000-0000-4000-8000-000000000339"
 	entries := applyHardware(t, store, hostID, first, connection, nil)
-	if group := reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded); group.Status != "applied" || group.ApprovalPreview != nil {
+	if group := reportHardware(t, store, hostID, connection, gpus, automaticHardwarePass); group.Status != "applied" || group.ApprovalPreview != nil {
 		t.Fatalf("setup: %+v", group)
 	}
 	return store, hostID, connection, entries
@@ -102,21 +108,20 @@ func appliedVulkanHost(t *testing.T) (*Store, string, string, []JournalInventory
 
 // The saved choice is unchanged, only the facts are.
 func TestAppliedAutomaticIsReofferedWhenItResolvesDifferently(t *testing.T) {
-	for name, report := range map[string]struct {
-		gpus    string
-		encoder string
-		node    string
+	for name, tc := range map[string]struct {
+		before, after json.RawMessage
+		readiness     json.RawMessage
+		encoder       string
 	}{
-		"driver excludes vulkan": {string(automaticHardwareExcluded), "nvenc", "/dev/dri/by-path/pci-0000:01:00.0-render"},
-		"new render node":        {`[{"index":0,"vendor":"nvidia","render_node":"/dev/dri/by-path/pci-0000:02:00.0-render","driver_identity":"nvidia:620.70.06","encode_slots_total":3}]`, "vulkan", "/dev/dri/by-path/pci-0000:02:00.0-render"},
-		"other vendor":           {`[{"index":0,"vendor":"intel","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","driver_identity":"vk:anv:test","encode_slots_total":3}]`, "va", "/dev/dri/by-path/pci-0000:01:00.0-render"},
+		"driver now excludes vulkan, probe passed on the fallback": {automaticHardwareNotExcluded, automaticHardwareExcluded, automaticHardwareFallback, "nvenc"},
+		"driver no longer excludes vulkan":                         {automaticHardwareExcluded, automaticHardwareNotExcluded, automaticHardwarePass, "vulkan"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store, hostID, connection, entries := appliedVulkanHost(t)
+			store, hostID, connection, entries := appliedAutomaticHost(t, tc.before)
 			before := storedHardwareGroup(t, store, hostID)
-			group := reportHardware(t, store, hostID, connection, json.RawMessage(report.gpus))
-			if group.Status != "pending" || offeredEncoder(group) != report.encoder ||
-				group.ApprovalPreview.(*ApprovalPreview).Resolved["render_node"] != report.node {
+			group := reportHardware(t, store, hostID, connection, tc.after, tc.readiness)
+			if group.Status != "pending" || offeredEncoder(group) != tc.encoder ||
+				group.Remedy == nil || !strings.HasPrefix(*group.Remedy, "The host's hardware settings now resolve to different values") {
 				t.Fatalf("not reoffered: %+v preview=%+v", group, group.ApprovalPreview)
 			}
 			if after := storedHardwareGroup(t, store, hostID); after != before {
@@ -129,7 +134,7 @@ func TestAppliedAutomaticIsReofferedWhenItResolvesDifferently(t *testing.T) {
 			}
 			next := "00000000-0000-4000-8000-000000000340"
 			applyHardware(t, store, hostID, connection, next, entries)
-			if group := reportHardware(t, store, hostID, next, json.RawMessage(report.gpus)); group.Status != "applied" || group.ApprovalPreview != nil {
+			if group := reportHardware(t, store, hostID, next, tc.after, automaticHardwarePass); group.Status != "applied" || group.ApprovalPreview != nil {
 				t.Fatalf("approved resolution did not settle: %+v", group)
 			}
 		})
@@ -137,7 +142,7 @@ func TestAppliedAutomaticIsReofferedWhenItResolvesDifferently(t *testing.T) {
 }
 
 func TestAppliedAutomaticIgnoresFactsThatDoNotChangeItsResolution(t *testing.T) {
-	store, hostID, _, entries := appliedVulkanHost(t)
+	store, hostID, _, entries := appliedAutomaticHost(t, automaticHardwareNotExcluded)
 	var active string
 	if err := store.pool.QueryRow(context.Background(), `SELECT applied_digest FROM host_setting_groups
 		WHERE host_id=$1::uuid AND group_key='hardware'`, hostID).Scan(&active); err != nil {
@@ -147,37 +152,81 @@ func TestAppliedAutomaticIgnoresFactsThatDoNotChangeItsResolution(t *testing.T) 
 	next := "00000000-0000-4000-8000-000000000340"
 	reconnectHardware(t, store, hostID, next, active, entries)
 	upgraded := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","driver_identity":"nvidia:999.1","encode_slots_total":5,"vulkan_encode_excluded":false,"codecs":["h264","h265"]}]`)
-	if group := reportHardware(t, store, hostID, next, upgraded); group.Status != "applied" || group.ApprovalPreview != nil {
+	if group := reportHardware(t, store, hostID, next, upgraded, automaticHardwarePass); group.Status != "applied" || group.ApprovalPreview != nil {
 		t.Fatalf("agent upgrade reoffered an unchanged resolution: %+v", group)
 	}
-	// A GPU on its fallback encoder still passes its probe and is not excluded.
-	if _, err := store.pool.Exec(context.Background(), `UPDATE hosts SET effective_settings='{"encoder":"nvenc"}'::jsonb WHERE id=$1::uuid`, hostID); err != nil {
-		t.Fatal(err)
-	}
-	if group := reportHardware(t, store, hostID, next, upgraded); group.Status != "applied" || group.ApprovalPreview != nil {
+	// The fallback is the agent's own and temporary: Automatic still resolves to vulkan.
+	if group := reportHardware(t, store, hostID, next, upgraded, automaticHardwareFallback); group.Status != "applied" || group.ApprovalPreview != nil {
 		t.Fatalf("encoder fallback reoffered the approved choice: %+v", group)
 	}
-	// A failed probe leaves Automatic unresolved, which is not a different resolution.
-	failed := json.RawMessage(`[{"id":"media_probe_gpu0","status":"fail","source":"host_probe","observed_at":"2026-09-23T16:02:00Z"}]`)
-	if err := store.ObserveHardwareReport(context.Background(), hostID, next, automaticHardwareExcluded, failed); err != nil {
+}
+
+// The probe runs on the applied configuration. Where that cannot start, Automatic is
+// unresolved, which is not a different resolution.
+func TestAppliedAutomaticStaysAppliedWithoutAPassingProbe(t *testing.T) {
+	store, hostID, connection, _ := appliedAutomaticHost(t, automaticHardwareNotExcluded)
+	for name, gpus := range map[string]json.RawMessage{
+		"driver excludes vulkan": automaticHardwareExcluded,
+		"new render node":        json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"/dev/dri/by-path/pci-0000:02:00.0-render","driver_identity":"nvidia:620.70.06","encode_slots_total":3}]`),
+		"other vendor":           json.RawMessage(`[{"index":0,"vendor":"intel","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","driver_identity":"vk:anv:test","encode_slots_total":3}]`),
+	} {
+		if group := reportHardware(t, store, hostID, connection, gpus, automaticHardwareFailed); group.Status != "applied" || group.ApprovalPreview != nil {
+			t.Fatalf("%s: offered without a passing probe: %+v", name, group)
+		}
+	}
+}
+
+// The applied values keep running until the new candidate is applied, so the operator
+// read still names them, before and after the approval.
+func TestReofferedAutomaticStillShowsTheAppliedValues(t *testing.T) {
+	store, hostID, connection, _ := appliedAutomaticHost(t, automaticHardwareNotExcluded)
+	ctx := context.Background()
+	if _, err := store.pool.Exec(ctx, `UPDATE hosts SET effective_settings=
+		'{"encoder":"nvenc","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","cuda_device":"0"}'::jsonb WHERE id=$1::uuid`, hostID); err != nil {
 		t.Fatal(err)
 	}
-	if view, err := store.GetPolicy(context.Background(), hostID); err != nil || view.Groups["hardware"].Status != "applied" {
-		t.Fatalf("unresolved Automatic changed the applied group: %+v %v", view.Groups["hardware"], err)
+	reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback)
+	dispatcher := &policyIdentityDispatcher{connection: connection}
+	h := NewHandler(store, dispatcher, nil)
+	encoder := func() (PolicyGroup, any) {
+		t.Helper()
+		view, err := store.GetPolicy(ctx, hostID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view = h.policyViewForConnection(ctx, hostID, view)
+		return view.Groups["hardware"], view.Resolved["encoder"].(map[string]any)["value"]
+	}
+	if group, value := encoder(); group.Status != "pending" || group.Fresh || value != "vulkan" {
+		t.Fatalf("reoffered group lost its applied encoder: %v %+v", value, group)
+	}
+	preview, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); err != nil {
+		t.Fatal(err)
+	}
+	if group, value := encoder(); group.Status != "pending" || value != "vulkan" {
+		t.Fatalf("approved group lost its applied encoder: %v %+v", value, group)
+	}
+	dispatcher.connection = "00000000-0000-4000-8000-000000000341"
+	if _, value := encoder(); value != nil {
+		t.Fatalf("another connection's evidence shown as current: %v", value)
 	}
 }
 
 // A fact that toggles must leave no row behind, and once it is back the verified
 // configuration needs no approval, also when an approval was open meanwhile.
 func TestTogglingFactLeavesTheAppliedAutomaticGroupAlone(t *testing.T) {
-	store, hostID, connection, _ := appliedVulkanHost(t)
+	store, hostID, connection, _ := appliedAutomaticHost(t, automaticHardwareNotExcluded)
 	ctx := context.Background()
 	before := storedHardwareGroup(t, store, hostID)
 	for range 3 {
-		if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded); offeredEncoder(group) != "nvenc" {
+		if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback); offeredEncoder(group) != "nvenc" {
 			t.Fatalf("excluded: %+v", group)
 		}
-		if group := reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded); group.Status != "applied" || group.ApprovalPreview != nil {
+		if group := reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded, automaticHardwarePass); group.Status != "applied" || group.ApprovalPreview != nil {
 			t.Fatalf("back: %+v", group)
 		}
 	}
@@ -185,20 +234,20 @@ func TestTogglingFactLeavesTheAppliedAutomaticGroupAlone(t *testing.T) {
 		t.Fatalf("toggling wrote the group:\n%s\n%s", before, after)
 	}
 
-	reportHardware(t, store, hostID, connection, automaticHardwareExcluded)
+	reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback)
 	preview, err := store.PreviewIdleApply(ctx, hostID, "hardware")
 	if err != nil {
 		t.Fatal(err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// While it waits, the open approval is the only one: no second offer.
-	if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded); group.Status != "pending" || group.ApprovalPreview != nil {
+	if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback); group.Status != "pending" || group.ApprovalPreview != nil {
 		t.Fatalf("a second candidate beside the open approval: %+v", group)
 	}
-	group := reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded)
+	group := reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded, automaticHardwarePass)
 	if group.Status != "applied" || group.ApprovalPreview != nil || group.Remedy != nil ||
 		group.EvidenceConnection == nil || *group.EvidenceConnection != connection ||
 		group.DesiredDigest == nil || group.AppliedDigest == nil || *group.DesiredDigest != *group.AppliedDigest {
@@ -208,18 +257,18 @@ func TestTogglingFactLeavesTheAppliedAutomaticGroupAlone(t *testing.T) {
 	if err != nil || attempt.Phase != "revoked_unstarted" || attempt.AdmissionRestricted {
 		t.Fatalf("superseded approval: %+v %v", attempt, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); !errors.Is(err, ErrApprovalSuperseded) {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); !errors.Is(err, ErrApprovalSuperseded) {
 		t.Fatalf("old review approved after the facts went back: %v", err)
 	}
-	if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded); offeredEncoder(group) != "nvenc" {
+	if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback); offeredEncoder(group) != "nvenc" {
 		t.Fatalf("not offered again: %+v", group)
 	}
 }
 
 func TestOfflineHostKeepsItsAppliedAutomaticGroup(t *testing.T) {
-	store, hostID, connection, _ := appliedVulkanHost(t)
+	store, hostID, connection, _ := appliedAutomaticHost(t, automaticHardwareNotExcluded)
 	ctx := context.Background()
-	reportHardware(t, store, hostID, connection, automaticHardwareExcluded)
+	reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback)
 	if err := store.EndJournalConnection(ctx, hostID, connection); err != nil {
 		t.Fatal(err)
 	}
@@ -236,10 +285,10 @@ func TestAppliedExplicitHardwareIsNeverReoffered(t *testing.T) {
 		"render_node": {Source: "explicit", Value: "/dev/dri/by-path/pci-0000:01:00.0-render"},
 		"cuda_device": {Source: "explicit", Value: float64(0)},
 	}, json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`))
-	reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded)
+	reportHardware(t, store, hostID, connection, automaticHardwareNotExcluded, automaticHardwarePass)
 	next := "00000000-0000-4000-8000-000000000339"
 	applyHardware(t, store, hostID, connection, next, nil)
-	if group := reportHardware(t, store, hostID, next, automaticHardwareExcluded); group.Status != "applied" || group.ApprovalPreview != nil {
+	if group := reportHardware(t, store, hostID, next, automaticHardwareExcluded, automaticHardwareFallback); group.Status != "applied" || group.ApprovalPreview != nil {
 		t.Fatalf("explicit choice reoffered: %+v", group)
 	}
 }
