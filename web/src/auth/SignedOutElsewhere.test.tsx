@@ -12,19 +12,19 @@ import { AuthProvider } from "./AuthProvider";
 import { useAuth } from "./context";
 import { startOver } from "./pageVisibility";
 import { RequireAuth } from "./RequireAuth";
-import { clearSession, loadSession, saveSession, type PersistedSession } from "./storage";
+import { announceSignOut, clearSession, loadSession, saveSession, type PersistedSession } from "./storage";
 
 vi.mock("../api/auth", () => ({ getMe: vi.fn(), login: vi.fn(), logout: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./deviceProbe", () => ({ ensureDeviceProbe: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./pageVisibility", async (real) => {
   const page = await real<typeof import("./pageVisibility")>();
-  return { ...page, startOver: vi.fn(page.hidePage) };
+  return { ...page, startOver: vi.fn() };
 });
 
 import * as authApi from "../api/auth";
 
 const KEYS = ["quasar.auth.expires_at", "quasar.auth.token", "quasar.auth.user"]; // as saveSession writes them
-const SIGNED_OUT = "quasar.auth.signed_out";
+const signedOut = (person: string) => `quasar.auth.signed_out.${person}`;
 const first: PersistedSession = {
   token: "tok-1",
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -75,15 +75,14 @@ async function openPage(session: PersistedSession | null, remember = true) {
   fireEvent.change(await screen.findByLabelText("note"), { target: { value: "not saved" } });
 }
 
-const event = (key: string | null, newValue: string | null = null) =>
-  act(() => void window.dispatchEvent(new StorageEvent("storage", { key, newValue })));
+const event = (key: string | null) => act(() => void window.dispatchEvent(new StorageEvent("storage", { key })));
 
 /** Another tab signs out: the shared store is emptied, then every tab is told who left. */
 function signOutElsewhere(person = first.user.id) {
   KEYS.forEach((key) => localStorage.removeItem(key));
   KEYS.forEach((key) => event(key));
-  event(SIGNED_OUT, person);
-  event(SIGNED_OUT);
+  announceSignOut(person);
+  event(signedOut(person));
 }
 
 /** Another tab signs in: one key at a time, each with its event. */
@@ -131,9 +130,10 @@ describe("a page open in another tab", () => {
 
     signOut();
 
-    // Not an expiry: someone signed out on purpose.
-    expect(screen.getByText("sign in")).toBeInTheDocument();
     ended();
+    // Not at this page's address: /login would pass it to whoever signs in next.
+    expect(startOver).toHaveBeenCalledTimes(1);
+    expect(startOver).toHaveBeenCalledWith("/login");
     expect(authApi.logout).toHaveBeenCalledWith("tok-1");
   });
 
@@ -165,11 +165,34 @@ describe("a page open in another tab", () => {
     expect(authApi.logout).toHaveBeenCalledWith("tok-1");
   });
 
+  it("ends on the sign-out though the same person's next sign-in is already stored", async () => {
+    await openPage(first);
+    announceSignOut("u1");
+    saveSession(again, { remember: true });
+
+    event(signedOut("u1"));
+
+    ended();
+    expect(startOver).toHaveBeenCalledWith();
+    expect(loadSession()).toEqual(again);
+  });
+
   it("picks up a sign-in when nobody was signed in on it", async () => {
     await openPage(null);
     signInElsewhere(first);
     expect(startOver).toHaveBeenCalledTimes(1);
-    expect(startOver).toHaveBeenCalledWith(undefined);
+    expect(startOver).toHaveBeenCalledWith();
+  });
+
+  it("leaves a form waiting for \"Sign in again\" alone, until someone signs in", async () => {
+    await openPage(first);
+    fireEvent.click(screen.getByText("sign in again"));
+    event(KEYS[2]); // another tab stored the same sign-in's fresh user
+    expect(startOver).not.toHaveBeenCalled();
+
+    signInElsewhere(second);
+    expect(startOver).toHaveBeenCalledTimes(1);
+    expect(startOver).toHaveBeenCalledWith("/app");
   });
 
   it("ignores other keys", async () => {
@@ -217,7 +240,7 @@ describe("a page open in another tab", () => {
 
 describe("the tab the person acts in", () => {
   const setItem = vi.spyOn(Storage.prototype, "setItem");
-  const told = () => setItem.mock.calls.filter(([key]) => key === SIGNED_OUT);
+  const told = () => setItem.mock.calls.map(([key]) => key).filter((key) => key.startsWith("quasar.auth.signed_out"));
   beforeEach(() => void setItem.mockClear());
   afterAll(() => setItem.mockRestore());
 
@@ -226,8 +249,9 @@ describe("the tab the person acts in", () => {
     fireEvent.click(screen.getByText("sign out"));
 
     expect(await screen.findByText("sign in")).toBeInTheDocument();
-    expect(told()).toEqual([[SIGNED_OUT, "u1"]]);
-    expect(localStorage.length + sessionStorage.length).toBe(0);
+    expect(told()).toEqual([signedOut("u1")]);
+    expect(loadSession()).toBeNull();
+    expect(sessionStorage.length).toBe(0);
     expect(authApi.logout).toHaveBeenCalledWith("tok-1");
   });
 

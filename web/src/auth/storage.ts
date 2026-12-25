@@ -20,8 +20,12 @@ const TOKEN_KEY = "quasar.auth.token";
 const EXPIRES_KEY = "quasar.auth.expires_at";
 /** Written and removed last, so its storage event means the whole change is there. */
 export const USER_KEY = "quasar.auth.user";
-/** Carries the id of a person signing out to the other tabs, for one event. */
-export const SIGNED_OUT_KEY = "quasar.auth.signed_out";
+/** Holds when this person last signed out in this browser (ms since 1970). It stays,
+ *  so it also ends a tab-only sign-in that was not there to hear of it: another tab's
+ *  page kept for Back, or the old copy of sessionStorage a restored page can read. */
+export const signedOutKey = (userId: string) => `quasar.auth.signed_out.${userId}`;
+/** When a tab-only sign-in was made, to compare with that. */
+const SIGNED_IN_AT_KEY = "quasar.auth.signed_in_at";
 
 export interface PersistedSession {
   token: string;
@@ -65,24 +69,38 @@ export function loadSession(): PersistedSession | null {
     return null;
   }
 
+  let user: User;
   try {
-    return { token, expiresAt, user: JSON.parse(userRaw) as User };
+    user = JSON.parse(userRaw) as User;
   } catch {
     clearSession();
     return null;
   }
+  // The same person has signed out since.
+  const signedOutAt = localStorage.getItem(signedOutKey(user.id));
+  if (store === sessionStorage && signedOutAt && Number(signedOutAt) >= Number(store.getItem(SIGNED_IN_AT_KEY))) {
+    removeKeys(sessionStorage);
+    return null;
+  }
+  return { token, expiresAt, user };
 }
 
 export function saveSession(session: PersistedSession, { remember }: SaveOptions): void {
   const target = remember ? localStorage : sessionStorage;
   const other = remember ? sessionStorage : localStorage;
 
+  if (!remember) target.setItem(SIGNED_IN_AT_KEY, String(Date.now()));
   // Expiry before token: a reader never sees a new token with the old expiry.
   target.setItem(EXPIRES_KEY, session.expiresAt);
   target.setItem(TOKEN_KEY, session.token);
   target.setItem(USER_KEY, JSON.stringify(session.user));
 
   removeKeys(other);
+}
+
+/** Updates the cached user in whichever store holds the sign-in. */
+export function saveUser(user: User): void {
+  activeStore()?.setItem(USER_KEY, JSON.stringify(user));
 }
 
 export function clearSession(): void {
@@ -93,12 +111,16 @@ export function clearSession(): void {
 /** Tells every other tab, also one whose sign-in is its own (sessionStorage), that
  *  this person signed out. */
 export function announceSignOut(userId: string): void {
-  localStorage.setItem(SIGNED_OUT_KEY, userId);
-  localStorage.removeItem(SIGNED_OUT_KEY);
+  try {
+    localStorage.setItem(signedOutKey(userId), String(Date.now()));
+  } catch {
+    /* storage full: the revoke must still go out */
+  }
 }
 
 function removeKeys(store: Storage): void {
   store.removeItem(TOKEN_KEY);
   store.removeItem(EXPIRES_KEY);
+  store.removeItem(SIGNED_IN_AT_KEY);
   store.removeItem(USER_KEY);
 }

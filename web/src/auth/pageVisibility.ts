@@ -12,7 +12,6 @@ export function showPage(): void {
 
 /** Drops everything this page holds and loads it anew, or `to` in its place in history. */
 export function startOver(to?: string): void {
-  hidePage();
   if (to) window.location.replace(to);
   else window.location.reload();
 }

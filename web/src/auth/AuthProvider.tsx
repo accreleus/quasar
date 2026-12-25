@@ -14,7 +14,8 @@ import {
   isRemembered,
   loadSession,
   saveSession,
-  SIGNED_OUT_KEY,
+  saveUser,
+  signedOutKey,
   USER_KEY,
   type PersistedSession,
 } from "./storage";
@@ -36,10 +37,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // change under it; everything below compares the two. A ref, so a listener never
   // judges by an earlier render's values.
   const held = useRef<{ token: string; person: string } | null>(null);
+  const lastHeld = useRef<typeof held.current>(null); // stays when `held` ends
   const leaving = useRef(false);
 
   const hold = useCallback((tok: string, who: User) => {
-    held.current = { token: tok, person: who.id };
+    held.current = lastHeld.current = { token: tok, person: who.id };
     setToken(tok);
     setUser(who);
   }, []);
@@ -55,14 +57,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Leaves this page for the sign-in stored now. `loading` unmounts it, a running
-  // stream included, before the browser is done navigating. Another person does not
-  // get this page's address: it can hold the first one's (a session, a device code).
+  // stream included, before the browser is done navigating. Only the same person gets
+  // this address back: it can hold a session or a device code, and /login would hand
+  // it on to whoever signs in next.
   const leave = useCallback((stored: PersistedSession | null) => {
-    const person = held.current?.person;
+    const person = lastHeld.current?.person;
     held.current = null;
     leaving.current = true;
     setStatus("loading");
-    startOver(person && stored && stored.user.id !== person ? "/app" : undefined);
+    if (!person || stored?.user.id === person) startOver();
+    else startOver(stored ? "/app" : "/login");
   }, []);
 
   // On mount: rehydrate from storage, then confirm the token with GET /v1/me so
@@ -76,7 +80,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     let cancelled = false;
-    const rememberedStore = isRemembered();
     hold(persisted.token, persisted.user); // optimistic; replaced by the /me result below
     // False when this page has moved on, or the stored sign-in has: then nothing is
     // written back, and the page follows.
@@ -84,8 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (cancelled || held.current?.token !== persisted.token) return false;
       const stored = loadSession();
       if (stored?.token === persisted.token) return true;
-      if (stored) leave(stored);
-      else endHere();
+      leave(stored);
       return false;
     };
 
@@ -95,9 +97,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!stillCurrent()) return;
         setUser(fresh);
         setLaunchIdempotency(launch_idempotency_v1 === true);
-        // Re-write into whichever store the token came from: a rehydrate must
-        // not silently promote a session-only token to a persistent one.
-        saveSession({ token: persisted.token, expiresAt: persisted.expiresAt, user: fresh }, { remember: rememberedStore });
+        saveUser(fresh);
         setStatus("authenticated");
 
         // SPT-07: re-post the capability probe on rehydration so the session
@@ -129,7 +129,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // banner. Idempotent: several requests can fail at once.
   //
   // Compared with the token THIS PAGE holds, not the stored one: a page whose own
-  // token is refused ends whoever is signed in now, and leaves their sign-in
+  // token is refused ends, whoever is signed in now, and leaves their sign-in
   // alone. Another token's 401 (a pairing keeps the one that started it) says
   // nothing about this page.
   //
@@ -157,36 +157,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // signing in again leaves a stream running. (Not when they untick "Keep me signed
   // in": that empties the shared store, which cannot be told from a sign-out.)
   // Signing out ends it, whatever is stored since.
-  // A page nobody is signed in on picks up a new sign-in.
+  // A page nobody is signed in on picks up a new sign-in, not the one it just held:
+  // that is a form waiting for "Sign in again".
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      const signedOut = e.key === SIGNED_OUT_KEY;
-      if (leaving.current || !(signedOut || e.key === USER_KEY || e.key === null)) return; // null: clear()
       const mine = held.current;
-      let stored = loadSession();
+      const signedOut = !!mine && e.key === signedOutKey(mine.person);
+      if (leaving.current || !(signedOut || e.key === USER_KEY || e.key === null)) return; // null: clear()
+      const stored = loadSession(); // drops this tab's own copy if its person signed out
       if (signedOut) {
-        if (!mine || e.newValue !== mine.person) return;
-        if (stored?.token === mine.token) {
-          clearSession(); // this tab's own copy
-          stored = null;
-        }
-      } else if (stored?.user.id === mine?.person) return;
+        if (stored?.token === mine.token) return; // signed in after that sign-out
+      } else if (stored?.user.id === mine?.person || (!mine && stored?.token === lastHeld.current?.token)) return;
 
       // Its token can be another than the one the other tab revoked.
       if (mine) void authApi.logout(mine.token).catch(() => {});
-      if (stored) leave(stored);
-      else endHere();
+      leave(stored);
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [endHere, leave]);
+  }, [leave]);
 
   // A page the browser kept for Back is hidden before it is kept, and shown again
   // only if the stored token is still the one it holds. Compared by TOKEN: after a
   // sign-out its own is dead, even if the same person signed in again. Two pages
   // always start over: one with nobody signed in, so a typed password does not come
   // back, and one signed in for this tab only, since a page kept for Back can read an
-  // old copy of sessionStorage (seen in Chrome 159 coming back from /play).
+  // old copy of sessionStorage (seen in Chrome 159 coming back from /play). Then the
+  // old copy also picks the address: person two gets person one's if both used this
+  // tab with "Keep me signed in" unticked.
   useEffect(() => {
     const onHide = (e: PageTransitionEvent) => {
       if (e.persisted) hidePage();

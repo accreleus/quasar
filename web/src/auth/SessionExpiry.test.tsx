@@ -198,7 +198,7 @@ describe("a token rejected mid-session", () => {
     await act(async () => answer({ user: stored.user }));
 
     expect(loadSession()).toBeNull();
-    expect(screen.getByText("sign in")).toBeInTheDocument();
+    expect(startOver).toHaveBeenCalledWith("/login");
   });
 
   it("does not come back signed in when the start-up /me fails after a sign-out", async () => {
@@ -210,7 +210,8 @@ describe("a token rejected mid-session", () => {
     clearSession();
     await act(async () => reject(new ApiError(502, "internal", "bad gateway")));
 
-    expect(screen.getByText("sign in")).toBeInTheDocument();
+    expect(screen.queryByText("Cyberpunk 2077")).toBeNull();
+    expect(startOver).toHaveBeenCalledWith("/login");
   });
 
   it("stays signed in when the start-up /me fails for another reason", async () => {
