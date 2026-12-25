@@ -2075,3 +2075,61 @@ fn a_migrating_control_plane_that_never_started_is_removed_on_quasars_own_databa
     assert_eq!(m.control_plane().spec.image, control_image(OLD_SCHEMA));
     assert_eq!(m.control_plane().status, "running");
 }
+
+/// A migrating update that stopped at `phase` after moving the recovery actor, settled by
+/// the previous actor, whose successor is gone (#794).
+fn settled_by_the_previous_actor(phase: Phase) -> (Machine, AttemptResult) {
+    let m = Machine::install(combined_env(), true);
+    let actor = m.actor_with(|c| {
+        c.crash_after = Some(Box::new(move |component, p| {
+            component == "control-plane" && p == phase
+        }))
+    });
+    actor
+        .submit(Caller::ControlPlane, update(ID, 81))
+        .unwrap_or_else(|r| panic!("refused: {r:?}"));
+    actor.wait_attempt();
+    drop(actor);
+
+    let path = m.dir.path().join("journal").join(format!("{ID}.json"));
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let steps = journal["steps"].as_array_mut().unwrap();
+    assert_eq!(steps[0]["phase"], serde_json::to_value(phase).unwrap());
+    assert_eq!(steps[0]["migrating"], true);
+    let mut moved = steps[0].clone();
+    moved["name"] = "recovery-actor".into();
+    moved["phase"] = "done".into();
+    moved["migrating"] = false.into();
+    moved["old_container"] = m.actor_id.clone().into();
+    moved["new_container"] = "a-successor-that-is-gone".into();
+    steps.insert(0, moved);
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    let actor = m.actor();
+    actor.resume().unwrap();
+    let result = actor.status_for(Some(ID)).result.unwrap();
+    m.never_an_older_control_plane(&format!("{phase:?}"));
+    (m, result)
+}
+
+#[test]
+fn a_yield_to_nobody_interrupts_a_migrating_update_while_the_old_control_plane_runs() {
+    let (m, result) = settled_by_the_previous_actor(Phase::Dumping);
+    assert_eq!(result.state, State::Failed, "{result:?}");
+    assert_eq!(result.reason, Some(Reason::Interrupted), "{result:?}");
+    assert_eq!(m.control_plane().spec.image, control_image(OLD_SCHEMA));
+    assert_eq!(m.control_plane().status, "running");
+    assert_eq!(m.db().schema_version, OLD_SCHEMA);
+    assert_eq!(m.dump_files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_yield_to_nobody_finishes_a_migrating_update_past_the_old_control_plane() {
+    let (m, result) = settled_by_the_previous_actor(Phase::OldKept);
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    assert!(result.dump.is_some(), "{result:?}");
+    assert_eq!(m.control_plane().spec.image, control_image(81));
+    assert_eq!(m.control_plane().status, "running");
+    assert_eq!(m.db().schema_version, 81);
+}

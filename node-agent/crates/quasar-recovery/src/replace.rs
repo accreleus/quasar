@@ -27,7 +27,7 @@ use crate::engine::{Container, EngineError, RestartPolicy};
 use crate::handover::Flow;
 use crate::journal::{embedded_log_tail, tail_output, Failure, Journal, Phase, OUTPUT_LIMIT};
 use crate::recipe::{self, labels, names, Book, RenderError, Role};
-use crate::settle::{settle, Settlement, RECOVERY_ACTOR};
+use crate::settle::{settle, Party, Settlement, RECOVERY_ACTOR};
 use crate::socket::{Reason, State};
 use crate::submit::kept_name;
 
@@ -104,9 +104,13 @@ impl Actor {
     /// Drive an open journal this process just took the lease for to its outcome, by the
     /// settle table for this process's party.
     pub(crate) fn settle_journal(&self, mut journal: Journal) -> Result<(), ()> {
-        let id = journal.request.request_id.clone();
         let party = self.party(&journal);
         self.count_successor_start(&mut journal, party)?;
+        self.settle_as(journal, party)
+    }
+
+    pub(crate) fn settle_as(&self, mut journal: Journal, party: Party) -> Result<(), ()> {
+        let id = journal.request.request_id.clone();
         match settle(&journal, party) {
             Settlement::Terminal => Ok(()),
             Settlement::Interrupted => {

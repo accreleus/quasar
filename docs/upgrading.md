@@ -368,17 +368,33 @@ services it manages. Now the new actor writes the file again at every start
 while the attempt that moved it is among the last 16 finished ones; after that a stale file only
 gets the `actor-seed-file-differs` warning.
 
-What this does not fix: an older actor that finds an update step journalled at a recipe
-revision it does not carry continues it, or fails every start with
-`actor-resume-failed … recipe_unsupported`. The services keep running; the install pass stops at
-the one the actor cannot render. That case is tracked in #794. Until then, on a GPU host apply
-the release again from Fleet ▸ Releases: its first step moves the actor, which rewrites
-`seed.json`. Then `docker exec quasar-recovery quasar-recovery status` shows the new digest.
+What this does not fix: an older actor that finds an update a newer actor left half done. What it
+leaves running depends on how far the update got:
+
+- **The update had not begun to stop the old service.** The update ends `failed` with `interrupted` and the old
+  service keeps running, untouched, whether or not the update migrates the database. A previous
+  actor from 0.6.9 or older that you start again after the newer one is gone does not have this
+  rule: it goes on with the update.
+- **The old service was already being stopped.** The older actor carries the update on: the new
+  service runs once it verifies, and otherwise the old one is put back (a control plane whose
+  update migrates the database is not; its output prints the `restore` command). If the new
+  service needs a recipe this actor does not carry, it runs, but every start of this actor ends
+  with `actor-resume-failed … recipe_unsupported` and the install pass stops there.
+- **The older actor cannot read the update's record** (`actor-journal-unreadable`), which happens
+  when the newer recipe uses a container setting it does not know. It changes nothing: a running
+  service keeps running, one already stopped stays stopped, and every apply is refused `busy`
+  until a newer actor is back.
+
+To get out of any of these, bring the newer actor back. If the one running is `quasar-recovery.kept`,
+remove it (`docker rm -f quasar-recovery.kept`): a running seed then starts or re-creates the
+actor `seed.json` names. After a failed update, apply it again. If `seed.json` is stale too, on a
+GPU host apply the release again from Fleet ▸ Releases: its first step moves the actor, which
+rewrites `seed.json`. Then `docker exec quasar-recovery quasar-recovery status` shows the new digest.
 On the control plane's own machine, combined or control-only, no release apply moves the actor:
 the control plane reads up to date, and on a combined machine the host step never sends the
 actor. Developer apply (Fleet ▸ Releases) can move it there, naming the new actor digest
-together with the control plane's current one. That is also tracked in #794. On either machine,
-removing the actor container does not help, the seed re-creates the old one.
+together with the control plane's current one. On either machine, removing the actor container
+does not help while `seed.json` is stale: the seed re-creates the old one.
 
 **An owner conflict** is a container that looks like a Quasar service but lacks this
 installation's labels: a leftover Compose stack, or a definition a stack manager still holds. The
