@@ -1120,6 +1120,10 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 		}
 
 		msgType, err := peekType(raw)
+		if errors.Is(err, errAmbiguousMember) {
+			owners.dropAmbiguous()
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("peek type: %w", err)
 		}
@@ -1586,12 +1590,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			relCancel()
 		case "signaling":
 			// Relay agent→browser: deliver only the verbatim inner msg.
-			var env SignalingEnvelope
-			if err := json.Unmarshal(raw, &env); err != nil {
-				owners.dropUndecodable(err)
-				continue
-			}
-			h.relayAgentSignaling(bg, owners, hostID, env)
+			h.relaySignalingFrame(bg, owners, hostID, raw)
 		default:
 			h.log.Warn("unknown agent message", "type", msgType, "host_id", hostID)
 		}
@@ -2506,10 +2505,30 @@ func (h *Handler) resolveAuth(ctx context.Context, reg RegisterMsg) (registerRes
 	return registerResult{}, errors.New("auth must contain enrollment_token or node_secret")
 }
 
+// relaySignalingFrame decodes one agent `signaling` frame and relays it. A frame that does not
+// decode is dropped; that never fails the session or the host's connection.
+func (h *Handler) relaySignalingFrame(ctx context.Context, owners *signalingOwners, hostID string, raw []byte) {
+	env, err := decodeSignalingEnvelope(raw)
+	if errors.Is(err, errAmbiguousMember) {
+		owners.dropAmbiguous()
+		return
+	}
+	if err != nil {
+		owners.dropUndecodable(err)
+		return
+	}
+	h.relayAgentSignaling(ctx, owners, hostID, env)
+}
+
 // relayAgentSignaling relays an agent's signaling frame to the session's browser, only for a
 // session placed on hostID (#1116).
 func (h *Handler) relayAgentSignaling(ctx context.Context, owners *signalingOwners, hostID string, env SignalingEnvelope) {
-	msgType, _ := peekType(env.Msg)
+	msgType, err := peekType(env.Msg)
+	// The client may read the other `type`, so R2 cannot be decided for this frame.
+	if errors.Is(err, errAmbiguousMember) {
+		owners.dropAmbiguous()
+		return
+	}
 	// R2 (protocol/signaling-transport-failed.md): checked before every other row. An id of
 	// the wrong JSON type never gets here: the envelope fails to decode and is dropped.
 	if msgType == "transport_failed" && (env.AttachmentID == nil || *env.AttachmentID == "") {
