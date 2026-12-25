@@ -300,7 +300,8 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// Closed over by both close paths, so a close line always names its session.
 	// Empty until the token resolves.
 	var sessionID string
-	// Whether a close frame went out, from here or from the reader goroutine.
+	// Whether this handler sent a close frame, here or in the reader goroutine. Not
+	// gorilla's own 1009 and 1002: its reader has ended, and no client acts on them.
 	var closeSent atomic.Bool
 	// Closed when the reader goroutine ends; nil until it starts.
 	var readEnded chan struct{}
