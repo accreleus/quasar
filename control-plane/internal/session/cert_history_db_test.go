@@ -361,16 +361,18 @@ func seedClientRun(t *testing.T, coord *Coordinator, sessionID string, run clien
 
 // mustProfileFailures and mustRungFailures fail the test on a store error, so a
 // negative assertion can never pass on an empty map from a failed read.
-// mustProfileFailures merges eligibility's chain and rung sets; fixtures never
-// share an id between a chain and a rung.
+// mustProfileFailures merges every active fail, retry-due chains included;
+// fixtures never share an id between a chain and a rung.
 func mustProfileFailures(t *testing.T, store *Store, userID, deviceKey string) map[string]bool {
 	t.Helper()
-	m, rungs, err := store.ProfileFailures(context.Background(), userID, deviceKey)
+	m, rungs, retryDue, err := store.ProfileFailures(context.Background(), userID, deviceKey)
 	if err != nil {
 		t.Fatalf("profile failures: %v", err)
 	}
-	for id := range rungs {
-		m[id] = true
+	for _, set := range []map[string]bool{rungs, retryDue} {
+		for id := range set {
+			m[id] = true
+		}
 	}
 	return m
 }
@@ -821,6 +823,63 @@ func TestFailExpires(t *testing.T) {
 				t.Fatalf("history rows = %d, want 2 kept", n)
 			}
 		})
+	}
+}
+
+// TestPresentationFailRetry (#1830): past PresentationRetryAfter a presentation
+// fail stops hiding its chain while a decode fail keeps its ban; a failed retry
+// hides the chain again and a smooth one clears it.
+func TestPresentationFailRetry(t *testing.T) {
+	pool := testDB(t)
+	store, coord, _ := newCoord(t, pool)
+	s := seed(t, pool, 4)
+	ctx := context.Background()
+	appleTVChains(t, pool)
+	const chain, rung = "1080p60", "1080p60-h264"
+
+	check := func(when string, wantHidden, wantRetry bool) {
+		t.Helper()
+		chains, rungs, retryDue, err := store.ProfileFailures(ctx, s.userID, "dev-1")
+		if err != nil {
+			t.Fatalf("%s: profile failures: %v", when, err)
+		}
+		if chains[chain] != wantHidden || retryDue[chain] != wantRetry {
+			t.Errorf("%s: hidden %v, retry due %v; want %v, %v", when, chains[chain], retryDue[chain], wantHidden, wantRetry)
+		}
+		if !rungs[rung] || retryDue[rung] {
+			t.Errorf("%s: decode fail must stay banned, got rungs %v, retry due %v", when, rungs, retryDue)
+		}
+	}
+	age := func(d time.Duration) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now() - $1::interval`, d.String()); err != nil {
+			t.Fatalf("age rows: %v", err)
+		}
+	}
+	// One verdict of a real session on the chain, through the evaluator.
+	play := func(class string, sustained time.Duration) {
+		t.Helper()
+		sess := runningProfileSession(t, store, pool, s, chain)
+		now := time.Now()
+		seedClientRun(t, coord, sess.ID, clientHealthRun{class: class, since: now.Add(-sustained - time.Second), last: now})
+		coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: class, DeviceKey: "dev-1"})
+	}
+
+	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", rung, "h264", outcomeFail, strptr("decode_degrading")); err != nil {
+		t.Fatalf("record decode fail: %v", err)
+	}
+	play(ClientHealthPresentation, clientDegradeSustainFor)
+	check("fresh", true, false)
+	age(PresentationRetryAfter - time.Hour)
+	check("inside the period", true, false)
+	age(PresentationRetryAfter + time.Hour)
+	check("past the period", false, true)
+	play(ClientHealthPresentation, clientDegradeSustainFor)
+	check("failed retry", true, false)
+	age(PresentationRetryAfter + time.Hour)
+	play(ClientHealthSmooth, clientSmoothSustainFor)
+	if chains, _, retryDue, err := store.ProfileFailures(ctx, s.userID, "dev-1"); err != nil || chains[chain] || retryDue[chain] {
+		t.Errorf("smooth retry: hidden %v, retry due %v, err %v; want the fail cleared", chains[chain], retryDue[chain], err)
 	}
 }
 

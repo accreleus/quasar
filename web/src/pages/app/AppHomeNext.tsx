@@ -91,7 +91,10 @@ export function AppHomeNext() {
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, loading, error, stale, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
+  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
+  // Home also waits for the layout: drawn before it, the library is pushed down by the hero
+  // and shelves. Library has neither, and a failed catalogue renders neither.
+  const loading = !settled || (view === "home" && !homeLayout && !error);
   // Once the library is up, fetch the pages a tile opens while the browser is idle,
   // so the first open renders at once (lazyPages.ts). No idle callback (Safari):
   // hover and focus on a tile still preload.
@@ -413,6 +416,22 @@ export function AppHomeNext() {
     </Hero>
   );
 
+  const states = (
+    <LibraryStates
+      loading={loading}
+      error={error}
+      stale={stale}
+      total={apps.length}
+      matched={filteredApps.length}
+      search={search}
+      filtered={kindFilter !== "all"}
+      isAdmin={isAdmin}
+      onRetry={loadApps}
+      onAddApps={() => navigate("/admin/library/apps")}
+      onClearFilter={() => setKindFilter("all")}
+    />
+  );
+
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="home" data-view={view}>
@@ -440,41 +459,33 @@ export function AppHomeNext() {
           );
         })}
 
-        <LibraryGrid
-          view={view}
-          count={loading || error ? null : filteredApps.length}
-          showFilter={showKindFilter}
-          kindFilter={kindFilter}
-          kindOptions={kindOptions}
-          onKindFilter={setKindFilter}
-          actions={
-            liveSession && (
-              <Button variant="ghost" onClick={() => setStopTarget(liveSession)}>
-                Stop session
-              </Button>
-            )
-          }
-          groups={view === "library" ? sourceGroups : null}
-          apps={filteredApps}
-          renderGrid={sectioned(organised.sort, filteredApps.length, renderGrid)}
-          gridsRef={gridsRef}
-          headExtra={!error && <LibraryToolbar o={organised} apps={kindApps} />}
-          index={!error && <LetterIndex o={organised} apps={filteredApps} />}
-        >
-          <LibraryStates
-            loading={loading}
-            error={error}
-            stale={stale}
-            total={apps.length}
-            matched={filteredApps.length}
-            search={search}
-            filtered={kindFilter !== "all"}
-            isAdmin={isAdmin}
-            onRetry={loadApps}
-            onAddApps={() => navigate("/admin/library/apps")}
-            onClearFilter={() => setKindFilter("all")}
-          />
-        </LibraryGrid>
+        {loading && view === "home" ? (
+          <div className="home-lib">{states}</div>
+        ) : (
+          <LibraryGrid
+            view={view}
+            count={loading || error ? null : filteredApps.length}
+            showFilter={showKindFilter}
+            kindFilter={kindFilter}
+            kindOptions={kindOptions}
+            onKindFilter={setKindFilter}
+            actions={
+              liveSession && (
+                <Button variant="ghost" onClick={() => setStopTarget(liveSession)}>
+                  Stop session
+                </Button>
+              )
+            }
+            groups={view === "library" ? sourceGroups : null}
+            apps={filteredApps}
+            renderGrid={sectioned(organised.sort, filteredApps.length, renderGrid)}
+            gridsRef={gridsRef}
+            headExtra={!error && <LibraryToolbar o={organised} apps={kindApps} />}
+            index={!error && <LetterIndex o={organised} apps={filteredApps} />}
+          >
+            {states}
+          </LibraryGrid>
+        )}
       </div>
 
       {stopTarget && (

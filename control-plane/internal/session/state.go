@@ -32,6 +32,11 @@ func (s State) IsTerminal() bool {
 	return s == StateStopped || s == StateFailed
 }
 
+// tokenMintStates are the states whose session may be given a fresh signaling or
+// transport token; `reconnectable` reads the same list. semantics: control-api.md
+// §POST /v1/sessions/{id}/signaling-token
+var tokenMintStates = []State{StateAssigned, StateStarting, StateRunning}
+
 // HoldsReservation is exactly the schema.md availability-sum filter, so a
 // transition OUT of this set IS the reservation release; there is no separate
 // release step. `stopping` must stay in the set (schema.md §Failure &
