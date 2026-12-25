@@ -8649,6 +8649,7 @@ mod tests {
         // vendor's other encoder, as it does once connected (#1784).
         let crash_then_pass = |auto: bool| {
             let mut settings = settings.clone();
+            settings.encoder = EncoderChoice::Vulkan;
             settings.encoder_auto = auto;
             let inventory = inventory.clone();
             async move {
@@ -12991,6 +12992,8 @@ mod tests {
     fn an_overdue_teardown_has_its_containers_stopped_and_stays_listed() {
         let hold = Arc::new(AtomicBool::new(false));
         let hold2 = hold.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered2 = entered.clone();
         let (mut mgr, _live_refs) = manager_with_runner(Arc::new(
             move |_sid,
                   _cfg,
@@ -13003,6 +13006,7 @@ mod tests {
                   _capture,
                   _metrics,
                   _adopt| {
+                entered2.store(true, Ordering::Relaxed);
                 // Stuck in a step no stop flag reaches.
                 while !hold2.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(5));
@@ -13017,6 +13021,12 @@ mod tests {
         }));
         let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(8);
         start_seam_session(&mut mgr, "stuck-sess", &evt_tx);
+        // A stop that lands before the runner is entered ends its thread at once.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Relaxed) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::Relaxed), "the runner never started");
         let reply = mgr.handle_control(
             ControlMsg::SessionStop {
                 id: "stop".into(),
