@@ -396,6 +396,7 @@ export class SessionTelemetry {
     profileFps?: number,
     getAbsCaptureTimeNegotiated?: () => boolean,
     private readonly posted: PostedCounters = newPostedCounters(),
+    private readonly onFrame?: (metadata: VideoFrameCallbackMetadata) => void,
   ) {
     this.lostBase = posted.packetsLost;
     this.video = video;
@@ -996,6 +997,7 @@ export class SessionTelemetry {
   private onDisplayedFrame(metadata?: VideoFrameCallbackMetadata): void {
     if (!this.overlayRunning) return;
     const now = performance.now();
+    if (metadata) this.onFrame?.(metadata);
 
     // Never fall back to RTCRtpSynchronizationSource.timestamp: it's RTP-domain, not NTP.
     const sample = rvfcCaptureTimeSample(metadata);

@@ -105,6 +105,55 @@ describe("FrameAssembler", () => {
     expect(Array.from(units[0].data)).toEqual(Array.from(data));
   });
 
+  describe("onClosed, the per-frame record (#1323)", () => {
+    /** An assembler on a clock, and what it said of each closed frame. */
+    function closing() {
+      const clock = { now: 0 };
+      const closed: unknown[][] = [];
+      const a = new FrameAssembler(() => clock.now, undefined, undefined, (...c) => void closed.push(c));
+      const push = (f: Parameters<typeof a.push>[0], now: number) => ((clock.now = now), a.push(f));
+      return { a, clock, closed, push };
+    }
+    const three = (frameSeq: number, keyframe = true) => frags({ configId: 0, frameSeq, keyframe, data: bytes(3000, 3), captureUs: 5_000 + frameSeq });
+
+    it("tells a whole frame once, with its arrivals, its size and the fragments asked for again", () => {
+      const { closed, push } = closing();
+      const f = three(9);
+      push(f[0], 10);
+      push(f[2], 11);
+      expect(closed).toEqual([]);
+      push(f[1], 30);
+      push(f[1], 31); // a duplicate of a released frame
+      expect(closed).toEqual([[9, 5_009, true, true, 10, 30, 3000, 1, 0]]);
+    });
+
+    it("counts a fragment FEC rebuilt as repaired, not lost", () => {
+      const { a, closed, push } = closing();
+      const f = three(9);
+      push(f[0], 10);
+      push(f[1], 11);
+      a.repair(parseFecDatagram(repairOf(f, 0, 3))!);
+      expect(closed).toEqual([[9, 5_009, true, true, 10, 11, 3000, 0, 1]]);
+    });
+
+    it("tells a frame given up as incomplete, and nothing for one no fragment of which arrived", () => {
+      const { a, clock, closed, push } = closing();
+      push(three(9)[0], 10);
+      push(three(11)[0], 12); // frame 10 is missing whole
+      clock.now = 12 + MAX_PENDING_AGE_MS + 1;
+      a.tick();
+      expect(closed.map((c) => [c[0], c[3]])).toEqual([[9, false], [11, false]]);
+      expect(closed[0]).toEqual([9, 5_009, true, false, 10, 10, three(9)[0].payload.length, 2, 0]);
+    });
+
+    it("tells the frames a stream jump abandons", () => {
+      const { closed, push } = closing();
+      push(three(9)[0], 10);
+      push(three(9 + MAX_PENDING + 1)[0], 11);
+      expect(closed.map((c) => [c[0], c[3]])).toEqual([[9, false]]);
+    });
+  });
+
   describe("FEC, scheme xor (#1046)", () => {
     // Five fragments; the last is shorter than the rest.
     const data = bytes(5000, 7);

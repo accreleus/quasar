@@ -13,11 +13,13 @@ import {
   createSessionRuntime,
   type SessionRuntime,
   type SessionRuntimeDeps,
+  type TelemetryFactoryArgs,
   type TransportFactoryOptions,
   type TransportLike,
 } from "./sessionRuntime";
 import type { TelemetrySnapshot } from "../../webrtc/telemetry";
 import type { ICEServer } from "../../api/types";
+import { FrameRecordings } from "../../frames/frameRecorder";
 import { QuasarSession, type RebindOutcome } from "../../webrtc/session";
 import { ApiError } from "../../api/client";
 import { RecoveryController, type RecoveryFailureKind } from "../../webrtc/recovery";
@@ -134,9 +136,10 @@ function snap(over: Partial<TelemetrySnapshot> = {}): TelemetrySnapshot {
   } as TelemetrySnapshot;
 }
 
-function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[] } = {}) {
+function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]; frames?: FrameRecordings | null } = {}) {
   let transport!: FakeTransport;
   let emit!: (s: TelemetrySnapshot) => void;
+  let telemetryArgs: TelemetryFactoryArgs | null = null;
 
   const telemetry = {
     onUpdate: vi.fn((fn: (s: TelemetrySnapshot) => void) => {
@@ -177,7 +180,10 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
       transport = new FakeTransport(o);
       return transport;
     },
-    createTelemetry: () => telemetry,
+    createTelemetry: (a) => {
+      telemetryArgs = a;
+      return telemetry;
+    },
     createTracer: () => tracer,
     setupCapture: ((args: Record<string, unknown>) => {
       captureArgs = args;
@@ -201,6 +207,7 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
       iceServers: opts.iceServers,
     },
     videoEl: video,
+    frames: opts.frames,
     callbacks,
     deps,
   });
@@ -212,6 +219,9 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
     telemetry,
     tracer,
     capture,
+    get telemetryArgs() {
+      return telemetryArgs;
+    },
     get captureArgs() {
       return captureArgs;
     },
@@ -326,6 +336,16 @@ describe("track / channel ordering (L2)", () => {
 });
 
 describe("telemetry wiring", () => {
+  it("gives telemetry the per-frame recorder only when the page records (#1323)", () => {
+    const frames = new FrameRecordings();
+    for (const f of [frames, null]) {
+      const h = harness({ frames: f });
+      h.runtime.start();
+      h.transport.fireChannel(new FakeChannel());
+      expect(h.telemetryArgs?.onFrame).toBe(f ? frames.recorder("webrtc").webrtc : undefined);
+    }
+  });
+
   it("fans out to registered consumers and stops on unregister", () => {
     const h = harness();
     const seen: number[] = [];

@@ -21,6 +21,7 @@ import { createWebGpuPresenter, type Presenter } from "../../webtransport/presen
 import { WtTelemetry, type WtTelemetryOptions } from "../../webtransport/telemetry";
 import { oldSharpenPreference } from "../../webtransport/transportSwitch";
 import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../pyrowave/stage";
+import type { FrameRecordings } from "../../frames/frameRecorder";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
 import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
@@ -115,6 +116,8 @@ export interface WebTransportRuntimeConfig {
   tierFps?: number;
   /** The page view's posted cumulative counters; a WebRTC fallback continues them. */
   counters?: PostedCounters;
+  /** The page view's per-frame recordings (`?frames=1`); null records nothing. */
+  frames?: FrameRecordings | null;
   /** The session wants PyroWave (`session.pyrowave.wanted`): offer it in `hello` if this browser can decode it. */
   pyrowave?: boolean;
   callbacks: Pick<SessionRuntimeCallbacks, "onDisconnectSuspected" | "onSessionTakenOver"> &
@@ -186,7 +189,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let inputSender: ReturnType<typeof webTransportInputSender> | null = null;
   let captured = false;
   let mouse: MouseSettings = NEUTRAL_MOUSE;
-  const telemetry = new WtTelemetry({ sessionId: cfg.sessionId, authToken: cfg.authToken, profileFps: cfg.tierFps, counters: cfg.counters, getCaptureMetrics: () => capture?.getMetrics() ?? null, ...deps.telemetry });
+  const frames = cfg.frames?.recorder("webtransport");
+  const telemetry = new WtTelemetry({ sessionId: cfg.sessionId, authToken: cfg.authToken, profileFps: cfg.tierFps, counters: cfg.counters, getCaptureMetrics: () => capture?.getMetrics() ?? null, onDisplayed: frames && ((ms) => frames.displayed(ms)), ...deps.telemetry });
   let postTimer: ReturnType<typeof setInterval> | null = null;
   // The trace is HTTP, not the transport's: bench windows are posted through it as on WebRTC.
   const tracer = deps.createTracer(cfg.sessionId, cfg.authToken);
@@ -515,6 +519,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       presentRefAt = performance.now();
       shownAt ??= presentRefAt;
       telemetry.presented(captureUs);
+      frames?.presented(captureUs);
       if (!snapshot.firstFrame) set({ firstFrame: true, status: "streaming over WebTransport" });
     };
     if (pyroOffer && device) {
@@ -547,6 +552,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       onFrame: (frame, keyframe) => {
         const captureUs = frame.timestamp;
         telemetry.decodeOut(captureUs);
+        frames?.decodeOut(captureUs);
         pl.push(frame, captureUs, keyframe);
       },
       requestKeyframe: (reason) => transport?.requestKeyframe(reason),
@@ -674,12 +680,14 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           noteVideo(u.keyframe);
           telemetry.bytes(u.data.length);
           telemetry.decodeIn(u.captureUs);
+          frames?.decodeIn(u.captureUs);
           stage?.unit(u);
         },
         pyrowave: (f) => {
           if (destroyed || failed || t !== transport) return;
           noteVideo(true); // every PyroWave frame is intra
           for (const b of f.packets) telemetry.bytes(b.byteLength);
+          frames?.decodeIn(f.captureUs);
           pyroStage?.frame(f);
         },
         decoded: () => stage?.decoded ?? null,
@@ -712,6 +720,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           telemetry.pong(ms, agentWallMs, hostFrames);
           pong = { at: performance.now(), rttMs: ms };
         },
+        frameClosed: frames?.closed,
         end: (e) => onEnd(t, e),
       });
     } catch (err) {

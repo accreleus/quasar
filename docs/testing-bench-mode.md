@@ -10,6 +10,9 @@ https://<stack>/app/session/<id>?bench=1
 `?bench=0` turns it off again, and overrides the sticky
 `localStorage["quasar.bench"] = "1"` flag that exists for hand-driven debugging.
 
+For per-frame arrival, decode and present times without reading pixels back, use `?frames=1`
+instead (`docs/session-trace/trace-format.md` §11).
+
 > **The reference bench app is not published.** `quasar-benchapp` is an internal
 > tool and its image is not in the public catalog, so the walkthroughs below cannot
 > be reproduced as written outside the Quasar fleet. Bench mode itself is not
