@@ -519,7 +519,7 @@ jobs:
         id: toolchain
         run: |
           if ref="$(bash ../scripts/verify/ci-agent-live.sh image 2> >(sed 's/^::error::/::warning::/' >&2))" \
-            && docker pull --quiet "$ref"; then
+            && timeout 300 docker pull --quiet "$ref"; then
             echo "ref=$ref" >> "$GITHUB_OUTPUT"
           else
             echo "::warning title=node-agent::No toolchain image for these pins: this run tests against the runner's GStreamer packages, not the one the agent ships."

@@ -269,7 +269,7 @@ expect 0 "$repo/node-agent" rust run pwd                              # no conta
 expect 9 "docker exec -u ci " env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" \
   bash "$repo/scripts/verify/ci-rust.sh" run cargo test
 expect 2 "QUASAR_RUST_CONTAINER must name the container" rust start img
-expect 9 "--device /dev/uinput" rust uinput img
+expect 9 "-v /dev/input:/dev/input" rust uinput img
 image '[ "$1" != exec ] || { cat > "$0.stdin"; exit 9; }'             # the preparation fails
 expect 9 "" env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-rust.sh" start img
 grep -q '^for element in interpipesink waylanddisplaysrc; do$' "$work/bin/docker.stdin" || fail "ci-rust.sh sent no preparation"

@@ -123,7 +123,7 @@ case "$cmd" in
       *) echo "FAIL — could not build the node-agent test binary (got '$bin')" >&2; exit 1 ;;
     esac
     docker run --rm --ulimit core=0 --user 0:0 \
-      --device /dev/uinput --device-cgroup-rule 'c 13:* rmw' \
+      --device /dev/uinput --device-cgroup-rule 'c 13:* rmw' -v /dev/input:/dev/input \
       -e QUASAR_REQUIRE_UINPUT=1 -v quasar-cargo-target:/cache/cargo-target:ro \
       quasar-devtools:local "$bin" uinput_ --ignored --test-threads=1
     ;;

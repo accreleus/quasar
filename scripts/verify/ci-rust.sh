@@ -55,9 +55,11 @@ E
   uinput)
     image="${1:?usage: ci-rust.sh uinput <image> <docker args...>}"
     shift
-    # Root, for /dev/uinput, the fake-udev mknod and /run/udev/data; the device flags are
-    # verify.sh's. --workspace as in the Test step, so its test binary is reused.
+    # Root, for /dev/uinput, the tests' mknod and /run/udev/data. The kernel makes each new
+    # device's node in the host's /dev/input, which the agent waits for and never makes itself.
+    # --workspace as in the Test step, so its test binary is reused.
     docker run --rm "${build[@]}" --device /dev/uinput --device-cgroup-rule 'c 13:* rmw' \
+      -v /dev/input:/dev/input \
       -e CI_COUNTS -e QUASAR_REQUIRE_UINPUT=1 "$@" "$image" \
       bash ../scripts/verify/handback.sh bash ../scripts/verify/ci-count.sh uinput \
       cargo test --workspace --lib uinput_ -- --ignored --test-threads=1
