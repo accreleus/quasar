@@ -2729,16 +2729,18 @@ impl SessionTransports {
                 msg = SignalMsg::RestartIce { pc: Some(pc) };
             }
             server::Inbound::Apply => {
-                if matches!(msg, SignalMsg::RestartIce { .. }) {
-                    // G2: absorbed until the transport's first offer has left, not merely
-                    // been made. A second offer made sooner replaces the first at the
-                    // outbound queue and leaves after the first one's ICE candidates,
-                    // which a browser then loses.
-                    if !self.negotiation[i].first_left {
+                // No target: an absent audio PC, which `server` drops aloud (#523).
+                if matches!(msg, SignalMsg::RestartIce { .. }) && target.is_some() {
+                    // G2: absorbed until the transport's first offer has left: one made
+                    // sooner leaves after the first one's ICE candidates, which a browser
+                    // then loses. And until `webrtcbin` holds it: it would make none
+                    // (#535) while the gate waited 15 s on it.
+                    if !self.negotiation[i].first_left || !target.is_some_and(pipeline::has_offered)
+                    {
                         tracing::info!(
                             token = "signaling-restart-before-first-offer",
                             "{pc} PC: ICE restart requested before the transport's first \
-                             offer left — that offer answers it"
+                             offer left and was set — that offer answers it"
                         );
                         return Ok(None);
                     }

@@ -218,6 +218,63 @@ fn g2_a_restart_before_the_first_offer_left_is_absorbed() {
     );
 }
 
+/// G2: a `restart_ice` that arrives after the first offer left and before `webrtcbin`
+/// holds it as its local description is absorbed and leaves the gate idle, so the next
+/// request gets its offer at once (G1) and does not wait out the 15 s of G7. A
+/// `webrtcbin` that has offered nothing stands in for the transport in that window.
+#[test]
+fn g2_a_restart_before_webrtcbin_holds_the_first_offer_leaves_the_gate_idle() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("heldlate");
+    assert_eq!(next_video_offer(&mut host).map(|o| o.1), Some(Some(1)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::pipeline::has_offered(&host.transports.video.webrtc) {
+        assert!(Instant::now() < deadline, "the first offer was never set");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let blank = gst::ElementFactory::make("webrtcbin")
+        .build()
+        .expect("webrtcbin");
+    let transport = std::mem::replace(&mut host.transports.video.webrtc, blank);
+    restart_video(&mut host);
+    host.transports.video.webrtc = transport;
+
+    restart_video(&mut host);
+    assert_eq!(
+        next_video_offer(&mut host).map(|o| o.1),
+        Some(Some(2)),
+        "G2: the absorbed request left the gate waiting on an offer nobody made"
+    );
+}
+
+/// #523: a `restart_ice` for an audio PC the session does not have is dropped aloud by
+/// `server`, never absorbed in silence by the restart gate.
+#[test]
+fn a_restart_for_an_absent_audio_pc_is_dropped_aloud() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("noaudio");
+    let audio = host.transports.audio_webrtc.take();
+    let lines = crate::test_log::logged(|| {
+        host.inbound(SignalMsg::RestartIce {
+            pc: Some(PcId::Audio),
+        })
+    });
+    host.transports.audio_webrtc = audio;
+
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("audio-pc-absent-restart-dropped")),
+        "{lines:?}"
+    );
+}
+
 /// O3 (#1837 "restart-gate reset timing"): an answer whose `offer_seq` names a
 /// superseded offer is dropped before it is read as a peer, spends none of amendment
 /// 27's bound and does not end the restart exchange waiting on the newer offer (G6).
