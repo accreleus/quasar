@@ -983,6 +983,7 @@ impl Actor {
         };
         match self.yield_or_finish(&mut j, i, party)? {
             Flow::Ended => Ok(()),
+            Flow::StepDone if !j.steps.iter().any(|s| s.migrating) => self.run(j),
             Flow::StepDone => self.settle_as(
                 j,
                 Party::Stranger {
