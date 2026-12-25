@@ -944,6 +944,7 @@ pub(super) fn apply_webrtc_pacer(
             token = "abr-webrtc-pacer",
             session_id = %session_id,
             pacing_factor = pacer.pacing_factor,
+            covers_fec = pacer.covers_fec,
             max_carry_ticks = pacer.max_carry_ticks,
             max_queue_ms = pacer.max_queue_ms,
             rtx_lead = pacer.rtx_lead,
