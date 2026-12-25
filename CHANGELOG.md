@@ -90,6 +90,7 @@ own; the two do not move together, and that is deliberate.
 - Home no longer draws the library and then pushes it down when your layout arrives: it shows "Loading…" until the layout is known (#1846).
 - The Home layout editor can also save a layout whose section carries extra settings this server does not accept (it keeps the section and clears those settings), and one with only sections it does not know. Its notice says what Save clears or removes, and that a removed section cannot be added back there; screen readers now announce it (#1851).
 - **Dev tooling:** the `user-account` validation journey reads the username from the current profile card; it waited for a heading the card no longer has and timed out (#1841).
+- **Dev tooling:** the simulated WebTransport web tests build their test payloads with far less CPU, so they are less likely to time out on a loaded machine (#1850).
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
 - A launch profile this device could not present smoothly is offered again after 24 hours, marked risky, instead of staying hidden for 14 days; one smooth session on it clears the mark. It is not recommended while the device has a fresh probe and another profile is fully eligible (#1830).
 - The launch flash was blocky in Safari on large screens (#1819).
