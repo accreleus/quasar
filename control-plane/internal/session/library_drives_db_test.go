@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -516,6 +517,27 @@ func TestCheckedMeansSent(t *testing.T) {
 	hook(nil)
 }
 
+// A connection that is gone at sendSessionStart's first look may be back, without drive support
+// and with a root declared, by the time of the send: the start still goes through the ordered
+// queue, which checks both. Red when `ordered` starts as false there.
+func TestAStartAfterAReconnectStaysOrdered(t *testing.T) {
+	f := newWarmFixture(t, 8)
+	var ordered atomic.Int32
+	f.disp.mu.Lock()
+	f.disp.blinkAfterAssign = true
+	f.disp.atEnqueue = func(cmd any) {
+		if _, ok := cmd.(agentws.SessionStartCmd); ok {
+			ordered.Add(1)
+		}
+	}
+	f.disp.mu.Unlock()
+	f.mustLaunch(t, f.steam)
+	f.disp.waitFor(t, "start")
+	if n := ordered.Load(); n != 1 {
+		t.Errorf("starts sent through the ordered queue = %d, want 1", n)
+	}
+}
+
 // Red when transitionCore's drive-code rule is removed (the agent's code and text are then
 // stored as sent), or when driveFailureText stops checking the id against the set.
 func TestAnAgentsDriveFailureIsAcceptedOnlyForASessionThatCarriesTheDrive(t *testing.T) {
@@ -742,6 +764,28 @@ func TestALaunchWithoutItsDriveCarriesTheNoticeAndLogsNoPath(t *testing.T) {
 	if !strings.Contains(out, "session_id="+res.Session.ID) || !strings.Contains(out, "drive_id="+drive) ||
 		!strings.Contains(out, "rule=5") || strings.Contains(out, driveRoot) {
 		t.Errorf("log %q, want session, drive id and rule 5, and no path", out)
+	}
+}
+
+// A tile that adopts a Steam parked with no drive says so when rule 6 skips the one its owner
+// has since been assigned. Red when scheduleDrives answers a claim with no skipped drive.
+func TestAClaimWithoutItsDriveCarriesTheNotice(t *testing.T) {
+	f := newWarmFixture(t, 8)
+	f.disp.setDrives(true, true)
+	tile := seedTile(t, f.pool, f.steam, "Hades", "1145360")
+	k := f.park(t)
+	seedDrive(t, f)
+	must(t, exec(t, f.pool, `UPDATE apps SET runtime_spec = runtime_spec || '{"mounts":["/srv/x:/games/x"]}'
+		WHERE id = $1::uuid`, f.steam))
+	res, err := f.coord.LaunchByProfile(context.Background(), f.userID, LaunchParams{AppID: tile, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if a := f.disp.assignFor(t, res.Session.ID); a.AdoptSessionID != k {
+		t.Fatalf("assign adopts %q, want the parked %s", a.AdoptSessionID, k)
+	}
+	if res.Notice != noticeDriveNotUsed || res.NoticeCode != noticeCodeLibraryDriveNotUsed {
+		t.Errorf("notice=%q code=%q, want the library_drive_not_used notice", res.Notice, res.NoticeCode)
 	}
 }
 

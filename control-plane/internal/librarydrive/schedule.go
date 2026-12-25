@@ -137,6 +137,12 @@ func WouldCarry(ctx context.Context, q Querier, c Carry) ([]agentws.LibraryDrive
 	return set, nil
 }
 
+// WouldSkip is the drives rules 5 and 6 leave a session without. It locks and mints nothing.
+func WouldSkip(ctx context.Context, q Querier, c Carry) ([]Skipped, error) {
+	_, skipped, err := carried(ctx, q, c, "")
+	return skipped, err
+}
+
 // Schedule computes a launch's scheduled set in its scheduling transaction, once the host row
 // is locked: each drive row is share-locked so a release sees the session, and the owner's
 // folder record is minted where there is none. Folder rows are locked in folder order, as a
