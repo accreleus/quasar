@@ -2,8 +2,11 @@ package signal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/origins"
@@ -45,14 +49,11 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 
 	// Dial returning only means the upgrade finished — the handler still has
 	// the token consume (DB roundtrips) ahead of it before it reaches
-	// relay.Register. If tab 2 dials now, a loaded runner can register tab 2
-	// FIRST, so tab 1 is refused, not displaced: also 4410, for another reason.
-	// The last mint wins, and tab 2's token does not exist yet, but tab 1 is
-	// only displaced if it registered before tab 2, so the
-	// test must observe tab 1's registration before creating tab 2: a frame
-	// delivered on the agent leg reaches the browser socket only after
-	// Register (buffered frames flush immediately after it), so reading it
-	// back is proof of registration.
+	// relay.RegisterSocket. The last mint wins, so if tab 2 registered first,
+	// tab 1 would be refused instead of displaced: the same 4410, but not what
+	// this test is about. Observe tab 1's registration before creating tab 2: a
+	// frame delivered on the agent leg reaches the browser socket only after it
+	// (buffered frames flush immediately after it).
 	if err := relay.Deliver(sess.ID, []byte(`{"type":"ice","pc":"video","candidate":"registration probe"}`)); err != nil {
 		t.Fatalf("deliver registration probe: %v", err)
 	}
@@ -334,5 +335,137 @@ func TestOtherAgentErrorsDoNotClose(t *testing.T) {
 		if !isTakenOverError([]byte(f)) {
 			t.Errorf("isTakenOverError(%s) = false", f)
 		}
+	}
+}
+
+// setMintedAt moves a token's place in its session's mint order.
+func setMintedAt(t *testing.T, pool *pgxpool.Pool, tokenPlain, interval string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(tokenPlain))
+	tag, err := pool.Exec(context.Background(),
+		`UPDATE session_tokens SET created_at = now() + $2::interval WHERE token_hash = $1`,
+		hex.EncodeToString(sum[:]), interval)
+	must(t, err)
+	if tag.RowsAffected() != 1 {
+		t.Fatalf("moved %d tokens, want 1", tag.RowsAffected())
+	}
+}
+
+// R1c: an attach that lands after one with a later token is closed 4410 with no host frame, its
+// client frames never reach the node, and the current socket keeps receiving host frames.
+func TestR1cAnAttachWithAnEarlierTokenIsRefused(t *testing.T) {
+	pool := testDB(t)
+	sess, firstToken := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	srv, relay, _ := newStampedServer(t, pool, agent)
+
+	second := attachNext(t, srv, relay, pool, sess)
+
+	first, _, err := websocket.DefaultDialer.Dial(signalURL(srv, firstToken), nil)
+	if err != nil {
+		t.Fatalf("dial with the first token: %v", err)
+	}
+	defer first.Close()
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","sdp":"v=0 refused"}`)
+	first.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame, err := first.ReadMessage()
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) || ce.Code != wsCloseTakenOver {
+		t.Fatalf("the refused socket read %q, %v; want close %d and nothing before it", frame, err, wsCloseTakenOver)
+	}
+
+	const next = `{"type":"ice","pc":"video","candidate":"after the refusal"}`
+	if err := relay.Deliver(sess.ID, []byte(next)); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, second, next)
+	const answer = `{"type":"answer","pc":"video","sdp":"v=0 current"}`
+	writeBrowserFrame(t, second, answer)
+	if got := agent.next(t); got.msg != answer {
+		t.Fatalf("the node received %s, want only the current socket's answer", got.msg)
+	}
+}
+
+// R1c: the relay never cuts short a write to the current socket for an attach it refuses.
+func TestR1cARefusedAttachDoesNotAbortAStalledAddressedWrite(t *testing.T) {
+	pool := testDB(t)
+	srv, _, _, sess, first, unpark := stalledAddressedWrite(t, pool, 50*time.Millisecond)
+
+	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID)
+	must(t, err)
+	setMintedAt(t, pool, tok.Plaintext, "-1 hour")
+	refused, _, err := websocket.DefaultDialer.Dial(signalURL(srv, tok.Plaintext), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer refused.Close()
+	if code := awaitClose(t, refused); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+
+	unpark()
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the current socket read %s, want the report it was admitted to", got)
+	}
+}
+
+// The mint order survives a clock that stepped back: with the current socket's token minted an
+// hour in the future, the next mint is still later and its attach displaces that socket.
+func TestAMintAfterTheClockSteppedBackStillWins(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	srv, relay, _ := newTestServerWithRelay(t, pool)
+	setMintedAt(t, pool, token, "1 hour")
+
+	first := attach(t, srv, relay, sess, token)
+	second := dialNext(t, srv, pool, sess)
+	if code := awaitClose(t, first); code != wsCloseTakenOver {
+		t.Fatalf("the earlier socket's close code = %d, want %d", code, wsCloseTakenOver)
+	}
+	awaitRegistered(t, relay, sess, second)
+}
+
+// R1c: a client that sent restart_ice before the relay refused it reads the 4410 and then a
+// clean end of the connection. Closing with those bytes unread resets the connection, and a
+// reset can destroy a close frame in flight. Loopback delivers the frame first either way, so
+// the end of the connection is what tells the two apart.
+func TestR1cRefusalWithClientFramesWaitingClosesWithoutAReset(t *testing.T) {
+	pool := testDB(t)
+	sess, firstToken := seedAssignedSession(t, pool)
+	srv, relay, _ := newTestServerWithRelay(t, pool)
+	attachNext(t, srv, relay, pool, sess)
+
+	// Hold the consume until the client's frame is waiting on the socket.
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	_, err = tx.Exec(ctx, `SELECT 1 FROM session_tokens WHERE session_id = $1::uuid FOR UPDATE`, sess.ID)
+	must(t, err)
+	refused, _, err := websocket.DefaultDialer.Dial(signalURL(srv, firstToken), nil)
+	if err != nil {
+		t.Fatalf("dial with the first token: %v", err)
+	}
+	defer refused.Close()
+	writeBrowserFrame(t, refused, `{"type":"restart_ice","pc":"video"}`)
+	writeBrowserFrame(t, refused, `{"type":"restart_ice","pc":"audio"}`)
+	must(t, tx.Rollback(ctx))
+
+	// A reset shows once, on whichever of the close reply and the read after it comes first.
+	var replyErr error
+	refused.SetCloseHandler(func(code int, _ string) error {
+		replyErr = refused.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+		return nil
+	})
+	if code := awaitClose(t, refused); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+	if replyErr != nil {
+		t.Fatalf("answering the close: %v, want the connection still open", replyErr)
+	}
+	raw := refused.NetConn()
+	must(t, raw.SetReadDeadline(time.Now().Add(5*time.Second)))
+	if _, err := raw.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("after the close frame the connection ended with %v, want a clean end", err)
 	}
 }
