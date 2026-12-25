@@ -172,6 +172,12 @@ pub(crate) struct Rate {
     /// (`abr::Governor::set_queue_bound`; always false on v2). Returns `true` when a bitrate
     /// write lowered the encoder's setpoint.
     pub(crate) observe: Box<dyn Fn(f64, f64, bool) -> bool + Send + Sync>,
+    /// Before `observe`: the keyed sender holds a cap (`congestion::Estimator::cap_held`), so an
+    /// upward step waits for `key_due` (`abr::Governor::set_up_at_key`, #1798).
+    pub(crate) up_at_key: Box<dyn Fn(bool) + Send + Sync>,
+    /// Keyed sender, as each video unit arrives from the encoder: writes the step `up_at_key`
+    /// kept if the encoder's next frame is its GOP's keyframe.
+    pub(crate) key_due: Box<dyn Fn() + Send + Sync>,
     /// Before `observe`, for every estimate that came from a receiver report, never for the
     /// silence decay: what the report showed the link carrying when the link held the
     /// sender back (`congestion::Estimator::measured`), `None` when it did not. Returns `true`
@@ -398,6 +404,7 @@ impl<'a> Control<'a> {
             }
         }
         let queue = report && self.estimator.follows_queue();
+        (self.rate.up_at_key)(self.estimator.cap_held());
         if (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
@@ -405,6 +412,13 @@ impl<'a> Control<'a> {
         ) {
             self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
             self.estimator.note_downward_write();
+        }
+    }
+
+    /// `Rate::key_due`, never for a client that no longer has the session (`Self::feed`).
+    fn key_due(&self) {
+        if self.keyed && self.started && self.gone.get().is_none() {
+            (self.rate.key_due)();
         }
     }
 
@@ -2828,6 +2842,11 @@ async fn stream(
             out = client.rx.recv() => match out {
                 Some(Out::Unit(unit)) if unit.config_id != current.config_id => {}
                 Some(Out::Unit(mut unit)) => {
+                    // This unit just left the encoder: if its next frame is the GOP's keyframe
+                    // and has not entered it, a kept step is written now (#1798).
+                    if let Some(control) = control.as_ref() {
+                        control.key_due();
+                    }
                     // Before it takes a `frame_seq`: a numbered frame the client never gets any
                     // of reads as loss and asks for a keyframe; nothing is coded from this one.
                     if unit.discardable && video.drop_late(std::time::Instant::now(), current.fps.max(1) as u32) {

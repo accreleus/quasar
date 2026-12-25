@@ -6,7 +6,7 @@
 //! `abs-capture-time` RTP header extension, not here.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -322,6 +322,11 @@ impl ForcedKeyframeTracker {
         }
         false
     }
+
+    /// The next frame out is the GOP's scheduled keyframe (or that one is overdue).
+    pub(crate) fn key_due(&self) -> bool {
+        self.seen_first_key && self.frames_since_key + 1 >= self.gop
+    }
 }
 
 // ── Live per-session state ──────────────────────────────────────────────────────
@@ -346,6 +351,10 @@ pub struct SessionMetrics {
     /// schedule, whether PyroWave is currently active (suppresses reporting), and the
     /// session's cumulative count of forced keyframes.
     forced_keyframes_measured: AtomicBool,
+    /// `ForcedKeyframeTracker::key_due` after the encoder's last frame out, and that encoder's
+    /// GOP in frames (0: not measured).
+    gop_key_due: AtomicBool,
+    gop_frames: AtomicU32,
     pyrowave_active: AtomicBool,
     encoder_forced_keyframes: AtomicU64,
     /// Amendment 79: the governor's unclamped link rate in kbit/s, published once per
@@ -550,6 +559,8 @@ impl SessionMetrics {
             fec_video_bytes: AtomicU64::new(0),
             fec_repair_bytes: AtomicU64::new(0),
             forced_keyframes_measured: AtomicBool::new(false),
+            gop_key_due: AtomicBool::new(false),
+            gop_frames: AtomicU32::new(0),
             pyrowave_active: AtomicBool::new(false),
             encoder_forced_keyframes: AtomicU64::new(0),
             abr_link_rate: Mutex::new((0, 0.0)),
@@ -965,6 +976,39 @@ impl SessionMetrics {
     pub fn set_forced_keyframes_measured(&self, measured: bool) {
         self.forced_keyframes_measured
             .store(measured, Ordering::Relaxed);
+    }
+
+    /// A new encoder's probes are attached: its GOP in frames (0: not measured), no keyframe
+    /// due, and no frame of the last encoder's left in the FIFO, where one would pair every later
+    /// output a frame early for good and keep `gop_key_due` false.
+    pub fn reset_encoder(&self, gop_frames: u32) {
+        self.gop_frames.store(gop_frames, Ordering::Relaxed);
+        self.gop_key_due.store(false, Ordering::Relaxed);
+        self.pending.lock().unwrap().queue.clear();
+    }
+
+    pub fn gop_frames(&self) -> u32 {
+        self.gop_frames.load(Ordering::Relaxed)
+    }
+
+    /// Written by the encoder's output probe for each frame, before `record_encode_out` pops that
+    /// frame, so a reader that finds the FIFO empty reads this frame's value (`gop_key_due`).
+    pub fn set_gop_key_due(&self, due: bool) {
+        self.gop_key_due.store(due, Ordering::Relaxed);
+    }
+
+    /// The encoder's next frame is its GOP's scheduled keyframe and has not entered it (#1798): a
+    /// bitrate write that costs a keyframe costs none now. A frame inside the encoder may be that
+    /// keyframe already, and a write behind it would force a second one.
+    ///
+    /// The flag is read again under the FIFO's lock: one read before it may be the `true` a
+    /// keyframe left behind, popped since. Every pop follows its frame's `set_gop_key_due`.
+    pub fn gop_key_due(&self) -> bool {
+        if !self.gop_key_due.load(Ordering::Relaxed) {
+            return false;
+        }
+        let pending = self.pending.lock().unwrap();
+        pending.queue.is_empty() && self.gop_key_due.load(Ordering::Relaxed)
     }
 
     /// Amendment 113: mark whether the session is currently streaming PyroWave (every
@@ -2400,13 +2444,17 @@ mod tests {
         assert!(ForcedKeyframeTracker::new(1).is_none());
 
         let mut t = ForcedKeyframeTracker::new(5).unwrap();
+        assert!(!t.key_due(), "no GOP yet");
         // Initial keyframe starts the GOP: never counted as forced.
         assert!(!t.observe(true));
         // Frames 1..=4 are delta, frame 5 is due on schedule: not forced.
-        for _ in 0..4 {
+        for i in 0..4 {
+            assert!(!t.key_due(), "frame {i}");
             assert!(!t.observe(false));
         }
+        assert!(t.key_due(), "after the GOP's last delta frame");
         assert!(!t.observe(true));
+        assert!(!t.key_due());
 
         // Forced keyframe after only 2 frames (frame 2 of GOP): counted, and restarts GOP.
         assert!(!t.observe(false));

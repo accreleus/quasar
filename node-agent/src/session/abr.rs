@@ -447,6 +447,15 @@ pub struct Governor {
     bound_at: Option<Instant>,
     /// Per-report loop: the estimate is WebTransport legacy's delay bound (`set_queue_bound`).
     queue_bound: bool,
+    /// Per-report loop (`set_up_at_key`): how long an upward step is kept for [`Self::key_due`],
+    /// the step the last estimate called for, and when the estimates began calling for one.
+    /// Invariant: a kept step is written or dropped within `up_wait`, whether or not `key_due`
+    /// is ever called.
+    up_wait: Option<Duration>,
+    up_held: Option<u32>,
+    up_since: Option<Instant>,
+    /// A step was written because `up_wait` ran out (`take_up_expired`).
+    up_expired: bool,
 }
 
 /// `Governor::set_share`: a share that falls lowers the ceiling only after staying lower this
@@ -483,6 +492,10 @@ impl Governor {
             share_now: 0.0,
             bound_at: None,
             queue_bound: false,
+            up_wait: None,
+            up_held: None,
+            up_since: None,
+            up_expired: false,
         }
     }
 
@@ -495,6 +508,43 @@ impl Governor {
     /// where a bitrate write is free (`webtransport::Rate::keyed`).
     pub fn set_queue_bound(&mut self, queue: bool) {
         self.queue_bound = queue;
+    }
+
+    /// WebTransport's keyed sender while it holds a cap (#1798,
+    /// `webtransport::congestion::Estimator::cap_held`): an upward step is kept up to `wait` for
+    /// the encoder's next scheduled keyframe ([`Self::key_due`]), so the keyframe its write costs
+    /// is that one. `None`: written as any other.
+    pub fn set_up_at_key(&mut self, wait: Option<Duration>) {
+        self.up_wait = wait;
+    }
+
+    /// The encoder's next frame is its GOP's keyframe: the upward step `set_up_at_key` kept, when
+    /// the estimate that called for it is under `REPORT_GAP` old. No write gap: this write costs
+    /// no keyframe.
+    pub fn key_due(&mut self, now: Instant) -> Option<u32> {
+        let fresh = self
+            .fed
+            .is_some_and(|at| now.saturating_duration_since(at) < REPORT_GAP);
+        let held = self.up_held.take().filter(|_| fresh)?;
+        let target = self.clamp(f64::from(held).min(self.rate.floor()));
+        if target <= self.setpoint {
+            return None;
+        }
+        self.back &= (target as f64) < self.rate.floor();
+        self.setpoint = target;
+        self.last_retarget = now;
+        self.up_since = None;
+        Some(target)
+    }
+
+    /// A step kept for a keyframe was written without one since the last call: `up_wait` ran out.
+    pub fn take_up_expired(&mut self) -> bool {
+        std::mem::take(&mut self.up_expired)
+    }
+
+    /// Every write that lowers the setpoint: a step kept from before it must never be written.
+    fn drop_kept(&mut self) {
+        (self.up_held, self.up_since) = (None, None);
     }
 
     /// The ceiling on video: the configured one less the FEC share, so video plus repairs
@@ -526,6 +576,7 @@ impl Governor {
         }
         self.setpoint = ceiling;
         (self.last_retarget, self.bound_at) = (now, Some(now));
+        self.drop_kept();
         Some(ceiling)
     }
 
@@ -594,6 +645,7 @@ impl Governor {
         self.setpoint = target;
         self.last_retarget = now;
         self.ewma = Some(target as f64);
+        self.drop_kept();
         Some(target)
     }
 
@@ -624,6 +676,9 @@ impl Governor {
             now.saturating_duration_since(at).as_secs_f64().min(1.0)
         });
         self.fed = Some(now);
+        // Kept again below only if this estimate still calls for a step.
+        self.up_held = None;
+        let kept_since = self.up_since.take();
         let sp = self.setpoint as f64;
         let silent = self
             .last_report
@@ -655,9 +710,22 @@ impl Governor {
             && (target as f64 >= sp * (1.0 + self.cfg.deadband)
                 || target == self.ceiling()
                 || back);
-        if !up || !self.write_due(now) {
+        if !up {
             return None;
         }
+        let expired = self.up_wait.is_some_and(|wait| {
+            let since = *self.up_since.insert(kept_since.unwrap_or(now));
+            now.saturating_duration_since(since) >= wait
+        });
+        if self.up_wait.is_some() && !expired {
+            self.up_held = Some(target);
+            return None;
+        }
+        if !self.write_due(now) {
+            return None;
+        }
+        self.up_since = None;
+        self.up_expired |= expired;
         self.back &= (target as f64) < self.rate.floor();
         self.setpoint = target;
         self.last_retarget = now;
@@ -702,6 +770,7 @@ impl Governor {
         }
         self.setpoint = sp;
         self.last_retarget = now;
+        self.drop_kept();
         Some(sp)
     }
 
@@ -720,6 +789,7 @@ impl Governor {
         }
         self.setpoint = sp;
         self.last_retarget = now;
+        self.drop_kept();
         Some(sp)
     }
 
@@ -1676,6 +1746,118 @@ mod tests {
             .map(|i| i * 100)
             .collect();
         assert_eq!(writes, vec![1000, 2000, 3000], "{writes:?}");
+    }
+
+    /// #1798: under `set_up_at_key` an upward step is never written at an estimate, whatever the
+    /// deadband; `key_due` writes it inside the write gap, and only what a fresh estimate still
+    /// calls for.
+    #[test]
+    fn per_report_an_upward_step_waits_for_the_due_keyframe() {
+        for deadband in [0.15, 0.05] {
+            let base = Instant::now();
+            let cfg = AbrConfig {
+                deadband,
+                ..per_report(1000)
+            };
+            let mut g = Governor::new(cfg, base);
+            g.observe(10_000.0, ms(base, 0));
+            g.observe_report(Some(2000.0), ms(base, 1000));
+            assert_eq!(g.observe_report(Some(2000.0), ms(base, 1100)), Some(2000));
+            g.set_up_at_key(Some(Duration::from_secs(60)));
+            // 5 s of a clean estimate, past the 1 s write gap: the rate climbs, nothing is written.
+            for i in 0..100u64 {
+                let at = ms(base, 1200 + i * 50);
+                assert_eq!(
+                    g.observe(10_000.0, at),
+                    None,
+                    "deadband {deadband}, report {i}"
+                );
+                g.observe_report(None, at);
+            }
+            assert_eq!(g.setpoint_kbps(), 2000);
+            let up = g.key_due(ms(base, 6160));
+            assert_eq!(up, Some(g.rate_kbps().floor() as u32));
+            assert!(
+                up.is_some_and(|sp| sp > 2300),
+                "deadband {deadband}: {up:?}"
+            );
+            assert_eq!(g.key_due(ms(base, 6170)), None, "written once");
+
+            // 400 ms after that write, inside the gap: the keyframe is due, so it is written.
+            let sp = g.setpoint_kbps();
+            for i in 0..8u64 {
+                assert_eq!(g.observe(10_000.0, ms(base, 6200 + i * 50)), None);
+            }
+            let again = g.key_due(ms(base, 6560));
+            if deadband < 0.1 {
+                assert!(again.is_some_and(|up| up > sp), "{again:?} from {sp}");
+            }
+
+            // An estimate that fell back releases nothing, nor does one 600 ms old.
+            let sp = g.setpoint_kbps();
+            for i in 0..40u64 {
+                g.observe(10_000.0, ms(base, 7000 + i * 50));
+            }
+            g.observe(f64::from(sp), ms(base, 9000));
+            assert_eq!(g.key_due(ms(base, 9010)), None, "the estimate fell back");
+            g.observe(10_000.0, ms(base, 9050));
+            assert_eq!(g.key_due(ms(base, 9650)), None, "a stale estimate");
+            assert_eq!(g.setpoint_kbps(), sp);
+        }
+    }
+
+    /// #1798: a kept step whose keyframe never comes due is written as any other once its wait has
+    /// run out, and says so; an estimate that stops calling for a step drops it and its clock.
+    #[test]
+    fn per_report_a_kept_step_is_written_once_its_wait_runs_out() {
+        let base = Instant::now();
+        let mut g = Governor::new(per_report(1000), base);
+        g.observe(10_000.0, ms(base, 0));
+        g.observe_report(Some(2000.0), ms(base, 1000));
+        assert_eq!(g.observe_report(Some(2000.0), ms(base, 1100)), Some(2000));
+        g.set_up_at_key(Some(Duration::from_secs(3)));
+        // Kept from 1200 ms; 2 s in, an estimate at the setpoint drops it.
+        for i in 0..40u64 {
+            assert_eq!(g.observe(10_000.0, ms(base, 1200 + i * 50)), None);
+        }
+        assert_eq!(g.observe(2000.0, ms(base, 3200)), None);
+        // Kept again from 3250 ms: nothing before 6250 ms, then the write gap's path.
+        let wrote = (0..80u64).map(|i| 3250 + i * 50).find_map(|at| {
+            let sp = g.observe(10_000.0, ms(base, at))?;
+            Some((at, sp))
+        });
+        let (at, sp) = wrote.expect("the wait ran out");
+        assert_eq!(at, 6250);
+        assert!(sp > 2300, "{sp}");
+        assert!(g.take_up_expired());
+        assert!(!g.take_up_expired(), "said once");
+        assert_eq!(
+            g.key_due(ms(base, 6260)),
+            None,
+            "nothing is kept after the write"
+        );
+    }
+
+    /// #1798: a write that lowers the setpoint drops the kept step, so `key_due` cannot write over
+    /// the cut.
+    #[test]
+    fn per_report_a_downward_write_drops_the_kept_step() {
+        let base = Instant::now();
+        let kept = || {
+            let mut g = Governor::new(per_report(1000), base);
+            g.observe(10_000.0, ms(base, 0));
+            g.observe_report(Some(4000.0), ms(base, 1000));
+            assert_eq!(g.observe_report(Some(4000.0), ms(base, 1100)), Some(4000));
+            g.set_up_at_key(Some(Duration::from_secs(3)));
+            assert_eq!(g.observe(10_000.0, ms(base, 1200)), None, "a step up kept");
+            g
+        };
+        let up = kept().key_due(ms(base, 1220));
+        assert!(up.is_some_and(|up| up > 4000), "no cut: {up:?}");
+        let mut g = kept();
+        assert_eq!(g.cut_to(3000.0, ms(base, 1210)), Some(3000));
+        assert_eq!(g.key_due(ms(base, 1220)), None);
+        assert_eq!(g.setpoint_kbps(), 3000);
     }
 
     /// The window loop (WebRTC, `protective`) never reads a report.

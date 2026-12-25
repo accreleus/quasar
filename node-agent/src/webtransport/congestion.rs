@@ -1354,20 +1354,15 @@ impl Estimator {
         }
     }
 
-    /// Upward ceiling while `cap_link` holds: `CAP_HEADROOM * link / wire_ratio`, kept inside the
-    /// ABR deadband of the current encoder rate when already near the hold level (`>= BETA² ×
-    /// link_cap`) so holding a standing cap never triggers a corrective upward write (and off-GOP
-    /// keyframe on VA) after a drain cut, while still allowing recovery from a deep multi-second
-    /// backlog drain cut.
+    /// Upward ceiling while `cap_link` holds. The climb back to it after a drain cut is written at
+    /// the GOP's due keyframe (`cap_held`), so it need not stay inside the ABR deadband.
     fn cap_hold_kbps(&self, link: f64) -> f64 {
-        let link_cap = CAP_HEADROOM * link / self.wire_ratio;
-        match self.encoder_kbps {
-            Some(enc) if enc >= BETA * BETA * link_cap && enc <= link / self.wire_ratio => {
-                (enc * 1.13).min(link_cap)
-            }
-            _ => link_cap,
-        }
-        .min(self.ceiling_kbps)
+        (CAP_HEADROOM * link / self.wire_ratio).min(self.ceiling_kbps)
+    }
+
+    /// The keyed sender holds a proven cap: `session::abr::Governor::set_up_at_key` (#1798).
+    pub(crate) fn cap_held(&self) -> bool {
+        self.keyed && self.cap_link.is_some()
     }
 
     fn set_cap_link(&mut self, link: f64, now: Instant) {
