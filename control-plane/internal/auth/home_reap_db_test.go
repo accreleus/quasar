@@ -301,7 +301,7 @@ func TestDeleteUserDoesNotWaitOnAHostDelete(t *testing.T) {
 	if err := svc.DeleteUser(ctx, "", u.ID); err != nil {
 		t.Fatalf("delete a user while a host delete holds the host of its home: %v", err)
 	}
-	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = now() WHERE host_id::text = $1 AND gc_after IS NULL`, h); err != nil {
+	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), host_id = NULL WHERE host_id::text = $1`, h); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, h); err != nil {
@@ -309,5 +309,52 @@ func TestDeleteUserDoesNotWaitOnAHostDelete(t *testing.T) {
 	}
 	if err := del.Commit(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A user delete tombstones the user's homes in id order: waiting on the lowest id, it holds no
+// other. The higher id is stored first, so an unordered update takes it first.
+func TestDeleteUserTombstonesHomesInIDOrder(t *testing.T) {
+	pool := testDB(t)
+	svc := testService(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	u, err := svc.Register(ctx, "home-order@test.invalid", "home-order", "quasar home order passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := seedAppRow(t, pool, t.Name()+"-app")
+	const low, high = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	for _, id := range []string{high, low} {
+		if _, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, host_id, provider, ref)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'local', '/data/' || $1::text)`,
+			id, u.ID, app, seedHostRow(t, pool, t.Name()+id[:1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Rollback(context.Background()) //nolint:errcheck
+	if _, err := held.Exec(ctx, `SELECT 1 FROM user_homes WHERE id = $1::uuid FOR UPDATE`, low); err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- svc.DeleteUser(ctx, "", u.ID) }()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the user delete to wait on the lower home id: %v", err)
+		}
+	}
+	if _, err := held.Exec(ctx, `SELECT 1 FROM user_homes WHERE id = $1::uuid FOR UPDATE`, high); err != nil {
+		t.Fatalf("take the higher home id while the user delete waits on the lower: %v", err)
+	}
+	if err := held.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleted; err != nil {
+		t.Fatalf("user delete: %v", err)
 	}
 }

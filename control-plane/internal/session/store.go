@@ -789,6 +789,15 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	// An adopting row's report can update one claim twice (the hold move, then the
+	// materialization), and the second update re-checks the claim's host key. So an adopter
+	// takes its host row before its own row (lock order: crud deleteHost).
+	if reportHostID != "" {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = (SELECT host_id FROM sessions
+			WHERE id = $1::uuid AND adopt_session_id IS NOT NULL) FOR KEY SHARE`, id); err != nil {
+			return Session{}, "", fmt.Errorf("lock adopting session host: %w", err)
+		}
+	}
 	var cur State
 	var curDetail *string
 	var assignedHost *string
@@ -1054,7 +1063,9 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 	if !isValidUUID(hostID) {
 		return nil, nil // no such host's sessions to reap
 	}
+	// Locked in id order (lock order: crud deleteHost).
 	rows, err := s.pool.Query(ctx, `
+		WITH t AS (SELECT id FROM sessions WHERE host_id = $1::uuid AND `+where+` ORDER BY id FOR UPDATE)
 		UPDATE sessions SET
 		    state         = CASE WHEN state = 'stopping' THEN 'stopped' ELSE 'failed' END,
 		    state_detail  = CASE WHEN state = 'stopping' THEN state_detail ELSE 'host_lost' END,
@@ -1062,8 +1073,8 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    ended_at      = now(),
 		    launch_progress = NULL,
 		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
-		WHERE host_id = $1::uuid AND `+where+`
-		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
+		FROM t WHERE sessions.id = t.id
+		RETURNING sessions.id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("reap sessions: %w", err)

@@ -15,6 +15,7 @@ func TestPlacementReportsFrozenAdoptedImageAndSafePreparationReason(t *testing.T
 	admin := adminBearer(t, ctx, pool, authSvc, "placement-image@test.local", "placement-image")
 	oldRef := "registry.example.test/app@sha256:" + strings.Repeat("a", 64)
 	newRef := "registry.example.test/app@sha256:" + strings.Repeat("b", 64)
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM image_catalog WHERE id='steam'`) })
 	if _, err := pool.Exec(ctx, `INSERT INTO image_catalog(id,manifest_version,display_name,kind,version,registry_ref,registry_digest,raw)
 		VALUES('steam',1,'Steam','prebuilt','v2',$1,$1,'{}'::jsonb)`, newRef); err != nil {
 		t.Fatal(err)
@@ -278,6 +279,7 @@ func TestPlacementPreparationRequiresCurrentConnectionInventory(t *testing.T) {
 	ctx := context.Background()
 	admin := adminBearer(t, ctx, pool, authSvc, "placement-inventory@test.local", "placement-inventory")
 	ref := "registry.example.test/prepared@sha256:" + strings.Repeat("c", 64)
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM image_catalog WHERE id='prepared'`) })
 	if _, err := pool.Exec(ctx, `INSERT INTO image_catalog(id,manifest_version,display_name,kind,version,registry_ref,registry_digest,raw)
       VALUES('prepared',1,'Prepared','prebuilt','v1',$1,$1,'{}'::jsonb)`, ref); err != nil {
 		t.Fatal(err)

@@ -37,7 +37,15 @@ func testDB(t *testing.T) *pgxpool.Pool {
 		pool.Close()
 		t.Fatalf("truncate: %v", err)
 	}
-	t.Cleanup(pool.Close)
+	t.Cleanup(func() {
+		defer pool.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// Another package's tests on this database insert catalog rows of the same ids.
+		if _, err := pool.Exec(ctx, `DELETE FROM image_catalog`); err != nil {
+			t.Errorf("clear image_catalog: %v", err)
+		}
+	})
 	return pool
 }
 

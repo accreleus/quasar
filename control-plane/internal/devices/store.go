@@ -220,6 +220,12 @@ func (s *Store) Revoke(ctx context.Context, userID, deviceID string) ([]string, 
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
+	// The user lock (session lockNamespaceUser) before the device row: a launch or a held stop
+	// holds a session row and then takes its device's key share, and the DELETE below takes
+	// that session through its SET NULL.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1, hashtext($1::text))`, userID); err != nil {
+		return nil, fmt.Errorf("lock device owner: %w", err)
+	}
 	// FOR UPDATE: a concurrent sessions insert for this device (FK check) waits on this
 	// row and fails once it is deleted, so no launch commits between the session
 	// collection below and the DELETE and escapes the stop.
