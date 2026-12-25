@@ -69,6 +69,10 @@ type LaunchParams struct {
 	// PyroWave is POST /v1/sessions `pyrowave: true`: the user picked Ultra-low latency
 	// (PyroWave). A wish; the stream plan decides (amendment 58).
 	PyroWave bool
+	// IdempotencyKey is the request's Idempotency-Key, "" for none; RequestHash
+	// digests the body it came with (control-api.md §Launch idempotency key).
+	IdempotencyKey string
+	RequestHash    []byte
 	// parked is the library heartbeat's warm start (control-api.md §Warm Steam):
 	// no signaling token, Steam -silent, kind parked, and never an eviction.
 	parked bool

@@ -7,10 +7,10 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 areas="$repo/scripts/verify/ci-changed-areas.sh"
 fail() { echo "ci-changed-areas test: $*" >&2; exit 1; }
 
-decide() { # decide <paths...> -> "go,web,rust,site,deploy" subset
+decide() { # decide <paths...> -> "go,web,rust,site,deploy,deps" subset
   local out
   out="$(printf '%s\n' "$@" | bash "$areas")"
-  for a in go web rust site deploy; do grep -q "^$a=true" <<<"$out" && printf '%s,' "$a"; done
+  for a in go web rust site deploy deps; do grep -q "^$a=true" <<<"$out" && printf '%s,' "$a"; done
   return 0
 }
 expect() { # expect <want> <paths...>
@@ -30,7 +30,16 @@ expect go scripts/harness/udprelay/redirect.sh
 expect web web/src/App.tsx
 expect web docs/upgrading.md
 expect rust node-agent/src/main.rs
-expect rust node-agent/Cargo.lock
+expect rust,deps node-agent/Cargo.lock
+expect rust node-agent/Cargo.toml
+expect go,deps control-plane/go.sum
+expect go,deps control-plane/go.mod
+expect web,deps web/package-lock.json
+expect site,deps site/package-lock.json
+expect - scripts/validate/package-lock.json
+expect deps scripts/verify/security.sh
+expect deps scripts/verify/accepted-advisories.txt
+expect go,web,rust,site,deploy,deps deploy/Dockerfile.control.prod
 expect site site/src/content/docs/index.mdx
 expect go,web,site protocol
 expect go,web,site protocol/openapi.yaml
@@ -42,14 +51,14 @@ expect go,rust control-plane/internal/buildinfo/recipe.go
 expect go,rust node-agent/crates/quasar-recovery/src/journal.rs
 expect go,web,rust,site testdata/enroll-host/pins.json
 expect go,web,rust,site,deploy deploy/enroll-host.sh
-expect go,web,rust,site,deploy .github/workflows/ci.yml
-expect go,web,rust,site,deploy scripts/verify/ci-apt-install.sh
-expect go,web,rust,site,deploy .gitmodules
+expect go,web,rust,site,deploy,deps .github/workflows/ci.yml
+expect go,web,rust,site,deploy,deps scripts/verify/ci-apt-install.sh
+expect go,web,rust,site,deploy,deps .gitmodules
 expect deploy scripts/dev/test-compose-overlays.sh
 expect go,web web/src/App.tsx control-plane/a.go CHANGELOG.md
 bash "$areas" --all </dev/null 2>/dev/null && fail "an unknown flag must be refused"
 
-# All five, well-formed: ci.yml reads each line, so a short answer must not read as "skip".
+# All six, well-formed: ci.yml reads each line, so a short answer must not read as "skip".
 out="$(printf '%s\n' docs/a.md | bash "$areas")"
-[ "$(grep -c -E '^(go|web|rust|site|deploy)=(true|false)$' <<<"$out")" -eq 5 ] || fail "malformed output: $out"
+[ "$(grep -c -E '^(go|web|rust|site|deploy|deps)=(true|false)$' <<<"$out")" -eq 6 ] || fail "malformed output: $out"
 echo "ci-changed-areas test: ok"

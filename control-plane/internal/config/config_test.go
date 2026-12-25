@@ -225,6 +225,32 @@ func TestLoadValidatesClientVersions(t *testing.T) {
 	}
 }
 
+func TestLoadMinGStreamerVersion(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		wantErr bool
+	}{
+		{"", false},
+		{"1.28.8", false},
+		{"1.28", true},
+		{"1.28.8.1", true},
+		{"v1.28.8", true},
+		{"gstreamer=1.28.8", true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://test")
+			t.Setenv("QUASAR_MIN_GSTREAMER_VERSION", tc.value)
+			c, err := Load()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Load error=%v wantErr=%v", err, tc.wantErr)
+			}
+			if !tc.wantErr && c.MinGStreamerVersion != tc.value {
+				t.Fatalf("MinGStreamerVersion=%q want %q", c.MinGStreamerVersion, tc.value)
+			}
+		})
+	}
+}
+
 // TestLoadVramAdmissionKnobs covers the #383 §4.3 knobs. These are interpolated
 // into admission SQL (`make_interval(secs => $n)`), so a bad value must fail
 // STARTUP: reaching the query, an empty or non-numeric value would either 500

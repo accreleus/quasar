@@ -23,21 +23,27 @@ export type RecoveryPhase =
   | "signaling-lost";
 
 /**
- * Why recovery reached `phase: "failed"`, when the runtime must distinguish
- * non-rebuildable client failures from path/signaling losses without matching
- * prose (#1789, amendment 110 / 111 C15b).
+ * Why recovery reached `phase: "failed"`, when no rebuild may follow. `dtls`: a client-side
+ * DTLS failure (#1789, amendment 110 / 111 C15b). `cancelled`: the user's Cancel. `refused`:
+ * the relay refused a frame this client sent (WS close 1003); the same client would send it
+ * again. Without one, `failed` is a path or signaling loss, which the runtime answers with a
+ * rebuild.
  */
-export type RecoveryFailureKind = "dtls";
+export type RecoveryFailureKind = "dtls" | "cancelled" | "refused";
+
+/** `refused`, in the same words on the launch card and the recovery banner. */
+export const FRAME_REFUSED_TITLE = "The server refused a message this browser sent";
+export const FRAME_REFUSED_ADVICE = "Another attempt would end the same way. Try another browser.";
 
 export interface RecoveryState {
   phase: RecoveryPhase;
   attempt: number;
   maxAttempts: number;
   message: string;
-  /** Set on `phase: "failed"` for a non-rebuildable client-side failure. */
+  /** Set on `phase: "failed"` when no rebuild may follow. */
   failureKind?: RecoveryFailureKind;
-  /** There is no attempt a user could stop: the notice offers no Cancel. */
-  noCancel?: true;
+  /** The technical part of `message` on its own (`refused`: the close code and reason). */
+  detail?: string;
 }
 
 export interface RecoveryControllerOptions {
@@ -198,14 +204,14 @@ export class RecoveryController {
     this.scheduleNext();
   }
 
-  terminal(message: string, failureKind?: RecoveryFailureKind): void {
+  terminal(message: string, failureKind?: RecoveryFailureKind, detail?: string): void {
     if (this.stopped) return;
     // Latch before emit so a synchronous callback (e.g. abandonReconnect ->
     // signalingUnrecoverable) cannot re-enter and overwrite the terminal state.
     this.stopped = true;
     this.clearPending();
     this.mediaRetryDeferred = false;
-    this.emit("failed", message, failureKind);
+    this.emit("failed", message, failureKind, detail);
   }
 
   /**
@@ -223,8 +229,14 @@ export class RecoveryController {
     this.emit("superseded", message);
   }
 
+  /** Delivered even after `failed`: a lost path has stopped this controller, and the rebuild
+   *  that follows it is what the user cancels (#1853). */
   cancel(): void {
-    this.terminal("Recovery cancelled");
+    if (this.takenOver || this.closed) return;
+    this.stopped = true;
+    this.clearPending();
+    this.mediaRetryDeferred = false;
+    this.emit("failed", "Recovery cancelled", "cancelled");
   }
 
   close(): void {
@@ -270,10 +282,10 @@ export class RecoveryController {
     this.timer = null;
   }
 
-  private emit(phase: RecoveryPhase, message: string, failureKind?: RecoveryFailureKind): void {
+  private emit(phase: RecoveryPhase, message: string, failureKind?: RecoveryFailureKind, detail?: string): void {
     this.lastPhase = phase;
     const state: RecoveryState = failureKind
-      ? { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message, failureKind }
+      ? { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message, failureKind, ...(detail && { detail }) }
       : { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message };
     this.options.onState(state);
   }

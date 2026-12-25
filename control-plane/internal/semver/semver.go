@@ -44,6 +44,15 @@ func Parse(s string) (Version, bool) {
 	return v, true
 }
 
+// ParseStrict is Parse without its lenience: no leading "v", at most 32 bytes.
+// The wire grammar of a media engine version (control-api.md §Media engine).
+func ParseStrict(s string) (Version, bool) {
+	if len(s) > 32 || strings.HasPrefix(s, "v") {
+		return Version{}, false
+	}
+	return Parse(s)
+}
+
 // Valid reports whether s is a well-formed strict version per Parse.
 func Valid(s string) bool {
 	_, ok := Parse(s)

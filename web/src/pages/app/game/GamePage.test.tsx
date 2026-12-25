@@ -18,7 +18,10 @@ vi.mock("../../../api/home");
 const gameData = vi.hoisted(() => ({ putGameSettings: vi.fn() }));
 vi.mock("./gameData", async (orig) => ({ ...(await orig<typeof import("./gameData")>()), ...gameData }));
 const caps = vi.hoisted(() => ({ h264: true, hevc: true, av1: true }));
-vi.mock("../../../webrtc/capability", () => ({ probeCodecs: () => ({ ...caps }) }));
+vi.mock("../../../webrtc/capability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../webrtc/capability")>()),
+  probeCodecs: () => ({ ...caps }),
+}));
 
 const mocked = vi.mocked(libraryApi);
 

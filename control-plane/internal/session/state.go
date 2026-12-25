@@ -55,11 +55,23 @@ func (s State) HoldsReservation() bool {
 // `stopped` with no error_message (the non-SCTP detail is still kept in
 // state_detail; see Transition). A `failed` report from any active state stays
 // `failed`.
+//
+// keepsNeverConnectedFailure is its one exception.
 func CoerceReport(from, to State) State {
 	if from == StateStopping && to == StateFailed {
 		return StateStopped
 	}
 	return to
+}
+
+const failureCodeClientNeverConnected = "client_never_connected"
+
+// keepsNeverConnectedFailure: the agent's idle reap of a session nobody connected to
+// reported `stopping` first, and its `failed` must stay `failed` (#1862). A row another
+// stop wrote end_reason on first is an ordinary stop.
+// semantics: control-api.md §Session lifecycle fields, "With idle_reap_stopping_v1"
+func keepsNeverConnectedFailure(endReason, failureCode *string) bool {
+	return deref(endReason) == EndReasonIdleTimeout && deref(failureCode) == failureCodeClientNeverConnected
 }
 
 // CanTransition reports whether from → to is a permitted transition.

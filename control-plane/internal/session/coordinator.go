@@ -136,6 +136,9 @@ type Coordinator struct {
 	// the declined runtime's dimensions until a retried proof succeeds (under
 	// stopMu).
 	unappliedProofs map[string]map[string]struct{}
+	// holdLogged: teardown-held session id -> when logTeardownHolds last named
+	// it (under stopMu).
+	holdLogged map[string]time.Time
 
 	// forgetters hold per-session in-memory state to drop when a session goes
 	// terminal (#402). Written once at construction, read-only after, so no lock
@@ -148,6 +151,10 @@ type Coordinator struct {
 	// would cycle. nil is a valid no-op, and it is only ever called after the
 	// transition commits — never on the lifecycle transaction's critical path.
 	ConsoleReeval func(ctx context.Context, hostID, sessionID string)
+
+	// ConsoleRecheck re-runs console auto-start on a host with no session end to
+	// record; wired to agentws.Handler.ConsoleHoldReleased. nil is a no-op.
+	ConsoleRecheck func(ctx context.Context, hostID string)
 }
 
 // NewCoordinator builds a Coordinator.
@@ -384,6 +391,12 @@ func (c *Coordinator) stopAs(ctx context.Context, sessionID string, only rowGuar
 	}
 
 	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, nil, &reason, &endReason)
+	if errors.Is(err, ErrInvalidTransition) {
+		// The session ended between the read and the row lock: already terminal, as above.
+		if cur, getErr := c.store.Get(ctx, sessionID); getErr == nil && cur.State.IsTerminal() {
+			return cur, nil
+		}
+	}
 	if err != nil {
 		return Session{}, err
 	}
@@ -489,6 +502,11 @@ func (c *Coordinator) AgentHeartbeat(ctx context.Context, hostID string, running
 		return
 	}
 	c.endReaped(ctx, reaped, "heartbeat_reconcile", "agent no longer running this session")
+	// A session that ended before its host said so stays held while this list
+	// names it; one it still names is sent the stop again below, as any session
+	// with no live row.
+	held, err := c.store.ReleaseTeardownHolds(ctx, hostID, running)
+	c.teardownReleased(hostID, held, err)
 
 	cpRunning := make(map[string]struct{}, len(rows))
 	for _, id := range rows {

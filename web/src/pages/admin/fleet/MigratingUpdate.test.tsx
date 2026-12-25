@@ -389,6 +389,20 @@ describe("Releases after a migrating control-plane update went wrong", () => {
     await screen.findByText(/The image could not be pulled/);
     expect(screen.queryByTestId(/restore-/)).not.toBeInTheDocument();
   });
+
+  it("says an update was rolled back by a restore, and does not ask for that restore again", async () => {
+    mocked.getPlatformReleases.mockResolvedValue(view({ commit: OLD_COMMIT }));
+    mocked.listPlatformAttempts.mockResolvedValue({
+      // Not in the generated union until the protocol pin carries the new reason.
+      attempts: [cpAttempt({ reason: "rolled_back" as never, output: "This update succeeded and was then rolled back" })],
+    });
+    renderTab();
+    const row = await screen.findByText(/was then rolled back: a restore put the database/);
+    expect(row).toHaveTextContent("· Rolled back ·");
+    expect(screen.queryByText(/Update failed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/not restored/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(/restore-/)).not.toBeInTheDocument();
+  });
 });
 
 describe("Developer apply of a control-plane digest (#364 Database section)", () => {

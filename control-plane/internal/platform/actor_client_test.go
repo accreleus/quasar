@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -372,5 +373,34 @@ func TestAdoptPastTheDeadlineReadsAnAlreadyTerminalResult(t *testing.T) {
 	}
 	if a := store.snapshot("cp-1"); a.State != AttemptFailed || a.Reason == nil || *a.Reason != ReasonNeverStarted {
 		t.Fatalf("state=%q reason=%v, want failed/never_started, not a timeout", a.State, a.Reason)
+	}
+}
+
+// #1870: a control plane put back by a restore finds the update it was restored
+// from below open again, and records what the actor says of it, whatever build
+// it is itself.
+func TestAdoptAfterARestoreRecordsTheRollback(t *testing.T) {
+	raw := fixtureBody(t, "result-failed-rolled_back.json")
+	var rolledBack actorsocket.Result
+	if err := json.Unmarshal(raw, &rolledBack); err != nil {
+		t.Fatal(err)
+	}
+	actor := &fakeActor{}
+	store, self, open, id := adoptingOwned(t, actor)
+	self.Identity = func() buildinfo.Identity {
+		return buildinfo.Identity{Version: "0.3.0", SourceCommit: strPtr("0000000000000000000000000000000000000000")}
+	}
+	rolledBack.RequestID = id
+	actor.set(func(a *fakeActor) { a.result = &rolledBack })
+
+	if !self.Adopt(context.Background(), open, testCommit) {
+		t.Fatal("Adopt reported the attempt unresolved")
+	}
+	a := store.snapshot("cp-1")
+	if a.State != AttemptFailed || a.Reason == nil || *a.Reason != ReasonRolledBack {
+		t.Fatalf("state=%q reason=%v, want failed/rolled_back", a.State, a.Reason)
+	}
+	if !strings.Contains(a.Output, "restore") || !KnownFailureReason(*a.Reason) {
+		t.Fatalf("output = %q, want it to name the restore under a known reason", a.Output)
 	}
 }

@@ -105,6 +105,10 @@ type CreateParams struct {
 	// driveBlocked are the hosts placement skips: a reserved library-drive root and a
 	// connection that does not support drives. Set by scheduleAttempt only.
 	driveBlocked []string
+	// IdempotencyKey and IdempotencyHash are the launch request's key and body
+	// digest (control-api.md §Launch idempotency key); "" for none.
+	IdempotencyKey  string
+	IdempotencyHash []byte
 	// claim adopts the caller's parked session (control-api.md §Warm Steam,
 	// "Claim"). The stream fields above are then what the launch resolved on the
 	// parked session's GPU.
@@ -288,9 +292,12 @@ func (s *Store) ScheduleAndCreate(ctx context.Context, p CreateParams) (Session,
 			if s.awaitHomeHoldRelease(ctx, p, settling.holder, settleUntil) {
 				continue
 			}
-			err = ErrHomeConflict
+			if !settling.teardown {
+				err = ErrHomeConflict
+			}
 		}
-		if p.ManagedHome && errors.Is(err, ErrHomeConflict) {
+		// An unfinished teardown is no fault of the claim: nothing to diagnose.
+		if p.ManagedHome && errors.Is(err, ErrHomeConflict) && (settling == nil || !settling.teardown) {
 			if diagnosisErr := s.persistHomeConflict(ctx, p); diagnosisErr != nil {
 				return Session{}, diagnosisErr
 			}
@@ -344,6 +351,13 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		return Session{}, false, fmt.Errorf("lock user: %w", err)
 	}
 	if p.driveBlocked, err = s.driveBlockedHosts(ctx, tx); err != nil {
+		return Session{}, false, err
+	}
+
+	// Under the user lock a racing launch with the same key has committed or not
+	// begun, so this read decides; sessions_user_idempotency_key_uniq guarantees
+	// it. Before every gate: a repeat must not be refused by the session it made.
+	if err := idempotentReplay(ctx, tx, p.UserID, p.IdempotencyKey, p.IdempotencyHash); err != nil {
 		return Session{}, false, err
 	}
 
@@ -598,7 +612,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		    kind, parked_until,
 		    shared_home_app_id,
 		    pyrowave_slot,
-		    library_drives, mount_sources
+		    library_drives, mount_sources,
+		    idempotency_key, idempotency_request_hash
 		) VALUES (
 		    $1, $2, $3, $4, 'assigned',
 		    $5, $6, $7, $8, $9,
@@ -619,7 +634,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		        SELECT count(*) FROM sessions x
 		        WHERE x.gpu_id = $4::uuid AND x.pyrowave_slot AND x.state IN `+activeStatesSQL+`
 		    ) < COALESCE((SELECT pyrowave_max_per_gpu FROM instance_settings WHERE id = true), 1),
-		    $22::jsonb, $23::text[]
+		    $22::jsonb, $23::text[],
+		    NULLIF($24, ''), CASE WHEN $24 <> '' THEN $25::bytea END
 		)
 		RETURNING `+sessionCols,
 		p.UserID, p.AppID, hostID, gpuID,
@@ -635,6 +651,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		p.SharedHomeAppID,
 		p.PyroWaveCandidate,
 		driveSet, mountSources,
+		p.IdempotencyKey, p.IdempotencyHash,
 	))
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.ConstraintName == "sessions_one_parked_per_user" {
@@ -651,14 +668,22 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	// Internal launches omit browser signaling; only persist a minted token.
 	if p.TokenHash != "" {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO session_tokens (session_id, token_hash, expires_at)
-			VALUES ($1, $2, $3)
-		`, sess.ID, p.TokenHash, p.TokenExpires); err != nil {
+			INSERT INTO session_tokens (session_id, token_hash, expires_at, device_id)
+			VALUES ($1, $2, $3, NULLIF($4, '')::uuid)
+		`, sess.ID, p.TokenHash, p.TokenExpires, deviceID); err != nil {
 			return Session{}, false, fmt.Errorf("insert signaling token: %w", err)
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	commitCtx := ctx
+	if p.IdempotencyKey != "" {
+		// A commit cancelled mid-flight can still land: the key would be bound to a
+		// row this request never dispatches and never fails.
+		var cancel context.CancelFunc
+		commitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
+	if err := tx.Commit(commitCtx); err != nil {
 		return Session{}, false, fmt.Errorf("commit: %w", err)
 	}
 

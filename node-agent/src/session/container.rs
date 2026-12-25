@@ -42,7 +42,7 @@
 //!   - Wayland: only the session's own socket FILE is bind-mounted in, chmod'd 0666 so
 //!     a non-root app UID can `connect()` it.
 //!   - Audio: `PULSE_SERVER`/`PULSE_SINK`/`PULSE_SOURCE` injected by the caller
-//!     (`host.rs`/`source.rs`); `PULSE_SOURCE` points voice chat at the session's
+//!     (`source.rs`); `PULSE_SOURCE` points voice chat at the session's
 //!     remapped mic (`quasar_mic_src`), and catalog env wins for the device names. The
 //!     sidecar socket grants anonymous auth, so no cookie is shared
 //!     (`audio::pulse_run_args`).
@@ -1033,15 +1033,10 @@ impl ContainerRuntime {
         format!("{SESSION_NAME_PREFIX}{session_id}")
     }
 
-    /// Launch the app container as a detached Wayland client of the session
-    /// compositor. Returns a handle whose `Drop` guarantees teardown.
-    pub fn run(&self, spec: &ContainerSpec, params: &LaunchParams) -> Result<RunningContainer> {
-        if let Some(error) = crate::readiness::sibling_mount_error() {
-            anyhow::bail!("Cannot launch an app with unverified host mounts: {error}");
-        }
+    /// The name and arguments [`Self::run`] launches with.
+    fn run_args(&self, spec: &ContainerSpec, params: &LaunchParams) -> Result<RunArgs> {
         // A swap (P2-07) briefly runs the old and new app containers at once, so a
-        // per-generation name override avoids a collision; the demo path passes None
-        // and gets the stable per-session name.
+        // per-generation name override avoids a collision.
         let name = params
             .container_name
             .clone()
@@ -1282,10 +1277,7 @@ impl ContainerRuntime {
 
         // ── Virtual input device nodes (mouse/keyboard for evdev-native apps,
         //    gamepad always — Wayland has no pad protocol) ─────────────────────
-        for node in &params.device_nodes {
-            args.push("--device".into());
-            args.push(node.to_string_lossy().into_owned());
-        }
+        args.extend(input_device_args(&params.device_nodes));
 
         // ── xdg document portal: /dev/fuse for its fuse mount ─────────────────
         // Desktop images run xdg-document-portal, which fuse-mounts itself and fails
@@ -1348,6 +1340,30 @@ impl ContainerRuntime {
         }
         args.push(spec.image.clone());
         args.extend(spec.args.iter().cloned());
+
+        Ok(RunArgs {
+            name,
+            args,
+            systempaths_unconfined,
+        })
+    }
+
+    /// Launch the app container as a detached Wayland client of the session
+    /// compositor. Returns a handle whose `Drop` guarantees teardown.
+    pub fn run(&self, spec: &ContainerSpec, params: &LaunchParams) -> Result<RunningContainer> {
+        #[cfg(test)]
+        if CAPTURED_LAUNCH.with_borrow(Option::is_some) {
+            CAPTURED_LAUNCH.set(Some(self.run_args(spec, params)?.args));
+            anyhow::bail!("launch captured by a test");
+        }
+        if let Some(error) = crate::readiness::sibling_mount_error() {
+            anyhow::bail!("Cannot launch an app with unverified host mounts: {error}");
+        }
+        let RunArgs {
+            name,
+            args,
+            systempaths_unconfined,
+        } = self.run_args(spec, params)?;
 
         // A lifecycle operation names one launch attempt, not a generation. A
         // failed/retired attempt cannot authorize a later rollback launch, but
@@ -1620,47 +1636,6 @@ fn resolve_network_with(spec_network: Option<&str>, host_knob: Option<&str>) -> 
     Ok(value)
 }
 
-impl ContainerSpec {
-    /// Build a spec from the environment for the demo/dev path (`node-agent session
-    /// --image ...` / `QUASAR_APP_IMAGE`); the control-plane path builds from the
-    /// assign's `AppSpec`. `None` when no image is configured (bare compositor).
-    pub fn from_env() -> Option<ContainerSpec> {
-        let image = std::env::var("QUASAR_APP_IMAGE")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        let args = std::env::var("QUASAR_APP_ARGS")
-            .ok()
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .unwrap_or_default();
-        // GPU on by default for a real app (game streaming); opt out explicitly.
-        let gpu = !matches!(
-            std::env::var("QUASAR_APP_GPU").ok().as_deref(),
-            Some("0") | Some("false")
-        );
-        // Knob: QUASAR_APP_EXIT_POLICY. D2/D3: absent or unrecognized ⇒ `fail`.
-        let on_app_exit = match std::env::var("QUASAR_APP_EXIT_POLICY").as_deref() {
-            Ok("keep") => AppExitPolicy::Keep,
-            _ => AppExitPolicy::Fail,
-        };
-        Some(ContainerSpec {
-            image,
-            args,
-            env: BTreeMap::new(),
-            mounts: Vec::new(),
-            gpu,
-            no_new_privileges: true,
-            on_app_exit,
-            // No catalog row on this path: `None` keeps the
-            // QUASAR_CONTAINER_NETWORK-else-none chain, and the profile knob stays off.
-            network: None,
-            systempaths_unconfined: false,
-            require_local_image: false,
-            direct_display: false,
-            compat_tools: Vec::new(),
-        })
-    }
-}
-
 /// Per-launch wiring the agent computes at `session_start` time (not part of the
 /// app spec): the Wayland socket, its runtime dir, and the input device nodes.
 pub struct LaunchParams<'a> {
@@ -1688,6 +1663,40 @@ pub struct LaunchParams<'a> {
     /// #731: the launch helper and its session socket; `None` unless the app is the
     /// session's derived Steam tile.
     pub launch_helper: Option<&'a super::launch_helper::LaunchMount>,
+}
+
+/// What [`ContainerRuntime::run`] hands the engine for one launch.
+struct RunArgs {
+    name: String,
+    args: Vec<String>,
+    systempaths_unconfined: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set, a launch on this thread leaves its engine arguments here and fails there.
+    static CAPTURED_LAUNCH: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The `--device` arguments of the app container `launch` asks for on this thread.
+#[cfg(test)]
+pub(crate) fn launched_devices(launch: impl FnOnce()) -> Vec<PathBuf> {
+    CAPTURED_LAUNCH.set(Some(Vec::new()));
+    launch();
+    let args = CAPTURED_LAUNCH.take().unwrap();
+    args.windows(2)
+        .filter(|pair| pair[0] == "--device")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .collect()
+}
+
+/// One `--device` per virtual input node, in order.
+fn input_device_args(nodes: &[PathBuf]) -> Vec<String> {
+    nodes
+        .iter()
+        .flat_map(|node| ["--device".to_string(), node.to_string_lossy().into_owned()])
+        .collect()
 }
 
 const APP_WAYLAND_RUNTIME_DIR: &str = "/run/quasar-wayland";
@@ -2396,19 +2405,26 @@ pub struct RunningContainer {
     writable_sources: BTreeSet<String>,
 }
 
+/// `QUASAR_APP_STOP_TIMEOUT_SECS`: the graceful window of one app container stop.
+pub(crate) fn app_stop_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("QUASAR_APP_STOP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10),
+    )
+}
+
 impl RunningContainer {
     /// Tear the container down (idempotent) on the normal stop/failure path; `Drop` is
     /// the backstop. Intentional stop is deliberately separate from removal proof: a
     /// lost stop/remove reply retains the same handle and requires another exact-ID
     /// reconciliation before any replacement may use its managed home.
     pub fn stop(&mut self) -> Result<()> {
-        let seconds: u64 = std::env::var("QUASAR_APP_STOP_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
+        let timeout = app_stop_timeout();
         self.stop_with(|application| {
             let api = crate::runtime::configured().map_err(anyhow::Error::from)?;
-            api.stop_application(application.clone(), Duration::from_secs(seconds))
+            api.stop_application(application.clone(), timeout)
                 .wait()
                 .map_err(anyhow::Error::from)?;
             api.cleanup_application(application.clone())
@@ -2546,6 +2562,28 @@ mod tests {
             vec!["seccomp={\"defaultAction\":\"SCMP_ACT_ERRNO\"}"]
         );
         assert_eq!(request.command, vec!["--arg"]);
+    }
+
+    /// The app container gets the keyboard, the mouse and every pad, pad 0 first.
+    #[test]
+    fn the_container_is_given_every_virtual_input_node() {
+        for pads in 1..=4 {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = super::super::virtual_input::VirtualDevices::over_files(dir.path(), pads)
+                .device_nodes();
+            let mut args: Vec<String> = ["run", "-d", "--name", "quasar-sess-pads"]
+                .map(String::from)
+                .into();
+            args.extend(input_device_args(&nodes));
+            args.push("image:test".into());
+            let request = application_request_from_args(&args, "application-pads".into()).unwrap();
+            let want: Vec<String> = ["keyboard", "mouse", "pad0", "pad1", "pad2", "pad3"]
+                [..pads + 2]
+                .iter()
+                .map(|name| dir.path().join(name).display().to_string())
+                .collect();
+            assert_eq!(request.devices, want);
+        }
     }
 
     /// #574: the launch's image step, refused a slot by four calls that have no answer yet,

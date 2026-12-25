@@ -600,6 +600,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	log.Info("session stale-host sweep started",
 		"grace_secs", cfg.SessionGraceSecs, "booted_at", bootedAt.Format(time.RFC3339))
 	go coordinator.RunEntitlementSweep(janitorCtx)
+	go coordinator.RunTeardownSweep(janitorCtx)
 
 	jobRegistry.MustRegister(jobs.Definition{
 		ID:          "session.parked_expire",
@@ -620,6 +621,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 
 	authHandler := auth.NewHandler(authSvc, auditStore).
 		WithVersionPolicy(cfg.MinClientVersion, cfg.LatestClientVersion).
+		WithMediaEngineFloor(cfg.MinGStreamerVersion).
 		WithTrustedProxies(cfg.TrustedProxies).
 		WithPublicBaseURL(cfg.PublicBaseURL).
 		WithLogger(log)
@@ -635,7 +637,8 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	crudHandler.SetSessionRevoker(coordinator.StopUnentitledSessions)
 	sessionHandler := session.NewHandler(coordinator, sessionStore, auditStore).
 		WithPublicBaseURL(cfg.PublicBaseURL).
-		WithICEServers(cfg.ICEServers)
+		WithICEServers(cfg.ICEServers).
+		WithMediaEngineGate(authHandler.RequireMediaEngine)
 	// #509: log the state either way - "none configured" is the default and also the
 	// whole explanation for a WAN session that negotiates but never gets media.
 	// Credentials must stay redacted.
@@ -659,7 +662,8 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	// the presence flag an unset var looks "set to empty" and pins the column off.
 	originResolver := origins.NewResolver(cfg.AllowedOrigins, cfg.AllowedOriginsSet, settingsStore, log)
 	signalHandler := signalpkg.NewHandler(sessionStore, agentRegistry, relayBus, log, originResolver).
-		WithTrustedProxies(cfg.TrustedProxies)
+		WithTrustedProxies(cfg.TrustedProxies).
+		WithAttachments(coordinator)
 	agentHandler := agentws.NewHandler(pool, log, agentRegistry, coordinator, relayBus, cfgStore, consoleStore, idleBoot).
 		WithTrustedProxies(cfg.TrustedProxies).
 		WithRegisterTimeout(cfg.AgentRegisterTimeout).
@@ -670,6 +674,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	// CM-09 item 2: console re-eval hook, set after both exist. A plain func value
 	// because session must not import agentws.Handler, only its agentws.Events subset.
 	coordinator.ConsoleReeval = agentHandler.ConsoleSessionTerminated
+	coordinator.ConsoleRecheck = agentHandler.ConsoleHoldReleased
 	storageHandler := storage.NewHandler(homeProvider, auditStore)
 	cfgHandler := hostcfg.NewHandler(cfgStore, agentRegistry, sessionStore, auditStore)
 	settingsHandler := settings.NewHandler(settingsStore, auditStore)
@@ -1537,7 +1542,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 	// routing; in dev the Vite proxy does this instead (vite.config.ts).
 	if s.cfg.WebRoot != "" {
 		s.log.Info("serving SPA", "root", s.cfg.WebRoot)
-		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument))
+		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument, httpx.ConnectSrc(s.cfg.PublicBaseURL)))
 		pins := s.enrollPins
 		if pins == nil {
 			static := s.cfg.EnrollPins.Or(s.cfg.EnrollFallback)

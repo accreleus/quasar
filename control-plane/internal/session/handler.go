@@ -1,15 +1,16 @@
 package session
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/audit"
@@ -18,6 +19,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/ice"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
 	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
@@ -28,6 +30,8 @@ type Handler struct {
 	// statsLimiter rate-limits the untrusted browser telemetry POST per session.
 	// Nil-safe: a nil limiter never throttles.
 	statsLimiter *rateLimiter
+	// framesLimiter admits a full session's frame-record chunks back to back.
+	framesLimiter *rateLimiter
 	// ingest counts what client ingest dropped for an implausible ts_unix_ms, per
 	// session, in memory (ingest_counters.go). Served in the diagnostic bundle;
 	// nil-safe.
@@ -36,7 +40,7 @@ type Handler struct {
 		Record(context.Context, string, string, string, string, map[string]any) error
 	}
 	// publicBaseURL is PUBLIC_BASE_URL, consulted only for proxied requests; see
-	// signalingURL.
+	// httpx.SignalingOrigin.
 	publicBaseURL string
 	// iceServers is QUASAR_ICE_SERVERS (#509), handed to the client on every set
 	// of signaling coordinates. Nil is the default and the LAN case; it still
@@ -44,6 +48,16 @@ type Handler struct {
 	iceServers []ice.Server
 	// requireAuth is kept so the event stream can re-run it on each heartbeat.
 	requireAuth func(http.Handler) http.Handler
+	// mediaGate wraps the launch and must never wrap another route (control-api.md
+	// §Media engine); nil is no gate.
+	mediaGate func(http.Handler) http.Handler
+}
+
+// WithMediaEngineGate sets the middleware run on the launch, inside the auth
+// middleware.
+func (h *Handler) WithMediaEngineGate(gate func(http.Handler) http.Handler) *Handler {
+	h.mediaGate = gate
+	return h
 }
 
 // capacityExhaustedRetryAfterSeconds is the Retry-After on a 503
@@ -52,6 +66,11 @@ type Handler struct {
 // measured clearing ~15 s after the peer's DELETE, so 5 s lets a client poll a
 // few times inside that window.
 const capacityExhaustedRetryAfterSeconds = "5"
+
+// homeStoppingRetryAfterSeconds is the Retry-After on a launch's 409 home_in_use
+// whose holder is `stopping`: the interval at which to ask again. Less in the
+// holder's last second (stoppingRetryAfter).
+const homeStoppingRetryAfterSeconds = "2"
 
 const stopWriteHeadroom = time.Second
 
@@ -75,10 +94,11 @@ func NewHandler(coord *Coordinator, store *Store, auditors ...interface {
 	Record(context.Context, string, string, string, string, map[string]any) error
 }) *Handler {
 	h := &Handler{
-		coord:        coord,
-		store:        store,
-		statsLimiter: newRateLimiter(statsRateBurst, statsRateRefill),
-		ingest:       newIngestCounters(),
+		coord:         coord,
+		store:         store,
+		statsLimiter:  newRateLimiter(statsRateBurst, statsRateRefill),
+		framesLimiter: newRateLimiter(telemetry.MaxFrameChunks, statsRateRefill),
+		ingest:        newIngestCounters(),
 	}
 	if len(auditors) > 0 {
 		h.auditor = auditors[0]
@@ -92,7 +112,11 @@ func (h *Handler) recordActivity(ctx context.Context, actor, action, targetType,
 
 // Register wires the session routes onto mux. All require authentication.
 func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http.Handler, requireAdmin ...func(http.Handler) http.Handler) {
-	mux.Handle("POST /v1/sessions", requireAuth(http.HandlerFunc(h.handleLaunch)))
+	var launch http.Handler = http.HandlerFunc(h.handleLaunch)
+	if h.mediaGate != nil {
+		launch = h.mediaGate(launch)
+	}
+	mux.Handle("POST /v1/sessions", requireAuth(launch))
 	mux.Handle("GET /v1/sessions", requireAuth(http.HandlerFunc(h.handleList)))
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
 	h.requireAuth = requireAuth
@@ -118,6 +142,8 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 	// client-host offset and uncertainty, one row per session. No post means
 	// unmeasured.
 	mux.Handle("POST /v1/sessions/{id}/trace/clock", requireAuth(http.HandlerFunc(h.handlePostTraceClock)))
+	// Per-frame client records, one bounded chunk per post.
+	mux.Handle("POST /v1/sessions/{id}/trace/frames", requireAuth(http.HandlerFunc(h.handlePostTraceFrames)))
 	// The owner-or-admin verdict read: the same body as the admin form, under
 	// DELETE's ownership check and the owner posts' per-session rate limit.
 	mux.Handle("GET /v1/sessions/{id}/verdict", requireAuth(http.HandlerFunc(h.handleSessionVerdict)))
@@ -154,6 +180,7 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 		mux.Handle("GET /v1/admin/sessions/{id}/trace/window", admin(h.handleAdminTelemetryRead(projectionTrace)))
 		mux.Handle("GET /v1/admin/sessions/{id}/trace/metrics", admin(h.handleAdminTelemetryRead(projectionMetrics)))
 		mux.Handle("GET /v1/admin/sessions/{id}/trace/events", admin(h.handleAdminTelemetryRead(projectionEvents)))
+		mux.Handle("GET /v1/admin/sessions/{id}/trace/frames", admin(http.HandlerFunc(h.handleAdminTraceFrames)))
 		mux.Handle("POST /v1/admin/sessions/{id}/trace/annotations", admin(http.HandlerFunc(h.handlePostTraceAnnotation)))
 		// Arm ONE bounded observation of a live session, then read it by id.
 		// Observability only, no session authority; arm, then poll until the
@@ -283,6 +310,8 @@ type sessionResp struct {
 	// The Steam parent whose library this session also mounts; always
 	// serialized. semantics: control-api.md §Storage
 	SharedHomeAppID *string `json:"shared_home_app_id"`
+	// Omitted when the launch carried none. semantics: control-api.md §Launch idempotency key
+	IdempotencyKey *string `json:"idempotency_key,omitempty"`
 	// Always serialized. semantics: control-api.md §Transport — WebRTC and WebTransport
 	Transport               string  `json:"transport"`
 	TransportReason         *string `json:"transport_reason"`
@@ -363,7 +392,11 @@ func (h *Handler) lockedSessionResp(ctx context.Context, id string) (Session, se
 		sess, err := h.store.Get(ctx, id)
 		return sess, toSessionResp(sess), err
 	}
-	return h.coord.readSessionLifecycle(ctx, id, h.sessionRespHeld)
+	sess, resp, err := h.coord.readSessionLifecycle(ctx, id, h.sessionRespHeld)
+	user, _ := auth.UserFromContext(ctx)
+	device, _ := auth.TokenDeviceIDFromContext(ctx)
+	resp.Attachment.forCaller(user.ID, device, sess.UserID)
+	return sess, resp, err
 }
 
 func toSessionRespExt(s Session, ext externalState, haveExt bool, local lifecycleLocal) sessionResp {
@@ -437,6 +470,7 @@ func sessionRespWithStream(s Session, stream streamResp, local lifecycleLocal) s
 		HealthState:     string(s.HealthState),
 		HealthReason:    s.HealthReason,
 		SharedHomeAppID: s.SharedHomeAppID,
+		IdempotencyKey:  s.IdempotencyKey,
 		Transport:       s.Transport,
 		TransportReason: s.TransportReason,
 
@@ -472,25 +506,16 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		AppID      string  `json:"app_id"`
-		ProfileID  *string `json:"profile_id"`
-		ClientType *string `json:"client_type"` // "native" | "browser"; absent ⇒ browser
-		// The launch REQUEST, absent ⇒ false. A plain bool, not a pointer: there
-		// is nothing to distinguish an absent value from an explicit false.
-		Mic bool `json:"mic"`
-		// "webrtc" | "webtransport"; absent ⇒ the profile decides.
-		Transport *string `json:"transport"`
-		// Amendment 58: Ultra-low latency (PyroWave) picked; a wrong type is a 400 here.
-		PyroWave bool `json:"pyrowave"`
-		Stream   *struct {
-			Width       *int32  `json:"width"`
-			Height      *int32  `json:"height"`
-			FPS         *int32  `json:"fps"`
-			BitrateKbps *int32  `json:"bitrate_kbps"`
-			H264Profile *string `json:"h264_profile"`
-			Codec       *string `json:"codec"`
-		} `json:"stream"`
+	var req launchRequest
+	// Present and malformed is a 400, never ignored.
+	idemKey := ""
+	if keys := r.Header.Values("Idempotency-Key"); len(keys) > 0 {
+		if len(keys) != 1 || !idempotencyKeyRE.MatchString(keys[0]) {
+			httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed,
+				"Idempotency-Key must be 16 to 64 characters from A-Z, a-z, 0-9, - and _")
+			return
+		}
+		idemKey = keys[0]
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -551,9 +576,26 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		lp.Transport = *req.Transport
 	}
 	lp.PyroWave = req.PyroWave
+	if idemKey != "" {
+		lp.IdempotencyKey, lp.RequestHash = idemKey, req.digest()
+	}
 
 	res, err := h.coord.LaunchByProfile(r.Context(), user.ID, lp)
+	var replay *IdempotentReplayError
 	switch {
+	// 200, not 201, and no signaling: nothing was launched and nothing is minted.
+	case errors.As(err, &replay):
+		_, resp, err := h.lockedSessionResp(r.Context(), replay.SessionID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not get session")
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"session": resp})
+		return
+	case errors.Is(err, ErrIdempotencyKeyReused):
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeIdempotencyKeyReused,
+			"this Idempotency-Key already made a session from a different launch request; use a new key")
+		return
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "app not found")
 		return
@@ -604,10 +646,18 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// running session instead of showing a generic failure for an app the user did
 	// not click. Absent rather than empty when the guard named none.
 	case errors.Is(err, ErrHomeInUse):
+		// A stopping holder clears by itself, within the teardown bound. A swap
+		// sends no Retry-After.
+		// semantics: control-api.md §Session lifecycle fields (amendments 123, 124)
+		var hiu *HomeInUseError
+		if errors.As(err, &hiu) && hiu.Stopping {
+			retryAfter := h.coord.stoppingRetryAfter(cmp.Or(hiu.SessionID, hiu.parkedID))
+			w.Header().Set("Retry-After", cmp.Or(retryAfter, homeStoppingRetryAfterSeconds))
+		}
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return
 	case errors.Is(err, ErrHomeConflict):
-		h.writeHomeConflict(w, r.Context(), req.AppID)
+		h.writeHomeConflict(w, r.Context(), req.AppID, err)
 		return
 	// Names the PARENT app and the one action that fixes it. 409 rather than 503:
 	// nothing is busy, and retrying changes nothing.
@@ -662,7 +712,8 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if res.Session.HostID != nil {
 		launched["host_id"] = *res.Session.HostID
 	}
-	h.recordActivity(r.Context(), user.ID, "session.launched", "session", res.Session.ID, launched)
+	// The launch happened even if its client has gone (a keyed launch finishes without it).
+	h.recordActivity(context.WithoutCancel(r.Context()), user.ID, "session.launched", "session", res.Session.ID, launched)
 
 	body := map[string]any{
 		"session":   h.rereadSessionResp(r.Context(), res.Session),
@@ -686,6 +737,43 @@ const (
 	noticeCodeSteamLibraryNotShared = "steam_library_not_shared"
 	noticeCodeLibraryDriveNotUsed   = "library_drive_not_used" // semantics: control-api.md §Library drives
 )
+
+// launchRequest is the POST /v1/sessions body.
+//
+// omitempty everywhere, and never rename or reorder a member: digest is this
+// struct re-marshalled, and a changed digest turns every stored key into a 409
+// (guarded by TestLaunchRequestDigestIsPinned).
+type launchRequest struct {
+	AppID      string  `json:"app_id"`
+	ProfileID  *string `json:"profile_id,omitempty"`
+	ClientType *string `json:"client_type,omitempty"` // "native" | "browser"; absent ⇒ browser
+	// The launch REQUEST, absent ⇒ false. A plain bool, not a pointer: there
+	// is nothing to distinguish an absent value from an explicit false.
+	Mic bool `json:"mic,omitempty"`
+	// "webrtc" | "webtransport"; absent ⇒ the profile decides.
+	Transport *string `json:"transport,omitempty"`
+	// Amendment 58: Ultra-low latency (PyroWave) picked; a wrong type is a 400 here.
+	PyroWave bool `json:"pyrowave,omitempty"`
+	Stream   *struct {
+		Width       *int32  `json:"width,omitempty"`
+		Height      *int32  `json:"height,omitempty"`
+		FPS         *int32  `json:"fps,omitempty"`
+		BitrateKbps *int32  `json:"bitrate_kbps,omitempty"`
+		H264Profile *string `json:"h264_profile,omitempty"`
+		Codec       *string `json:"codec,omitempty"`
+	} `json:"stream,omitempty"`
+}
+
+// digest identifies the launch for an Idempotency-Key repeat
+// (control-api.md §Launch idempotency key, "The same launch").
+func (r launchRequest) digest() []byte {
+	canonical, _ := json.Marshal(r) // strings, ints and bools only: cannot fail
+	sum := sha256.Sum256(canonical)
+	return sum[:]
+}
+
+// semantics: control-api.md §Launch idempotency key
+var idempotencyKeyRE = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
 // handleSteamWarm is the library heartbeat. Once authenticated it always
 // answers 204 with no body; a body is ignored (control-api.md §Warm Steam).
@@ -749,7 +837,8 @@ func (h *Handler) handleSignalingToken(w http.ResponseWriter, r *http.Request) {
 			"the host agent is reconnecting; retry shortly")
 		return
 	}
-	token, err := h.store.MintSignalingToken(r.Context(), id)
+	deviceID, _ := auth.TokenDeviceIDFromContext(r.Context())
+	token, err := h.store.MintSignalingToken(r.Context(), id, deviceID)
 	if errors.Is(err, ErrSessionTerminal) {
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeSessionNotReconnectable, "session is not reconnectable")
 		return
@@ -816,7 +905,8 @@ func (h *Handler) handleTransportToken(w http.ResponseWriter, r *http.Request) {
 			"the host agent is reconnecting; retry shortly")
 		return
 	}
-	opts, err := h.coord.MintReconnectTransport(r.Context(), sess)
+	deviceID, _ := auth.TokenDeviceIDFromContext(r.Context())
+	opts, err := h.coord.MintReconnectTransport(r.Context(), sess, deviceID)
 	switch {
 	case errors.Is(err, ErrSessionTerminal):
 		notReconnectable()
@@ -892,7 +982,6 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wasTerminal := sess.State.IsTerminal()
 	endReason := EndReasonUserStopped
 	if user.ID != sess.UserID {
 		endReason = EndReasonAdminStopped
@@ -902,6 +991,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return
 	}
+	wasTerminal := sess.State.IsTerminal() // a stop that wrote anything returns `stopping`
 	if user.Role == auth.RoleAdmin {
 		h.recordActivity(r.Context(), user.ID, "session.stop", "session", sess.ID, map[string]any{"already_terminal": wasTerminal})
 	}
@@ -971,7 +1061,7 @@ func (h *Handler) handleSwap(w http.ResponseWriter, r *http.Request) {
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by that app's storage; stop it before swapping"))
 		return
 	case errors.Is(err, ErrHomeConflict):
-		h.writeHomeConflict(w, r.Context(), req.AppID)
+		h.writeHomeConflict(w, r.Context(), req.AppID, err)
 		return
 	case errors.As(err, new(*CompatToolRejection)):
 		writeNoHostAvailable(w, err)
@@ -1163,7 +1253,14 @@ func homeInUseReason(err error) string {
 	return ""
 }
 
-func (h *Handler) writeHomeConflict(w http.ResponseWriter, ctx context.Context, appID string) {
+func (h *Handler) writeHomeConflict(w http.ResponseWriter, ctx context.Context, appID string, err error) {
+	// Not a fault of the home: its last session is still being ended on its host.
+	var settling *homeHoldSettlingError
+	if errors.As(err, &settling) && settling.teardown {
+		httpx.WriteErrorReason(w, http.StatusConflict, httpx.CodeHomeConflict, httpx.ReasonTeardownPending,
+			"your last session on this app's storage has not finished closing; try again in a moment")
+		return
+	}
 	name, err := h.store.CanonicalAppName(ctx, appID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not resolve managed home app")
@@ -1196,65 +1293,10 @@ func canAccess(u auth.User, s Session) bool {
 	return s.UserID == u.ID || u.Role == "admin"
 }
 
-// signalingURL derives the ws/wss endpoint from the request, per signaling.md's
-// "derive from origin" rule.
-//
-// A secure page must receive wss:// or the browser blocks it as mixed content —
-// true for the native TLS listener (r.TLS, #376) and behind a TLS-terminating
-// proxy, which reaches us over plain HTTP with X-Forwarded-Proto: https.
-//
-// The HOST half has the same problem: a proxy that rewrites Host to its upstream
-// (the nginx default) makes us hand the browser our own private listener, which
-// the client then dials directly and never reaches — the page loads while
-// signaling silently never starts, reading as a hung launch. So a PROXIED
-// request resolves the host most-authoritative-first: PUBLIC_BASE_URL, the only
-// source a client cannot influence; then X-Forwarded-Host, which is
-// client-settable and therefore used only for the address handed back to that
-// same caller with their own single-use token.
-//
-// A request with no X-Forwarded-* header is not proxied and keeps r.Host, so a
-// PUBLIC_BASE_URL set for invite links cannot break direct LAN access.
+// signalingURL is the signaling address handed to this client. The page's CSP allows
+// the same origin, so both come from httpx.SignalingOrigin.
 func (h *Handler) signalingURL(r *http.Request) string {
-	scheme := "ws"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "wss"
-	}
-	host := r.Host
-	if forwardedHost, forwardedScheme, ok := h.forwardedOrigin(r); ok {
-		host = forwardedHost
-		if forwardedScheme != "" {
-			scheme = forwardedScheme
-		}
-	}
-	return fmt.Sprintf("%s://%s/v1/signal", scheme, host)
-}
-
-// forwardedOrigin returns the host (and, when it comes from PUBLIC_BASE_URL, the
-// ws scheme) the client should be sent back to, or ok=false when the request did
-// not arrive through a proxy and r.Host already is the answer.
-func (h *Handler) forwardedOrigin(r *http.Request) (host, scheme string, ok bool) {
-	xfHost := r.Header.Get("X-Forwarded-Host")
-	if xfHost == "" && r.Header.Get("X-Forwarded-Proto") == "" && r.Header.Get("X-Forwarded-For") == "" {
-		return "", "", false // not proxied
-	}
-	if u, err := url.Parse(h.publicBaseURL); err == nil && u.Host != "" {
-		switch u.Scheme {
-		case "https":
-			return u.Host, "wss", true
-		case "http":
-			return u.Host, "ws", true
-		}
-	}
-	if xfHost != "" {
-		// A comma list means a chain of proxies; the left-most is the client's.
-		if i := strings.IndexByte(xfHost, ','); i >= 0 {
-			xfHost = xfHost[:i]
-		}
-		if xfHost = strings.TrimSpace(xfHost); xfHost != "" {
-			return xfHost, "", true
-		}
-	}
-	return "", "", false
+	return httpx.SignalingOrigin(r, h.publicBaseURL) + "/v1/signal"
 }
 
 func nullable(s string) any {
@@ -1297,6 +1339,8 @@ func (h *Handler) handleHostGPUs(w http.ResponseWriter, r *http.Request) {
 		// reports none. Null only when neither has ever reported — deliberately
 		// not normalised to ["h264"] (openapi.yaml GPUAvailability.codecs).
 		Codecs []string `json:"codecs"`
+		// Always serialized; empty when nothing holds the GPU (amendment 124).
+		TeardownHolds []TeardownHold `json:"teardown_holds"`
 	}
 	items := make([]gpuResp, 0, len(avail))
 	for _, g := range avail {
@@ -1315,6 +1359,7 @@ func (h *Handler) handleHostGPUs(w http.ResponseWriter, r *http.Request) {
 			RenderNode:     g.RenderNode,
 			DevicePath:     g.DevicePath,
 			Codecs:         g.Codecs,
+			TeardownHolds:  g.TeardownHolds,
 		})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})

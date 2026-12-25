@@ -45,6 +45,8 @@ fn an_unknown_subcommand_is_refused_with_a_non_zero_exit() {
         &["media-probe-from-the-future"][..],
         &["--gpu", "0"][..],
         &[""][..],
+        &["session", "--test-src"][..],
+        &["session-answerer"][..],
     ] {
         let (code, stderr) = run_bounded(args);
         assert_eq!(code, Some(2), "{args:?}: stderr: {stderr}");

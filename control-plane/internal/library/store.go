@@ -542,7 +542,7 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 
 	// --- STEP 2: the suppression decision, computed once ---------------------
 	// Steps 4 and 5 both consume this map and never recompute it: a re-derived answer in
-	// step 5 would re-grant from the observation step 1 just wrote, undoing an Ignore inside
+	// step 5 could grant from the observation step 1 just wrote, undoing an Ignore inside
 	// this same transaction.
 	rules, err := rulesTx(ctx, tx, target.ParentID, SourceSteam, order)
 	if err != nil {
@@ -610,21 +610,27 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 
 	// Every existing tile steps 4 and 6 write, locked in one statement and in step 3's order.
 	// Tiles are shared by every user of the library: locked step by step, two scans each hold
-	// the tile the other's next step wants.
+	// the tile the other's next step wants. Steps 4 and 6 write only these: a tile another scan
+	// commits after this statement waits for the next scan.
 	detailed := make([]string, 0, len(order))
 	for _, id := range order {
 		if _, ok := appDetails[id]; ok {
 			detailed = append(detailed, id)
 		}
 	}
-	if _, err := tx.Exec(ctx, `
-		SELECT 1 FROM apps
+	rows, err = tx.Query(ctx, `
+		SELECT external_id FROM apps
 		 WHERE parent_app_id = $1::uuid AND external_source = $2
 		   AND ((external_id = ANY($3::text[]) AND enabled)
 		        OR (external_id = ANY($4::text[]) AND origin = 'discovered'
 		            AND (description = '' OR store_details_at IS NULL)))
 		 ORDER BY external_id FOR NO KEY UPDATE
-	`, target.ParentID, SourceSteam, suppress, detailed); err != nil {
+	`, target.ParentID, SourceSteam, suppress, detailed)
+	if err != nil {
+		return res, fmt.Errorf("lock tiles: %w", err)
+	}
+	locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
 		return res, fmt.Errorf("lock tiles: %w", err)
 	}
 
@@ -640,8 +646,8 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 		tag, err := tx.Exec(ctx, `
 			UPDATE apps SET enabled = false
 			 WHERE parent_app_id = $1::uuid AND external_source = $2
-			   AND external_id = ANY($3::text[]) AND enabled = true
-		`, target.ParentID, SourceSteam, suppress)
+			   AND external_id = ANY($3::text[]) AND external_id = ANY($4::text[]) AND enabled = true
+		`, target.ParentID, SourceSteam, suppress, locked)
 		if err != nil {
 			return res, fmt.Errorf("disable suppressed tiles: %w", err)
 		}
@@ -649,9 +655,36 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 
 	// --- STEP 5: entitlements ------------------------------------------------
+	// Grant ('user', granted_by='provider') for every not-suppressed appid with both an
+	// observation and a tile.
+	//
+	// Over `publish`, not the observations: step 1 wrote an observation for suppressed appids
+	// too ("Seen, not published"), and those are not to be granted.
+	//
+	// ON CONFLICT DO NOTHING is also how an admin grant wins: entitlements_user_uk is on
+	// (subject_id, app_id), so an existing granted_by='admin' row absorbs the conflict and
+	// the sync may not revoke it.
+	if len(publish) > 0 {
+		granted, err := tx.Exec(ctx, `
+			INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by, source_ref)
+			SELECT 'user', $1::uuid, a.id, 'provider', 'library:' || $2 || ':' || a.external_id
+			  FROM apps a
+			 WHERE a.parent_app_id = $3::uuid AND a.external_source = $2
+			   AND a.external_id = ANY($4::text[])
+			 ORDER BY a.id
+			ON CONFLICT DO NOTHING
+		`, target.UserID, SourceSteam, target.ParentID, publish)
+		if err != nil {
+			return res, fmt.Errorf("grant provider entitlements: %w", err)
+		}
+		res.Granted = int(granted.RowsAffected())
+	}
+
 	// Revoke the provider entitlements of every suppressed tile, and this user's where no
 	// observation remains on any host; a row marked missing still counts. One statement, in
 	// (app_id, subject_id) order: as two, two scans each hold what the other's second wants.
+	// After the grant: a scan of the same user on another host, granting what this one
+	// revoked, waits for this one, which must not then wait on that scan's grants.
 	//
 	// No host predicate in the NOT EXISTS is deliberate: a user who moved a game from host A to
 	// B still has it; scoping to the scanned host would flap the tile in and out.
@@ -682,45 +715,17 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 	res.Revoked = int(revoked.RowsAffected())
 
-	// Grant ('user', granted_by='provider') for every not-suppressed appid with both an
-	// observation and a tile.
-	//
-	// The suppression filter (`publish`, not the observations) is load-bearing: step 1 wrote
-	// an observation for suppressed appids too ("Seen, not published"), so granting over
-	// observations would re-grant what was just revoked, undoing an Ignore inside this same
-	// transaction.
-	//
-	// ON CONFLICT DO NOTHING is also how an admin grant wins: entitlements_user_uk is on
-	// (subject_id, app_id), so an existing granted_by='admin' row absorbs the conflict and
-	// the sync may not revoke it.
-	if len(publish) > 0 {
-		granted, err := tx.Exec(ctx, `
-			INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by, source_ref)
-			SELECT 'user', $1::uuid, a.id, 'provider', 'library:' || $2 || ':' || a.external_id
-			  FROM apps a
-			 WHERE a.parent_app_id = $3::uuid AND a.external_source = $2
-			   AND a.external_id = ANY($4::text[])
-			 ORDER BY a.id
-			ON CONFLICT DO NOTHING
-		`, target.UserID, SourceSteam, target.ParentID, publish)
-		if err != nil {
-			return res, fmt.Errorf("grant provider entitlements: %w", err)
-		}
-		res.Granted = int(granted.RowsAffected())
-	}
-
 	// --- STEP 6: backfill -----------------------------------------------------
 	// Existing discovered tiles with description still '' or no store details yet
 	// (store_details_at NULL, amendment 38) whose external_id this scan observed — not
 	// filtered to `publish`, since a suppressed appid can carry a tile published before an
-	// Ignore. Recomputed here from `order` (step 1's validated/deduped set) rather than a
-	// pre-transaction read, so nothing is missed or double-counted. Covers this scan's new
-	// tiles too: step 3 creates them blank.
+	// Ignore. Recomputed here from `locked` rather than a pre-transaction read, so nothing is
+	// double-counted. Covers this scan's new tiles too: step 3 creates them blank.
 	//
 	// Fill-blanks-only is enforced by the UPDATE itself (each CASE and the WHERE), the same
 	// durability guarantee step 3's ON CONFLICT DO NOTHING gives `enabled`; store details are
 	// written once, keyed on store_details_at.
-	candidates, err := backfillCandidates(ctx, tx, target.ParentID, order)
+	candidates, err := backfillCandidates(ctx, tx, target.ParentID, locked)
 	if err != nil {
 		return res, err
 	}

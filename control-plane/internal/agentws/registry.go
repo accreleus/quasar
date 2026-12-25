@@ -70,6 +70,7 @@ type conn struct {
 	adoptRestreamV1           bool
 	adoptRestreamTransportV1  bool
 	sessionLifecycleV1        bool
+	mediaClientV1             bool
 	compatToolsV1             bool
 	libraryDrivesV1           bool
 	orderMu                   sync.Mutex // SendWithAckOrdered

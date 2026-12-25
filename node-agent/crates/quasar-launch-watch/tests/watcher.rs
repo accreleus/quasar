@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[path = "../../../src/test_skip.rs"]
+mod test_skip;
+
 const APPID: u32 = 730;
 /// Past the core's two seconds for a wait for the user to stand; tests step the clock, not sleep.
 const PAST_USER_WAIT: std::time::Duration = std::time::Duration::from_millis(2100);
@@ -1059,8 +1062,7 @@ fn an_unreadable_previous_is_abandoned(through_a_symlink: bool) {
     }
     std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     if std::fs::File::open(&old).is_ok() {
-        eprintln!("SKIP: a mode 000 file is still readable here (root)");
-        return;
+        return test_skip::self_skip("root ignores file modes");
     }
     rig.append_log(&format!(
         "Game process added : AppID {APPID} \"game\", ProcID 201, IP 0.0.0.0:0"

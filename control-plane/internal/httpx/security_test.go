@@ -26,9 +26,8 @@ func TestSecurityHeaders(t *testing.T) {
 		name, value, _ := strings.Cut(strings.TrimSpace(d), " ")
 		directives[name] = value
 	}
-	// #1147: a WebTransport session dials the agent's https: origin. Nothing else moves.
 	for name, want := range map[string]string{
-		"connect-src":     "'self' ws: wss: https:",
+		"connect-src":     "'self'",
 		"default-src":     "'self'",
 		"frame-ancestors": "'none'",
 		"object-src":      "'none'",

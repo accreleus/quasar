@@ -85,6 +85,37 @@ func TestSanitizeNormalizesClientType(t *testing.T) {
 	}
 }
 
+// The two media-engine fields are stored only in the wire grammar (amendment 125).
+func TestSanitizeMediaEngine(t *testing.T) {
+	for _, tc := range []struct{ in, engine, version string }{
+		{`{"media_engine":"gstreamer","media_engine_version":"1.28.8"}`, "gstreamer", "1.28.8"},
+		{`{"media_engine":"browser"}`, "browser", ""},
+		{`{"media_engine":"none","media_engine_version":"v1.28.8"}`, "none", ""},
+		{`{"media_engine":"other-engine_2.x"}`, "other-engine_2.x", ""},
+		{`{"media_engine":"GStreamer 1.28","media_engine_version":"1.28"}`, "", ""},
+		{`{"media_engine":7,"media_engine_version":{"a":1}}`, "", ""},
+		{`{"media_engine":"` + strings.Repeat("a", 33) + `","media_engine_version":"1.28.8-rc1"}`, "", ""},
+		// A valid version of 34 bytes: over the 32-byte bound.
+		{`{"media_engine":"gstreamer","media_engine_version":"` + strings.Repeat("0", 28) + `1.28.8"}`, "gstreamer", ""},
+	} {
+		m := mustSanitize(t, tc.in)
+		engine, _ := m["media_engine"].(string)
+		version, _ := m["media_engine_version"].(string)
+		if engine != tc.engine || version != tc.version {
+			t.Errorf("input %s: media_engine=%q media_engine_version=%q, want %q %q", tc.in, engine, version, tc.engine, tc.version)
+		}
+		if _, kept := m["media_engine"]; kept != (tc.engine != "") {
+			t.Errorf("input %s: media_engine kept = %v", tc.in, kept)
+		}
+	}
+
+	// Not modelled: stored as any other key is.
+	m := mustSanitize(t, `{"ice_library":"libnice","ice_library_version":"0.1.22+git"}`)
+	if m["ice_library"] != "libnice" || m["ice_library_version"] != "0.1.22+git" {
+		t.Errorf("ice_library, ice_library_version = %v, %v, want them stored as sent", m["ice_library"], m["ice_library_version"])
+	}
+}
+
 // TestSanitizePreservesKnownFields: the fields we DON'T model (codecs, bandwidth,
 // nested display/features) round-trip verbatim within bounds — the opaque
 // contract the AS10-02 reader depends on.

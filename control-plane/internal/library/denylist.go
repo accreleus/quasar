@@ -77,8 +77,8 @@ type Decision struct {
 // appid/name-prefix match > default publish.
 //
 // Must be computed once per appid per scan and reused: §7.7 steps 4 and 5 both consume it, and
-// step 4 revokes a suppressed tile's entitlements before step 5 filters on it — a re-derived or
-// skipped filter would let an Ignore undo itself in the same transaction, forever.
+// step 5 both grants and revokes by it — a re-derived answer could let an Ignore undo itself in
+// the same transaction, forever.
 func Decide(rule, externalID, name string) Decision {
 	switch rule {
 	case RuleAllow:
