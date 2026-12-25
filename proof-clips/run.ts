@@ -340,6 +340,19 @@ add("08-1870-restored", async () => {
   });
 });
 
+add("08-1870-stills", () => stills("08-1870-still", () => {
+  const cp = f.attempt({ state: "failed", reason: "rolled_back", created_at: f.ago(5400), started_at: f.ago(5390), finished_at: f.ago(600) });
+  return admin({
+    "GET /admin/platform/releases": () => f.releaseView(f.offered(false)),
+    "GET /admin/platform/attempts": () => ({ attempts: [cp] }),
+    "GET /admin/platform/apply/runs": () => ({ runs: [f.run({ state: "failed", attempts: [cp], current_target: null, current_host_id: null, created_at: f.ago(5400), finished_at: f.ago(600) })] }),
+  });
+}, async (c) => {
+  await c.goto("/admin/fleet/releases", "", text(c, "Last fleet update"), 800);
+  await text(c, "A restore undid this update.").first().evaluate((n) => n.scrollIntoView({ block: "center" })); await sleep(400); await c.still("run");
+  await fits(c, ".attempt-progress", ".table-wrap:has(.attempt-progress)");
+}));
+
 // ── 9. #1869 ─────────────────────────────────────────────────────────────────
 add("09-1869-audit", async () => {
   await clip("09-1869-audit", "#1869 Audit log: host policy, idle apply and journal actions", admin({ "GET /admin/activity": { items: f.AUDIT, next_cursor: null } }), async (c) => {
