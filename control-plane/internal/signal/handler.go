@@ -285,7 +285,6 @@ func awaitCloseAnswer(conn *websocket.Conn, readEnded <-chan struct{}) {
 	// A timer, not a read deadline: a pong or the reader goroutine would move the deadline.
 	select {
 	case <-readEnded:
-	case <-time.After(closeAnswerWait):
 	}
 }
 
