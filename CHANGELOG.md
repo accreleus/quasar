@@ -50,7 +50,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Changed
 - **Dev tooling:** the WebRTC pacer regression test also runs a 10-packet burst loss under the shipped `max-queue-ms=10`, not only under a pinned 30 (#1826). No product change.
-- **Dev tooling:** the WebRTC pacer regression test no longer fails on a busy machine: it judges only the frames and repairs that no machine stall touched, by the pacer's own tick log, against unchanged bounds, and a run left with too few is run again (#1820). No product change.
+- **Dev tooling:** in the WebRTC pacer regression test a machine stall is no longer read as a slow pacer. A late wake is the machine's only when the kernel's CPU-wait account or an independent timer thread accounts for it; a pacer that wakes late by itself still fails, the bounds are unchanged, and an arm that five runs leave with too little to judge fails as "not judged" (#1820). No product change.
 - **Dev tooling:** a console power-off grace test no longer fails on a slow machine, where the grace could end under its database reads; three sibling tests built the same way are changed with it (#1786). No product change.
 - **Dev tooling:** a web test pins the raw button and D-pad layout reported in #348: scrambled with a notice while the remap table has no entry for the pad, every reported control in its place with one. No controller behaves differently yet; the table still waits for a real capture.
 - The WebRTC pacer's default leak ceiling is now 10 ms (`max-queue-ms=10`, was 30 in 0.6.7). The new WebRTC pacer default is no worse than 0.6.7 under packet loss, but the lab did not show the hoped-for drop in freezes against 0.6.6; burst-loss tuning continues in #1826. `QUASAR_WEBRTC_PACER=max-queue-ms=30` restores 0.6.7 (#1755).

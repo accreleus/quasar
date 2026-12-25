@@ -32,8 +32,9 @@
 //!
 //! The pacer runs on the real clock, so a busy machine that wakes it late looks like a slow
 //! pacer (#1820). (2) to (6) are therefore judged only on frames and repairs that no such stall
-//! touched, by the pacer's own tick log ([`machine_stalls`]); the bounds don't move with load,
-//! and a run with too few left is run again.
+//! touched. The pacer's lateness is the machine's only where a second witness accounts for it
+//! ([`Late::by_machine`]); a pacer that wakes late with the machine on time fails. The bounds
+//! don't move with load, and a run with too few frames left is run again.
 
 use std::ops::Range;
 
@@ -51,13 +52,21 @@ const TICK_MS: f64 = 5.0;
 const PACED: Range<f64> = 3.0..1.5 * TICK_MS;
 /// Two ticks. On the unpatched queue order a retransmission waits ~30 ms (#1755).
 const RTX_LIMIT_MS: f64 = 2.0 * TICK_MS;
-/// How late the 5 ms clock wait may wake and still count as the pacer's own timing; past it,
-/// the machine stalled.
+/// How late the 5 ms clock wait may wake and still count as on time.
 const TIMER_SLACK: Duration = Duration::from_micros(500);
 const TIMER_SLACK_MS: f64 = TIMER_SLACK.as_micros() as f64 / 1000.0;
 /// The longest a stall can show in a queue that never empties: past the 30 ms leak line, or
 /// one repair's debt at 500 kbps.
 const PACER_MEMORY: Duration = Duration::from_millis(50);
+/// How often [`judge_all`]'s sentinel thread wakes.
+const SENTINEL_PERIOD: Duration = Duration::from_millis(1);
+/// One tick in this many may wake late with the machine on time: half the 1 in 10 that
+/// [`late_clock`] makes late.
+const OWN_LATE_ONE_IN: usize = 20;
+
+type Window = (Instant, Instant);
+/// When the sentinel thread, which only sleeps, woke late: from when it was due to when it ran.
+type Sentinel = Arc<Mutex<Vec<Window>>>;
 
 /// Sets a GStreamer element back to `Null` on drop (including panic unwind) so an assertion
 /// failure while `rtpgccbwe` is `Playing` cannot hit `rtpgccbwe`'s drop-while-running `expect`
@@ -98,7 +107,8 @@ struct Arm {
     idle_ms: u64,
     /// Optional mid-run estimate cut: `(frame_index, new_estimated_kbps)`.
     cut_estimate_at: Option<(usize, u32)>,
-    /// The pacer's thread loses 25 ms while it sends every 90th frame, from the 14th.
+    /// The pacer's thread loses 25 ms while it sends every 90th frame, from the 14th, and the
+    /// sentinel's record says it slept through them too.
     stall: bool,
 }
 
@@ -142,10 +152,13 @@ struct Run<'a> {
     queued: Vec<Instant>,
     entered: Vec<Instant>,
     rtx_entered: Vec<Instant>,
-    /// Pacer ticks seen in its `TRACE` log, which only [`ran_in_trace_child`] turns on.
-    ticks: usize,
+    /// From the pacer's `TRACE` log, which only [`ran_in_trace_child`] turns on.
+    ticks: Vec<Tick>,
     /// When the machine, not the pacer, was late.
-    stalls: Vec<(Instant, Instant)>,
+    stalls: Vec<Window>,
+    /// Ticks from the first judged frame on, and how many woke late with the machine on time.
+    judged_ticks: usize,
+    own_late_ticks: usize,
     max_bitrate: u32,
     estimate_bps: u32,
     encoder_bps: u32,
@@ -156,26 +169,87 @@ fn percentile(sorted: &[f64], p: usize) -> f64 {
     sorted[(sorted.len() - 1) * p / 100]
 }
 
-/// When the machine, not the pacer, was late: a tick that woke late, a packet that left late in
-/// its tick, a frame (with its repairs) that took long to push.
-fn machine_stalls(
-    ticks: &[(Instant, Duration)],
-    out: &[Vec<(Instant, usize)>],
-    pushes: &[(Instant, Instant)],
-) -> Vec<(Instant, Instant)> {
-    let tick = Duration::from_secs_f64(TICK_MS / 1000.0);
-    let wakes = ticks
+/// One pacer tick: when it had picked what to send, how long after the one before, and how long
+/// its thread had waited for a CPU by then.
+struct Tick {
+    at: Instant,
+    elapsed: Duration,
+    cpu_wait: Duration,
+}
+
+/// How long this thread has been ready to run and waited for a CPU, by the kernel's account.
+/// Zero where the kernel keeps none: then it excuses nothing.
+fn cpu_wait() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let ns = stat
+        .split_whitespace()
+        .nth(1)
+        .and_then(|ns| ns.parse().ok());
+    Duration::from_nanos(ns.unwrap_or(0))
+}
+
+/// Something that ran late, and how long its thread waited for a CPU meanwhile.
+struct Late {
+    from: Instant,
+    to: Instant,
+    cpu_wait: Duration,
+}
+
+impl Late {
+    /// The machine did it if at least half the time went to waiting for a CPU, or the sentinel
+    /// slept through it too. A pacer that oversleeps does neither.
+    fn by_machine(&self, sentinel: &[Window]) -> bool {
+        let seen: Duration = sentinel
+            .iter()
+            .map(|(from, to)| {
+                (*to)
+                    .min(self.to)
+                    .saturating_duration_since((*from).max(self.from))
+            })
+            .sum();
+        self.cpu_wait.max(seen) * 2 >= self.to - self.from
+    }
+}
+
+/// How long the pacer's thread waited for a CPU between tick `k` and the one before.
+fn waited_before(ticks: &[Tick], k: usize) -> Duration {
+    let before = k.checked_sub(1).and_then(|k| ticks.get(k));
+    match (before, ticks.get(k)) {
+        (Some(before), Some(tick)) => tick.cpu_wait.saturating_sub(before.cpu_wait),
+        _ => Duration::ZERO,
+    }
+}
+
+/// The ticks that woke late.
+fn late_wakes(ticks: &[Tick]) -> Vec<Late> {
+    let period = Duration::from_secs_f64(TICK_MS / 1000.0);
+    ticks
         .iter()
-        .filter(|(_, elapsed)| *elapsed > tick)
-        .map(|(at, elapsed)| (*at - (*elapsed - tick), *at));
-    let sends = out.iter().flatten().filter_map(|(left, _)| {
-        let sent_by = ticks.partition_point(|(at, _)| at <= left).checked_sub(1)?;
-        Some((ticks[sent_by].0, *left))
-    });
-    wakes
-        .chain(sends)
-        .chain(pushes.iter().copied())
-        .filter(|(from, to)| *to - *from > TIMER_SLACK)
+        .enumerate()
+        .filter_map(|(k, tick)| {
+            let late = tick.elapsed.checked_sub(period)?;
+            (late > TIMER_SLACK).then(|| Late {
+                from: tick.at - late,
+                to: tick.at,
+                cpu_wait: waited_before(ticks, k),
+            })
+        })
+        .collect()
+}
+
+/// The packets that left late in their tick.
+fn late_sends(ticks: &[Tick], out: &[Vec<(Instant, usize)>]) -> Vec<Late> {
+    out.iter()
+        .flatten()
+        .filter_map(|(left, _)| {
+            let next = ticks.partition_point(|tick| tick.at <= *left);
+            let from = ticks[next.checked_sub(1)?].at;
+            (*left - from > TIMER_SLACK).then(|| Late {
+                from,
+                to: *left,
+                cpu_wait: waited_before(ticks, next),
+            })
+        })
         .collect()
 }
 
@@ -221,20 +295,31 @@ impl Run<'_> {
 
     fn enough_on_time(&self) -> bool {
         let (frames, followed) = self.on_time();
-        frames.len() >= 30 && (self.arm.rtx_after.is_empty() || followed.len() >= 3)
+        let mut repaired = self.arm.rtx_after.clone();
+        repaired.dedup();
+        repaired.retain(|f| *f >= self.arm.first);
+        // A third, for the medians and p95s below. A steady fault is in every frame, and a rare
+        // late wake is counted over every tick (`sound`), so neither hides in the rest.
+        let judged = self.entered.len() - self.arm.first;
+        frames.len() * 3 >= judged
+            && (repaired.is_empty() || followed.len() >= repaired.len().div_ceil(3).max(3))
     }
 
-    fn judge(&self) -> Result<(), String> {
-        let arm = self.arm;
-        let frames = self.entered.len();
-        let (packets_in, packets_out) = (
+    fn moved(&self) -> String {
+        format!(
+            "{}: {} frames, {} packets in, {} out",
+            self.arm.name,
+            self.entered.len(),
             self.packets_in.iter().sum::<usize>(),
             self.out.iter().map(Vec::len).sum::<usize>(),
-        );
-        let moved = format!(
-            "{}: {frames} frames, {packets_in} packets in, {packets_out} out",
-            arm.name
-        );
+        )
+    }
+
+    /// What must hold however busy the machine was, so a run that fails it is never run again.
+    fn sound(&self) -> Result<(), String> {
+        let arm = self.arm;
+        let moved = self.moved();
+        let frames = self.entered.len();
         if frames < arm.first + 60
             || self
                 .out
@@ -244,9 +329,52 @@ impl Run<'_> {
         {
             return Err(format!("{moved}: the run moved too little"));
         }
-        if self.ticks == 0 {
+        if self.ticks.is_empty() {
             return Err(format!("{moved}: no pacer tick log to tell a stall by"));
         }
+        if self.max_bitrate != KBPS * 1000 {
+            return Err(format!(
+                "{moved}: max-bitrate {} != ceiling {} (BWE ceiling dead zone)",
+                self.max_bitrate,
+                KBPS * 1000
+            ));
+        }
+        // An estimate that climbed above the arm's rate would let the unpatched 1.0x element pass.
+        if self.estimate_bps > arm.est_kbps * 1000 {
+            return Err(format!(
+                "{moved}: estimate {} rose above the arm's {} kbps",
+                self.estimate_bps, arm.est_kbps
+            ));
+        }
+        if self.encoder_bps > KBPS * 1000 {
+            return Err(format!(
+                "{moved}: encoder bitrate {} exceeded ceiling {}",
+                self.encoder_bps,
+                KBPS * 1000
+            ));
+        }
+        if self.reported_gcc_kbps > KBPS as f64 {
+            return Err(format!(
+                "{moved}: reported gcc_estimate_kbps {:.1} exceeded ceiling {KBPS}",
+                self.reported_gcc_kbps
+            ));
+        }
+        if self.own_late_ticks * OWN_LATE_ONE_IN > self.judged_ticks {
+            return Err(format!(
+                "{moved}: the pacer woke late by itself at {} of {} ticks, over 1 in \
+                 {OWN_LATE_ONE_IN}",
+                self.own_late_ticks, self.judged_ticks
+            ));
+        }
+        Ok(())
+    }
+
+    fn judge(&self) -> Result<(), String> {
+        self.sound()?;
+        let arm = self.arm;
+        let moved = self.moved();
+        let frames = self.entered.len();
+        let packets_out = self.out.iter().map(Vec::len).sum::<usize>();
         let (on_time, followed) = self.on_time();
         if !self.enough_on_time() {
             return Err(format!(
@@ -430,44 +558,23 @@ impl Run<'_> {
             "pacer-queue arm={} held_p50={held_p50:.2} held_p95={held_p95:.2} \
              span_p50={span_p50:.2} rtx_p95={rtx_p95:.2?} media_start={media_start:.2?} \
              burst_rate={burst_rate:.2?} rtx_runs={runs:?} queue_ms={queue_ms:.1} \
-             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} stalls={} on_time={}/{} max_bps={} \
-             est_bps={} enc_bps={} reported_gcc_kbps={:.1}",
+             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} stalls={} on_time={}/{} \
+             own_late_ticks={}/{} cpu_wait_ms={:.1} max_bps={} est_bps={} enc_bps={} \
+             reported_gcc_kbps={:.1}",
             arm.name,
             self.stalls.len(),
             on_time.len(),
             frames - arm.first,
+            self.own_late_ticks,
+            self.judged_ticks,
+            ms(self.ticks[self.ticks.len() - 1]
+                .cpu_wait
+                .saturating_sub(self.ticks[0].cpu_wait)),
             self.max_bitrate,
             self.estimate_bps,
             self.encoder_bps,
             self.reported_gcc_kbps,
         );
-        if self.max_bitrate != KBPS * 1000 {
-            return Err(format!(
-                "{moved}: max-bitrate {} != ceiling {} (BWE ceiling dead zone)",
-                self.max_bitrate,
-                KBPS * 1000
-            ));
-        }
-        // An estimate that climbed above the arm's rate would let the unpatched 1.0x element pass.
-        if self.estimate_bps > arm.est_kbps * 1000 {
-            return Err(format!(
-                "{moved}: estimate {} rose above the arm's {} kbps",
-                self.estimate_bps, arm.est_kbps
-            ));
-        }
-        if self.encoder_bps > KBPS * 1000 {
-            return Err(format!(
-                "{moved}: encoder bitrate {} exceeded ceiling {}",
-                self.encoder_bps,
-                KBPS * 1000
-            ));
-        }
-        if self.reported_gcc_kbps > KBPS as f64 {
-            return Err(format!(
-                "{moved}: reported gcc_estimate_kbps {:.1} exceeded ceiling {KBPS}",
-                self.reported_gcc_kbps
-            ));
-        }
         if arm.held && held_p50 > interval_ms {
             return Err(format!(
                 "{moved}: median frame stays {held_p50:.1} ms in pacer, over {interval_ms:.1} ms"
@@ -564,7 +671,7 @@ fn steady(kbps: u32, fps: u32, frames: u32) -> Vec<Frame> {
         .collect()
 }
 
-fn run(arm: &Arm) -> Run<'_> {
+fn run<'a>(arm: &'a Arm, sentinel: &Sentinel) -> Run<'a> {
     let mut cfg = host_cfg(false);
     cfg.stream.bitrate_kbps = KBPS;
     cfg.stream.fps = arm.fps as i32;
@@ -658,6 +765,7 @@ fn run(arm: &Arm) -> Run<'_> {
     let out = Arc::new(Mutex::new((vec![Vec::new(); packets_in.len()], 0usize)));
     let into = out.clone();
     let stalled = if arm.stall { frames.len() } else { 0 };
+    let slept_through = sentinel.clone();
     let epoch = Instant::now();
     let feedback = arm.feedback;
     let pending = Mutex::new((0u32, Vec::<gst::Structure>::new(), epoch));
@@ -665,7 +773,9 @@ fn run(arm: &Arm) -> Run<'_> {
         .chain_function(move |pad, _, buffer| {
             let i = buffer.offset() as usize;
             if i < stalled && i % 90 == 14 && into.lock().unwrap().0[i].is_empty() {
+                let from = Instant::now();
                 std::thread::sleep(Duration::from_millis(25));
+                slept_through.lock().unwrap().push((from, Instant::now()));
             }
             let now = Instant::now();
             let mut sent = into.lock().unwrap();
@@ -725,7 +835,7 @@ fn run(arm: &Arm) -> Run<'_> {
     }
 
     let mut start = Instant::now();
-    let mut pushes = Vec::new();
+    let mut slow_pushes = Vec::new();
     let mut entered = Vec::new();
     let mut rtx_entered = Vec::new();
     let mut queued = Vec::new();
@@ -743,6 +853,7 @@ fn run(arm: &Arm) -> Run<'_> {
                 bwe.set_property("estimated-bitrate", cut_kbps * 1000);
             }
         }
+        let waited = cpu_wait();
         entered.push(Instant::now());
         for size in &sizes[i] {
             let mut buffer = gst::Buffer::with_size(*size).unwrap();
@@ -761,7 +872,14 @@ fn run(arm: &Arm) -> Run<'_> {
             src.push(buffer).unwrap();
             rtx_queued.push(Instant::now());
         }
-        pushes.push((entered[i], Instant::now()));
+        let to = Instant::now();
+        if to - entered[i] > TIMER_SLACK {
+            slow_pushes.push(Late {
+                from: entered[i],
+                to,
+                cpu_wait: cpu_wait().saturating_sub(waited),
+            });
+        }
     }
     queued.extend(rtx_queued);
     std::thread::sleep(Duration::from_millis(200));
@@ -774,15 +892,33 @@ fn run(arm: &Arm) -> Run<'_> {
     sink.set_active(false).unwrap();
     metrics.clear_hooks();
     let out = std::mem::take(&mut out.lock().unwrap().0);
-    let ticks: Vec<(Instant, Duration)> = trace
+    let ticks: Vec<Tick> = trace
         .finish()
         .iter()
-        .filter_map(|(at, line)| {
-            let elapsed = parse_pacer_tick_trace(line)?.elapsed_ns;
-            Some((*at, Duration::from_nanos(elapsed as u64)))
+        .filter_map(|line| {
+            Some(Tick {
+                at: line.at,
+                elapsed: Duration::from_nanos(
+                    parse_pacer_tick_trace(&line.text)?.elapsed_ns as u64,
+                ),
+                cpu_wait: line.cpu_wait,
+            })
         })
         .collect();
-    let stalls = machine_stalls(&ticks, &out, &pushes);
+    let sentinel = sentinel.lock().unwrap().clone();
+    let judged_from = entered[arm.first];
+    let wakes = late_wakes(&ticks);
+    let own_late_ticks = wakes
+        .iter()
+        .filter(|wake| wake.to >= judged_from && !wake.by_machine(&sentinel))
+        .count();
+    let stalls = wakes
+        .into_iter()
+        .chain(late_sends(&ticks, &out))
+        .chain(slow_pushes)
+        .filter(|late| late.by_machine(&sentinel))
+        .map(|late| (late.from, late.to))
+        .collect();
     Run {
         arm,
         packets_in,
@@ -791,7 +927,9 @@ fn run(arm: &Arm) -> Run<'_> {
         queued,
         entered,
         rtx_entered,
-        ticks: ticks.len(),
+        judged_ticks: ticks.iter().filter(|tick| tick.at >= judged_from).count(),
+        own_late_ticks,
+        ticks,
         stalls,
         max_bitrate,
         estimate_bps,
@@ -803,17 +941,34 @@ fn run(arm: &Arm) -> Run<'_> {
 /// Runs every arm at once, again where the machine left too little to judge, and returns each
 /// arm's verdict.
 fn judge_all(arms: &[Arm]) -> Vec<Result<(), String>> {
+    let sentinel = Sentinel::default();
     std::thread::scope(|s| {
+        // Dropped, on a panic too, it ends the sentinel.
+        let (_running, ended) = std::sync::mpsc::channel::<()>();
+        let slept_through = sentinel.clone();
+        s.spawn(move || {
+            let mut due = Instant::now() + SENTINEL_PERIOD;
+            while ended.recv_timeout(SENTINEL_PERIOD)
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                let now = Instant::now();
+                if now.saturating_duration_since(due) > TIMER_SLACK {
+                    slept_through.lock().unwrap().push((due, now));
+                }
+                due = Instant::now() + SENTINEL_PERIOD;
+            }
+        });
         let handles: Vec<_> = arms
             .iter()
             .map(|arm| {
+                let sentinel = &sentinel;
                 s.spawn(move || {
-                    let mut last = run(arm);
+                    let mut last = run(arm, sentinel);
                     for _ in 1..5 {
-                        if last.enough_on_time() {
+                        if last.sound().is_err() || last.enough_on_time() {
                             break;
                         }
-                        last = run(arm);
+                        last = run(arm, sentinel);
                     }
                     last.judge()
                 })
@@ -821,6 +976,51 @@ fn judge_all(arms: &[Arm]) -> Vec<Result<(), String>> {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     })
+}
+
+/// A system clock that wakes one waiter in ten 2 ms late: a pacer late by its own timer.
+mod late_clock {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use glib::subclass::prelude::*;
+    use gstreamer as gst;
+    use gstreamer::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct Imp {
+        waits: AtomicU32,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Imp {
+        const NAME: &'static str = "QuasarTestLateClock";
+        type Type = LateClock;
+        type ParentType = gst::SystemClock;
+    }
+
+    impl ObjectImpl for Imp {}
+    impl GstObjectImpl for Imp {}
+    impl ClockImpl for Imp {
+        fn wait(
+            &self,
+            id: &gst::ClockId,
+        ) -> (
+            Result<gst::ClockSuccess, gst::ClockError>,
+            gst::ClockTimeDiff,
+        ) {
+            let woke = self.parent_wait(id);
+            if self.waits.fetch_add(1, Ordering::Relaxed) % 10 == 9 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            woke
+        }
+    }
+    impl SystemClockImpl for Imp {}
+
+    glib::wrapper! {
+        pub struct LateClock(ObjectSubclass<Imp>)
+            @extends gst::SystemClock, gst::Clock, gst::Object;
+    }
 }
 
 /// A NACK naming 10 packets (a burst loss) at 8000 kbps, from a busy pacer: frames of over two
@@ -853,8 +1053,32 @@ fn loss_burst_8000() -> Arm {
     }
 }
 
+#[test]
+fn a_late_wake_is_the_machines_only_with_a_second_witness() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let tick = |ms, elapsed, waited| Tick {
+        at: at(ms),
+        elapsed: Duration::from_millis(elapsed),
+        cpu_wait: Duration::from_millis(waited),
+    };
+    // 2 ms late three times: alone, waiting for a CPU, and while the sentinel overslept.
+    let ticks = [
+        tick(5, 5, 7),
+        tick(12, 7, 7),
+        tick(19, 7, 9),
+        tick(26, 7, 9),
+        tick(31, 5, 9),
+    ];
+    let late = late_wakes(&ticks);
+    let sentinel = [(at(24), at(26))];
+    let by_machine: Vec<bool> = late.iter().map(|l| l.by_machine(&sentinel)).collect();
+    assert_eq!(by_machine, [false, true, true]);
+}
+
 /// #1820: a machine that stalls the pacer's thread is not a slow pacer (each stall holds a
-/// burst's backlog past the leak line), and does not hide one.
+/// burst's backlog past the leak line), and does not hide one, nor one that wakes late with the
+/// machine on time.
 #[test]
 fn a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one() {
     if ran_in_trace_child("a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one") {
@@ -883,6 +1107,20 @@ fn a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one() {
     assert_eq!(verdicts[0], Ok(()));
     let slow = verdicts[1].as_ref().expect_err("a 1.0x pacer passed");
     assert!(slow.contains("median frame stays"), "{slow}");
+
+    // The pacer takes its clock when it starts, from the process: this one is the test's own.
+    gst::SystemClock::set_default(Some(&glib::Object::new::<late_clock::LateClock>()));
+    let late = judge_all(&[Arm::paced(
+        "late-wakes-overshoot-10".into(),
+        KBPS,
+        false,
+        steady(KBPS * 110 / 100, 60, 300),
+    )]);
+    gst::SystemClock::set_default(None::<&gst::Clock>);
+    let late = late[0]
+        .as_ref()
+        .expect_err("a pacer that oversleeps passed");
+    assert!(late.contains("woke late by itself"), "{late}");
 }
 
 #[test]
@@ -1263,7 +1501,14 @@ fn parse_pacer_tick_trace(msg: &str) -> Option<PacerTick> {
 /// `GST_DEBUG` set before GStreamer initializes.
 struct PacerTraceCapture {
     log_fn: Option<gst::log::DebugLogFunction>,
-    lines: Arc<Mutex<Vec<(Instant, String)>>>,
+    lines: Arc<Mutex<Vec<TraceLine>>>,
+}
+
+/// A line, when it was logged, and the logging thread's [`cpu_wait`] then.
+struct TraceLine {
+    at: Instant,
+    cpu_wait: Duration,
+    text: String,
 }
 
 /// `GST_DEBUG` is read once, at GStreamer's start, so a test that needs [`PacerTraceCapture`]
@@ -1306,7 +1551,11 @@ impl PacerTraceCapture {
                 && obj.is_some_and(|o| o.as_ptr() as usize == bwe_addr)
             {
                 if let Some(text) = msg.get() {
-                    let line = (Instant::now(), text.to_string());
+                    let line = TraceLine {
+                        at: Instant::now(),
+                        cpu_wait: cpu_wait(),
+                        text: text.to_string(),
+                    };
                     sink.lock().unwrap().push(line);
                 }
             }
@@ -1317,8 +1566,7 @@ impl PacerTraceCapture {
         }
     }
 
-    /// Each line, and when it was logged.
-    fn finish(mut self) -> Vec<(Instant, String)> {
+    fn finish(mut self) -> Vec<TraceLine> {
         self.restore();
         std::mem::take(&mut *self.lines.lock().unwrap())
     }
@@ -1448,7 +1696,7 @@ fn pacer_carries_zero_allowance_after_exhausted_tick() {
 
     let ticks: Vec<PacerTick> = raw_lines
         .iter()
-        .map(|(_, line)| {
+        .map(|TraceLine { text: line, .. }| {
             parse_pacer_tick_trace(line)
                 .unwrap_or_else(|| panic!("unexpected rtpgccbwe TRACE line: {line:?}"))
         })
@@ -1621,8 +1869,8 @@ fn upstream_preset_reproduces_unpatched_element() {
     };
 
     let (idle_run, overshoot_run) = std::thread::scope(|s| {
-        let a = s.spawn(|| run(&idle_arm));
-        let b = s.spawn(|| run(&overshoot_arm));
+        let a = s.spawn(|| run(&idle_arm, &Sentinel::default()));
+        let b = s.spawn(|| run(&overshoot_arm, &Sentinel::default()));
         (a.join().unwrap(), b.join().unwrap())
     });
 
@@ -1701,7 +1949,7 @@ fn estimate_cut_under_loss_compares_pacer_presets() {
         let handles: Vec<_> = arms
             .iter()
             .zip(presets.iter().map(|(l, _)| *l))
-            .map(|(arm, label)| s.spawn(move || (label, run(arm))))
+            .map(|(arm, label)| s.spawn(move || (label, run(arm, &Sentinel::default()))))
             .collect();
         handles
             .into_iter()
