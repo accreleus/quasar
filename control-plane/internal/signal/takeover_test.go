@@ -496,7 +496,13 @@ func TestR1cRefusalWithClientFramesWaitingClosesWithoutAReset(t *testing.T) {
 
 	// A reset shows once, on whichever of the close reply and the read after it comes first.
 	var replyErr error
+	raw := refused.NetConn()
 	refused.SetCloseHandler(func(code int, _ string) error {
+		// The server's side stays open until this answer: a proxy may end the tunnel with it.
+		_ = raw.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := raw.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("before the client's close answer the connection gave %v, want it still open", err)
+		}
 		replyErr = refused.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
 		return nil
 	})
@@ -506,7 +512,6 @@ func TestR1cRefusalWithClientFramesWaitingClosesWithoutAReset(t *testing.T) {
 	if replyErr != nil {
 		t.Fatalf("answering the close: %v, want the connection still open", replyErr)
 	}
-	raw := refused.NetConn()
 	must(t, raw.SetReadDeadline(time.Now().Add(5*time.Second)))
 	if _, err := raw.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("after the close frame the connection ended with %v, want a clean end", err)
