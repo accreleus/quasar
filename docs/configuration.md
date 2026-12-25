@@ -617,7 +617,10 @@ What this means in practice:
   `token=encoder-vulkan-driver-excluded`. An explicit `vulkan` (in `QUASAR_ENCODER`
   or an admin host override) is never replaced: on that driver it still fails the
   media probe. The admin console's **Automatic choice** encoder setting honours the
-  same exclusion and resolves NVIDIA to `nvenc` on this driver (#1793).
+  same exclusion and resolves NVIDIA to `nvenc` on this driver (#1793). A host that
+  already applied the automatic choice keeps what it applied: when its reported hardware
+  makes the choice resolve differently, the hardware settings return to pending and wait
+  for a new idle approval (#1801).
   The readiness check warns when an NVIDIA render node is visible to the agent, so a
   host found only through `/dev/nvidia*` gets the NVENC default without the warning.
   615.78.08 streamed on Vulkan; recreate the agent after a driver change.

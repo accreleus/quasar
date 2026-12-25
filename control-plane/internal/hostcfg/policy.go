@@ -357,6 +357,22 @@ func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error
 		if err != nil {
 			return view, err
 		}
+		reoffered := false
+		if preview != nil && preview.active != nil {
+			// The saved choice may have been approved for facts that have since gone
+			// back: the verified snapshot then restores applied without an approval.
+			if group.Status == "pending" {
+				group.Status = "applied"
+				group.DesiredDigest = &preview.ContentSHA256
+				group.EvidenceConnection, group.ObservedAt = &preview.active.connection, &preview.active.observedAt
+				group.Remedy = nil
+			}
+			preview = nil
+		} else if preview != nil && preview.Available && group.Status == "applied" {
+			reoffered = true
+			group.Status = "pending"
+			group.DesiredDigest = &preview.ContentSHA256
+		}
 		if preview == nil && group.Status == "pending" {
 			remedy := "Idle approval awaits complete current host inventory, a resolved configuration candidate, and any open disruptive operation."
 			if key == "hardware" && (view.Choices["encoder"].Source == "automatic" || view.Choices["render_node"].Source == "automatic") {
@@ -372,6 +388,9 @@ func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error
 			group.Remedy = &remedy
 		} else if key == "hardware" && preview != nil && preview.Available && group.Status == "pending" {
 			remedy := "Review the resolved hardware candidate and its evidence, then approve an idle restart. The agent verifies the selected media path before reporting it applied."
+			if reoffered {
+				remedy = "The host now reports hardware for which this saved choice resolves differently from what was applied. The applied configuration stays until you approve. " + remedy
+			}
 			group.Remedy = &remedy
 		}
 		group.ApprovalPreview = preview

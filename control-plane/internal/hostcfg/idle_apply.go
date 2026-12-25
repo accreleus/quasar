@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -69,6 +70,15 @@ type ApprovalPreview struct {
 	ApprovalReviewID        string                  `json:"approval_review_id"`
 	Remedy                  *string                 `json:"remedy"`
 	Warnings                []ApprovalReviewWarning `json:"warnings,omitempty"`
+	// active is set, with Available false, when the host already runs this Automatic
+	// resolution: there is nothing to approve.
+	active *activeResolution
+}
+
+// activeResolution is the current connection's active snapshot evidence.
+type activeResolution struct {
+	connection string
+	observedAt time.Time
 }
 
 type ApprovalReview struct {
@@ -92,6 +102,9 @@ type idleQueryDB interface {
 // PreviewIdleApply projects a restart group's already-saved content through
 // its current source choices. An unresolved deployment or Automatic choice is
 // not guessed from a catalog default or sysfs. Such a candidate has no grant.
+// An applied group is a candidate only while its Automatic choice resolves to
+// something other than what was applied. That is derived on each read and
+// never stored, so a fact that toggles leaves nothing behind.
 func (s *Store) PreviewIdleApply(ctx context.Context, hostID, group string) (*ApprovalPreview, error) {
 	return s.previewIdleApply(ctx, s.pool, hostID, group)
 }
@@ -105,10 +118,10 @@ func (s *Store) previewIdleApply(ctx context.Context, db idleQueryDB, hostID, gr
 // candidate appear unavailable; every other disruptive operation still does.
 func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, hostID, group, ownApprovalID string) (*ApprovalPreview, error) {
 	var revision int64
-	var digest *string
+	var digest, appliedDigest *string
 	var scope, status string
-	err := db.QueryRow(ctx, `SELECT desired_revision,desired_digest,scope,status FROM host_setting_groups
-		WHERE host_id=$1::uuid AND group_key=$2`, hostID, group).Scan(&revision, &digest, &scope, &status)
+	err := db.QueryRow(ctx, `SELECT desired_revision,desired_digest,applied_digest,scope,status FROM host_setting_groups
+		WHERE host_id=$1::uuid AND group_key=$2`, hostID, group).Scan(&revision, &digest, &appliedDigest, &scope, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -141,8 +154,9 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 		return nil, err
 	}
 	var snapshotKind, snapshotDigest string
-	err = db.QueryRow(ctx, `SELECT kind,digest FROM host_journal_active_snapshots
-		WHERE host_id=$1::uuid AND group_key=$2 AND connection_incarnation=$3::uuid`, hostID, group, *gateConnection).Scan(&snapshotKind, &snapshotDigest)
+	var snapshotAt time.Time
+	err = db.QueryRow(ctx, `SELECT kind,digest,observed_at FROM host_journal_active_snapshots
+		WHERE host_id=$1::uuid AND group_key=$2 AND connection_incarnation=$3::uuid`, hostID, group, *gateConnection).Scan(&snapshotKind, &snapshotDigest, &snapshotAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -182,7 +196,7 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	if disruptiveOpen {
 		return nil, nil
 	}
-	if status != "pending" && status != "failed" {
+	if status != "pending" && status != "failed" && status != "applied" {
 		return nil, nil
 	}
 	rows, err := db.Query(ctx, `SELECT key,source,explicit_value FROM host_setting_choices
@@ -207,6 +221,12 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	rows.Close()
 	if err != nil {
 		return nil, err
+	}
+	if status == "applied" && !slices.ContainsFunc(choices, func(row choiceRow) bool {
+		selected, _ := policyGroup(row.key)
+		return selected == group && row.source == "automatic"
+	}) {
+		return nil, nil
 	}
 	// A saved hardware edit may mention only one key. The executor resolves the
 	// whole dependent group, so every omitted member remains deployment-source
@@ -325,6 +345,13 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 		return nil, nil
 	}
 	preview.ContentSHA256 = calculated
+	// A failed group stays offerable: after a released recovery hold its snapshot
+	// is no proof of what runs.
+	if len(automaticKeys) != 0 && appliedDigest != nil && *appliedDigest == calculated &&
+		(status == "applied" || status == "pending" && snapshotKind == "verified" && snapshotDigest == calculated) {
+		preview.active = &activeResolution{connection: *gateConnection, observedAt: snapshotAt}
+		return preview, nil
+	}
 	preview.Available = true
 	if group == "hardware" {
 		warnings, err := hardwareReviewWarnings(ctx, db, hostID, settings, preview.Resolved)
@@ -717,10 +744,12 @@ func (s *Store) ApproveIdleApply(ctx context.Context, hostID, group string, revi
 	// A partial hardware edit (including a fresh Automatic default) has no
 	// durable desired digest until this reviewed, current-connection preview
 	// resolves its deployment members. Bind the complete candidate now so the
-	// eventual verified journal can advance the group to applied.
-	cmd, err := tx.Exec(ctx, `UPDATE host_setting_groups SET desired_digest=$4
+	// eventual verified journal can advance the group to applied. An applied
+	// group whose Automatic choice now resolves differently is pending from here.
+	cmd, err := tx.Exec(ctx, `UPDATE host_setting_groups SET desired_digest=$4,
+		status=CASE WHEN status='applied' THEN 'pending' ELSE status END
 		WHERE host_id=$1::uuid AND group_key=$2 AND desired_revision=$3 AND scope='restart'
-		AND status IN ('pending','failed')`, hostID, group, revision, preview.ContentSHA256)
+		AND status IN ('pending','failed','applied')`, hostID, group, revision, preview.ContentSHA256)
 	if err != nil {
 		return empty, err
 	}
