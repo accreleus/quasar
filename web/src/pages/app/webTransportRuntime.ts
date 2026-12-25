@@ -25,7 +25,7 @@ import type { FrameRecordings } from "../../frames/frameRecorder";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
 import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
-import { REORDER_SEVERE_MS, type Lateness } from "../../webtransport/feedback";
+import { REORDER_PERCENTILE_MIN_SAMPLES, REORDER_SEVERE_MS, type Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
   type SessionRuntime,
@@ -50,10 +50,10 @@ export const KEY_WAIT_MAX_MS = 30_000;
  *  window fired late or never). */
 export const REORDER_DAMAGE_S = 3;
 export const REORDER_WINDOW_S = 10;
-/** Fills at least REORDER_SEVERE_MS late before a second can be severe: a loss burst can hold back
- *  two or three on a path that does not reorder (#1836). From 300 fills the 99th percentile needs as
- *  many. The simulator's `reorder_verdict` (congestion/tests.rs) is a copy of this rule. */
-const REORDER_SEVERE_FILLS = 4;
+/** Fills at least REORDER_SEVERE_MS late before a second with under REORDER_PERCENTILE_MIN_SAMPLES
+ *  fills can be severe: a sparse loss burst can hold back two or three on a path that does not
+ *  reorder (#1836). The simulator's `reorder_verdict` (congestion/tests.rs) is a copy of this rule. */
+const REORDER_SPARSE_SEVERE_FILLS = 4;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
@@ -570,8 +570,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
    *  REORDER_SEVERE_MS or more at the 99th percentile (or at the 2nd-largest fill when under 100
    *  fills, so a single outlier in a sparse second cannot mark the path severe). A second with too few
-   *  fills to judge, as when Chrome discards most late datagrams, or one over the bar on under
-   *  REORDER_SEVERE_FILLS fills, takes the last verdict if that is under
+   *  fills to judge, as when Chrome discards most late datagrams, or a sparse one over the bar on under
+   *  REORDER_SPARSE_SEVERE_FILLS fills, takes the last verdict if that is under
    *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
    *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
    *  has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same
@@ -581,7 +581,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     keyAsks = 0;
     const now = performance.now();
     const over = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
-    if (late.p99Ms !== null && !(over && late.severe < REORDER_SEVERE_FILLS)) severeAt = over ? now : null;
+    const thin = late.samples < REORDER_PERCENTILE_MIN_SAMPLES && late.severe < REORDER_SPARSE_SEVERE_FILLS;
+    if (late.p99Ms !== null && !(over && thin)) severeAt = over ? now : null;
     const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
     const counts =
       shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
