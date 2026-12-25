@@ -189,6 +189,18 @@ COPY --chmod=0755 deploy/control-entrypoint.sh /usr/local/bin/quasar-control-ent
 COPY --from=web-builder /web/dist /app/web
 COPY --from=photon-play /play-bundle/ /app/web/
 COPY --from=photon-play /play-meta/photon-play.sha256 /etc/quasar/photon-play.sha256
+# The /play bundle and the web app must agree on the tab-only sign-in note
+# (quasar.auth.signed_in_at). A /play that reads the note needs an app that writes
+# it, or it sends that person back to the sign-in form every time; and once the app
+# writes the note, a /play that ignores it is a stale bundle that mis-reads a
+# tab-only sign-in. Fail the build on either mismatch.
+RUN play_reads=0; app_writes=0; \
+    grep -rqF quasar.auth.signed_in_at /app/web/play /app/web/play.html 2>/dev/null && play_reads=1; \
+    grep -rqF quasar.auth.signed_in_at /app/web/assets 2>/dev/null && app_writes=1; \
+    if [ -e /app/web/play.html ] && [ "$play_reads" != "$app_writes" ]; then \
+      echo "ERROR: /play (reads sign-in note=$play_reads) and the web app (writes it=$app_writes) disagree on quasar.auth.signed_in_at" >&2; \
+      exit 1; \
+    fi
 
 ENV QUASAR_WEB_ROOT=/app/web
 

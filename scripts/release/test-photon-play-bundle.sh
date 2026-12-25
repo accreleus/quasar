@@ -64,4 +64,12 @@ if printf '%s' "$rt_line" | grep -q "PHOTON_PLAY_"; then
   fail "runtime build must not receive PHOTON_PLAY_* args"
 fi
 
-echo "PASS photon-play-bundle: pinned release asset, tightened contract, and build-images defaults"
+# The prod image must fail the build when /play and the web app disagree on the
+# tab-only sign-in note (quasar.auth.signed_in_at), in EITHER direction. Guard
+# against a future edit silently dropping that check.
+prod="$repo/deploy/Dockerfile.control.prod"
+grep -qF 'grep -rqF quasar.auth.signed_in_at /app/web/play' "$prod" || fail "Dockerfile.control.prod missing the /play signed_in_at read check"
+grep -qF 'grep -rqF quasar.auth.signed_in_at /app/web/assets' "$prod" || fail "Dockerfile.control.prod missing the web-app signed_in_at write check"
+grep -qF '[ -e /app/web/play.html ] && [ "$play_reads" != "$app_writes" ]' "$prod" || fail "Dockerfile.control.prod missing the two-way sign-in-note mismatch guard"
+
+echo "PASS photon-play-bundle: pinned release asset, tightened contract, two-way sign-in-note guard, and build-images defaults"

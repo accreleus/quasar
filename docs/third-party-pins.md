@@ -372,6 +372,13 @@ as a workflow artifact. The pinned release asset must be that artifact, byte for
 tarball built on a workstation. `PHOTON_PLAY_SOURCE_COMMIT` and `PHOTON_PLAY_CI_RUN` record the
 photon commit and the run that built it. The readers ignore them.
 
+The bundle and the web app must agree on the tab-only sign-in note `quasar.auth.signed_in_at`:
+the control image build (`deploy/Dockerfile.control.prod`) fails when `/play` reads the note and
+the web app does not write it (users bounced to the sign-in form every time), and when the app
+writes it and the bundle does not read it (a stale bundle that mis-reads a tab-only sign-in). So
+a bumped or rolled-back bundle that does not match the web app's note handling fails the build —
+pin a bundle built from a photon commit whose note handling matches this `quasar` commit's.
+
 To bump it:
 1. Pick the photon commit and its successful `play-web` run.
 2. `gh run download <run> -R accreleus/photon -n photon-play-web` and check that the tarball's
