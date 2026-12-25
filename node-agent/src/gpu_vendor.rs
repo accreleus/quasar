@@ -23,10 +23,12 @@ impl GpuVendor {
     }
 }
 
-/// Which probe produced the vendor, for the startup `encoder-autodetect` log line.
+/// Which probe produced the vendor, for the `encoder-autodetect` and `encode-src-layout`
+/// log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectSource {
     RenderNode,
+    DrmDriver,
     NvidiaDev,
     DriScan,
 }
@@ -35,6 +37,7 @@ impl DetectSource {
     pub fn as_str(self) -> &'static str {
         match self {
             DetectSource::RenderNode => "render-node",
+            DetectSource::DrmDriver => "drm-driver",
             DetectSource::NvidiaDev => "nvidia-dev",
             DetectSource::DriScan => "dri-scan",
         }
@@ -89,6 +92,38 @@ pub fn detect_with(lookup: &dyn Fn(&str) -> Option<String>) -> Option<(GpuVendor
     detect_at(Path::new("/dev"), Path::new("/sys/class/drm"), lookup)
 }
 
+/// The vendor of the GPU behind `render_node` alone; `None` is unknown. Unlike [`detect_with`],
+/// `/dev/nvidia*` never answers for a named node: on a mixed host that is another GPU (#1534).
+/// A value that names no node (`software`, empty) gets the host's vendor.
+pub(crate) fn detect_render_node(render_node: &str) -> Option<(GpuVendor, DetectSource)> {
+    if !render_node.starts_with("/dev/dri/") {
+        return detect_with(&|_| None);
+    }
+    detect_render_node_at(
+        Path::new("/sys/class/drm"),
+        render_node,
+        &crate::capacity::render_node_driver,
+    )
+}
+
+fn detect_render_node_at(
+    drm_sysfs: &Path,
+    render_node: &str,
+    driver_of: &dyn Fn(&Path) -> Option<String>,
+) -> Option<(GpuVendor, DetectSource)> {
+    let canon = crate::session::settings::canonicalize_render_node(render_node);
+    if let Some(vendor) = sysfs_vendor(drm_sysfs, &canon) {
+        return Some((vendor, DetectSource::RenderNode));
+    }
+    let vendor = match driver_of(Path::new(&canon))?.as_str() {
+        "nvidia-drm" | "nouveau" => GpuVendor::Nvidia,
+        "amdgpu" | "radeon" => GpuVendor::Amd,
+        "i915" | "xe" => GpuVendor::Intel,
+        _ => return None,
+    };
+    Some((vendor, DetectSource::DrmDriver))
+}
+
 fn detect_at(
     dev: &Path,
     drm_sysfs: &Path,
@@ -111,9 +146,15 @@ fn vendor_for_configured_render_node(
     if raw.is_empty() || !raw.starts_with("/dev/dri/") {
         return None;
     }
-    let canon = crate::session::settings::canonicalize_render_node(&raw);
-    let node = Path::new(&canon).file_name()?.to_str()?.to_string();
-    let id = std::fs::read_to_string(drm_sysfs.join(&node).join("device/vendor")).ok()?;
+    sysfs_vendor(
+        drm_sysfs,
+        &crate::session::settings::canonicalize_render_node(&raw),
+    )
+}
+
+fn sysfs_vendor(drm_sysfs: &Path, canon: &str) -> Option<GpuVendor> {
+    let node = Path::new(canon).file_name()?;
+    let id = std::fs::read_to_string(drm_sysfs.join(node).join("device/vendor")).ok()?;
     parse_pci_vendor(&id)
 }
 
@@ -191,6 +232,70 @@ mod tests {
             ("renderD129".into(), "0x1002\n".into()),
         ];
         assert_eq!(vendor_from_scan(&nodes), Some(GpuVendor::Amd));
+    }
+
+    /// A `/dev` with NVIDIA's nodes and a sysfs whose `renderD9128` vendor file holds `id`.
+    fn host_with_nvidia(id: Option<&str>) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dev")).unwrap();
+        std::fs::write(root.path().join("dev/nvidiactl"), "").unwrap();
+        let device = root.path().join("sys/renderD9128/device");
+        std::fs::create_dir_all(&device).unwrap();
+        if let Some(id) = id {
+            std::fs::write(device.join("vendor"), id).unwrap();
+        }
+        root
+    }
+
+    const NODE: &str = "/dev/dri/renderD9128";
+
+    fn host_vendor(root: &Path) -> Option<(GpuVendor, DetectSource)> {
+        detect_at(&root.join("dev"), &root.join("sys"), &|k| {
+            (k == "QUASAR_RENDER_NODE").then(|| NODE.to_string())
+        })
+    }
+
+    #[test]
+    fn a_readable_render_node_gives_the_host_detections_answer() {
+        for (id, vendor) in [
+            ("0x1002\n", GpuVendor::Amd),
+            ("0x10de\n", GpuVendor::Nvidia),
+            ("0x8086\n", GpuVendor::Intel),
+        ] {
+            let root = host_with_nvidia(Some(id));
+            let want = Some((vendor, DetectSource::RenderNode));
+            let got = detect_render_node_at(&root.path().join("sys"), NODE, &|_| {
+                panic!("the driver is asked only when sysfs has no answer")
+            });
+            assert_eq!(got, want);
+            assert_eq!(host_vendor(root.path()), want);
+        }
+    }
+
+    // #1534: a mixed host's AMD session must not be taken for NVIDIA.
+    #[test]
+    fn an_unreadable_render_node_is_never_nvidia_by_its_neighbours_nodes() {
+        for id in [None, Some("0x1af4\n")] {
+            let root = host_with_nvidia(id);
+            let sys = root.path().join("sys");
+            let by_driver =
+                |name: Option<&str>| detect_render_node_at(&sys, NODE, &|_| name.map(String::from));
+            assert_eq!(by_driver(None), None);
+            assert_eq!(by_driver(Some("virtio_gpu")), None);
+            assert_eq!(
+                by_driver(Some("amdgpu")),
+                Some((GpuVendor::Amd, DetectSource::DrmDriver))
+            );
+            assert_eq!(
+                by_driver(Some("nvidia-drm")),
+                Some((GpuVendor::Nvidia, DetectSource::DrmDriver))
+            );
+            // The host-wide detection (encoder default, app GPU policy) is as it was.
+            assert_eq!(
+                host_vendor(root.path()),
+                Some((GpuVendor::Nvidia, DetectSource::NvidiaDev))
+            );
+        }
     }
 
     #[test]
