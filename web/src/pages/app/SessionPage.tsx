@@ -1619,7 +1619,8 @@ function SessionPageBody() {
                     <Button variant="primary" onClick={() => navigate("/app")}>
                       Back to library
                     </Button>
-                  ) : recovery.phase === "signaling-lost" ? null : (
+                  ) : recovery.phase === "signaling-lost" || !loaderInert ? null : (
+                    // Not under the loader, which has its own exit: Tab would still reach it.
                     <Button variant="ghost" onClick={() => runtimeRef.current?.cancelRecovery()}>
                       Cancel
                     </Button>

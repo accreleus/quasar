@@ -944,6 +944,7 @@ describe("transport commands", () => {
     expect(h.capture.release).toHaveBeenCalledTimes(1);
     h.runtime.syncKeyboardLock();
     expect(h.capture.syncKeyboardLock).toHaveBeenCalledTimes(1);
+    h.transport.fireRecovery("degraded");
     h.runtime.cancelRecovery();
     expect(h.transport.cancelCalls).toBe(1);
   });

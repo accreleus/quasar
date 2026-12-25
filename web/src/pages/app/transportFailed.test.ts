@@ -725,6 +725,70 @@ describe("the user cancels the recovery (#1853)", () => {
   });
 });
 
+describe("a Cancel that lands too late (#1853)", () => {
+  /** Clicks, and expects the runtime to publish nothing. */
+  const ignored = (page: ReturnType<typeof startPage>) => {
+    const before = page.runtime().getSnapshot();
+    page.runtime().cancelRecovery();
+    expect(page.runtime().getSnapshot()).toBe(before);
+  };
+
+  it("after media is back: the stream is left alone", async () => {
+    const { page, video } = await live();
+    video.lose();
+    await tick();
+    video.up();
+    video.stream();
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("recovered");
+    ignored(page);
+    await tick(2 * E);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("connected");
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(Ws.all).toHaveLength(1);
+  });
+
+  it("after a DTLS failure: its line stays", async () => {
+    const { page, video } = await live();
+    video.conn("failed");
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", failureKind: "dtls" });
+    ignored(page);
+  });
+
+  it("after E: the failure's line stays", async () => {
+    const { page } = await failing(E);
+    expect(page.runtime().getSnapshot().recovery?.message).toContain("Reconnect failed");
+    ignored(page);
+  });
+
+  it("a second click publishes nothing", async () => {
+    const { page, video } = await live();
+    video.lose();
+    await tick();
+    page.runtime().cancelRecovery();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "Recovery cancelled" });
+    ignored(page);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, (ws: Ws) => void]>([
+    ["the host's bye", (ws) => ws.get({ type: "bye" })],
+    ["a mint refused 409", (ws) => ws.end(1006)],
+  ])("while the page reads why the session ended, after %s: shows the end at once", async (_, end) => {
+    const { page, ws, video } = await live();
+    page.refuseMint();
+    video.lose();
+    await tick();
+    page.seen.poll.mockReturnValue(new Promise<void>(() => {}));
+    end(ws);
+    await tick();
+    expect(page.episode.finished).toBe(true);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("reconnecting");
+    page.runtime().cancelRecovery();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+});
+
 describe("`failed` is shown only once nothing more is tried (#1853)", () => {
   it("a rebuild whose mints fail reads as reconnecting until E, then as failed", async () => {
     const { page, ws } = await live();

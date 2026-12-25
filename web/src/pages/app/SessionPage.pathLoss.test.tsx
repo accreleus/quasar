@@ -226,6 +226,14 @@ describe("SessionPage — a launch that has had no offer", () => {
     return page;
   }
 
+  it("offers no Cancel under the loader (#1853)", async () => {
+    await launching();
+    await advance(6_000);
+    expect(document.querySelector(".sl-root")).not.toBeNull();
+    expect(screen.getByText("Recovering connection")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
   it("keeps attaching past the recovery limit while the session is starting", async () => {
     await launching();
     await advance(200_000);

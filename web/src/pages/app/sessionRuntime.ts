@@ -1148,7 +1148,14 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     setVirtualPad: (p) => captureSetVirtualPad?.(p),
     isCaptured: () => captured,
 
-    cancelRecovery: () => transport?.cancelRecovery(),
+    cancelRecovery() {
+      // A click can land after the recovery it was meant for: only a running one is cancelled.
+      const phase = snapshot.recovery?.phase;
+      if (phase !== "degraded" && phase !== "reconnecting") return;
+      // The host ended the session and the page is still reading why: nothing is left to cancel.
+      if (episode.finished) set({ recovery: SESSION_ENDED });
+      else transport?.cancelRecovery();
+    },
     hasMicSlot: () => transport?.hasMicSlot() ?? false,
     attachMicTrack: (track) => transport?.attachMicTrack(track) ?? Promise.resolve(),
     detachMicTrack: () => transport?.detachMicTrack() ?? Promise.resolve(),
