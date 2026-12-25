@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 )
@@ -154,5 +155,106 @@ func TestDeriveAppLaunchStateAndNeedsUser(t *testing.T) {
 	}
 	if appLaunchState(strptr("other")) != nil {
 		t.Error("app_launch_state has no other")
+	}
+}
+
+// budgets.assign_timeout_s (control-api.md §Session lifecycle fields): the sum of
+// the waits the coordinator runs, only while assigned and only once it began them.
+func TestDeriveAssignTimeout(t *testing.T) {
+	c := &Coordinator{startToRunningTimeout: defaultStartToRunningTimeout}
+	began := lifecycleLocal{AssignTimeout: c.assignTimeout()}
+	want := int((assignAckTimeout + startAckTimeout + defaultStartToRunningTimeout) / time.Second)
+	if got := deriveLifecycle(Session{State: StateAssigned}, began).Budgets.AssignTimeoutS; got == nil || *got != want {
+		t.Fatalf("assigned, waits begun: %v, want %d", intOrNil(got), want)
+	}
+	if got := deriveLifecycle(Session{State: StateAssigned}, lifecycleLocal{}).Budgets.AssignTimeoutS; got != nil {
+		t.Fatalf("assigned, no waits begun (image preparation, a restart): %d, want null", *got)
+	}
+	for _, st := range []State{StatePending, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
+		if got := deriveLifecycle(Session{State: st}, began).Budgets.AssignTimeoutS; got != nil {
+			t.Errorf("%s: %d, want null", st, *got)
+		}
+	}
+	c.startToRunningTimeout = 1500 * time.Millisecond
+	if got := deriveLifecycle(Session{State: StateAssigned}, lifecycleLocal{AssignTimeout: c.assignTimeout()}).Budgets.AssignTimeoutS; got == nil || *got != 22 {
+		t.Fatalf("21.5 s of waits served as %v, want 22: never shorter than the waits", intOrNil(got))
+	}
+}
+
+// Amendment 118 adds one key at the end of budgets; the bytes before it are what
+// a client from before it already read.
+func TestBudgetsBytesBeforeAssignTimeoutUnchanged(t *testing.T) {
+	b, err := json.Marshal(toSessionResp(Session{State: StateRunning}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(b, &m)
+	const want = `{"start_timeout_s":90,"swap_ready_timeout_s":120,"app_boot_timeout_s":null,"reveal_cap_s":null,"assign_timeout_s":null}`
+	if string(m["budgets"]) != want {
+		t.Fatalf("budgets = %s\nwant      %s", m["budgets"], want)
+	}
+}
+
+func intOrNil(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// Every served budget is an integer of at least 1 or null (openapi.yaml
+// SessionBudgets), whatever its source holds: a strict client fails its whole
+// session decode on 0, a negative or a fraction.
+func TestBudgetsServeAnIntegerOfAtLeastOneOrNull(t *testing.T) {
+	host := "h"
+	snapshot := func(fields string) json.RawMessage {
+		return json.RawMessage(`{"session_id":"s","revealed":false,"conn":"c1",` + fields + `}`)
+	}
+	sources := []struct {
+		name     string
+		local    lifecycleLocal
+		snapshot json.RawMessage
+	}{
+		{"zero", lifecycleLocal{}, snapshot(`"app_boot_timeout_s":0,"reveal_cap_s":0`)},
+		{"negative", lifecycleLocal{StartTimeout: -5 * time.Second, AssignTimeout: -5 * time.Second},
+			snapshot(`"app_boot_timeout_s":-3,"reveal_cap_s":-1`)},
+		{"under a second", lifecycleLocal{StartTimeout: 500 * time.Millisecond, AssignTimeout: 500 * time.Millisecond},
+			snapshot(`"app_boot_timeout_s":0.5,"reveal_cap_s":0.5`)},
+		{"a string", lifecycleLocal{}, snapshot(`"app_boot_timeout_s":"300","reveal_cap_s":"90"`)},
+	}
+	for _, src := range sources {
+		for _, st := range []State{StateAssigned, StateStarting, StateRunning, StateFailed} {
+			src.local.AgentConn = "c1"
+			s := Session{State: st, HostID: &host, AgentLifecycle: src.snapshot}
+			b, err := json.Marshal(deriveLifecycle(s, src.local).Budgets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var served map[string]*json.Number
+			if err := json.Unmarshal(b, &served); err != nil {
+				t.Fatalf("%s, %s: %s: %v", src.name, st, b, err)
+			}
+			if len(served) != 5 {
+				t.Fatalf("%s, %s: %d budget fields in %s, want 5", src.name, st, len(served), b)
+			}
+			for field, v := range served {
+				if v == nil {
+					if field == "start_timeout_s" || field == "swap_ready_timeout_s" {
+						t.Errorf("%s, %s: %s is null, and the contract has no null for it", src.name, st, field)
+					}
+					continue
+				}
+				if n, err := v.Int64(); err != nil || n < 1 {
+					t.Errorf("%s, %s: %s = %s, want an integer of at least 1 or null", src.name, st, field, v)
+				}
+			}
+		}
+	}
+	// The agent's real budgets still pass through.
+	s := Session{State: StateRunning, HostID: &host, AgentLifecycle: snapshot(`"app_boot_timeout_s":300,"reveal_cap_s":90`)}
+	got := deriveLifecycle(s, lifecycleLocal{AgentConn: "c1"}).Budgets
+	if intOrNil(got.AppBootTimeoutS) != 300 || intOrNil(got.RevealCapS) != 90 {
+		t.Fatalf("real budgets: app_boot %v, reveal_cap %v; want 300 and 90", intOrNil(got.AppBootTimeoutS), intOrNil(got.RevealCapS))
 	}
 }
