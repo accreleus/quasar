@@ -108,6 +108,15 @@ describe("actionSentence", () => {
     expect(actionVerb("compat_tool.sessions_stopped")).toBe("recorded the sessions stopped by the removal of");
   });
 
+  it("names a library drive's retirement and release apart", () => {
+    const row = (action: string) =>
+      item({ action, target_type: "library_drive", target_id: "d-1", names: { "d-1": "Games HDD" } });
+    expect(actionSentence(row("library_drive.delete"))).toBe("salty2011 retired library drive Games HDD");
+    expect(actionSentence(row("library_drive.release"))).toBe(
+      "salty2011 released the directory of library drive Games HDD",
+    );
+  });
+
   it("omits the noun where the verb already names the object", () => {
     const tombstoned = item({
       action: "storage.home.tombstone",
