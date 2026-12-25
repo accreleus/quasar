@@ -101,7 +101,10 @@ function world({ wins = windows(50), session = {}, failScreenshotAt = null, webt
   });
   // The DevTools session: an event is delivered to the page's listeners as a trusted one, as the browser would.
   const deliver = (type, e) => (w.listeners[type] ?? []).forEach((fn) => fn({ isTrusted: true, ...e }));
+  w.cdpOn = {};
+  w.net = (method, e) => (w.cdpOn[method] ?? []).forEach((fn) => fn(e));
   const cdp = {
+    on: (method, fn) => { (w.cdpOn[method] ??= []).push(fn); },
     send: async (method, p) => {
       w.cdp.push([method, p]);
       if (method === "Input.dispatchKeyEvent") {
@@ -1834,8 +1837,9 @@ test("transport-fallback mid: key held, fault applied, fallback seen, a video fr
   assert.match(c.fallback_event.observed, /^stream_lost \(the session row\)$/);
   assert.equal(c.frame_after_fallback.pass, true);
   assert.equal(c.continues_on_webrtc.pass, true);
+  // The fake reported no network event: nothing is made up.
   assert.equal(c.webtransport_closed_first.pass, null);
-  assert.match(c.webtransport_closed_first.expected, /no source today/);
+  assert.match(c.webtransport_closed_first.expected, /reported no WebTransport/);
   assert.equal(c.held_key_released.pass, null);
   assert.match(c.held_key_released.expected, /host half/);
   for (const k of ["webtransport_closed_first", "held_key_released"]) assert.equal(c[k].observed, null);
@@ -1859,6 +1863,34 @@ test("transport-fallback connect: the fault is on before the launch, no key is h
   assert.ok(ev.indexOf("fault-applied") < ev.indexOf("play-clicked"), "applied before the launch");
   // No session id is known to the hook before the launch.
   assert.match(logOf(hooksDir)[0], /^apply 01-transport-fallback  webtransport$/);
+});
+
+test("#1343: webtransport_closed_first is judged from the browser's own report of closes and the signaling socket", async () => {
+  const opened = (w, id) => w.net("Network.webTransportCreated", { transportId: id });
+  const closed = (w, id) => w.net("Network.webTransportClosed", { transportId: id });
+  const signaling = (w) => w.net("Network.webSocketCreated", { url: "wss://cp.example.test/v1/signal?token=single-use-signal" });
+  const judged = async (when, after) => {
+    const { w, hooksDir } = fallbackWorld({ onPlay: (x) => opened(x, "a") });
+    w.onFault = after;
+    const r = await runReal(w, FALLBACK(when, { hold_s: 10 }), { hooksDir });
+    const file = read(r.dir, `${r.id()}/fallback.json`);
+    assert.doesNotMatch(file, /single-use-signal/);
+    return { c: r.by().webtransport_closed_first, order: JSON.parse(file).transport_order, cdp: w.cdp };
+  };
+  // Close first, with the one media reconnect before it: both transports are closed before signaling.
+  const ok = await judged("mid", (w) => { closed(w, "a"); opened(w, "b"); closed(w, "b"); signaling(w); });
+  assert.equal(ok.c.pass, true, JSON.stringify(ok.c));
+  assert.deepEqual(ok.order, ["open", "closed", "open", "closed", "signaling"]);
+  assert.ok(ok.cdp.some(([m]) => m === "Network.enable"));
+  assert.equal((await judged("connect", (w) => { closed(w, "a"); signaling(w); })).c.pass, true);
+  // Signaling first, never closed, or a transport opened after signaling: each fails.
+  for (const after of [(w) => { signaling(w); closed(w, "a"); }, (w) => signaling(w), (w) => { closed(w, "a"); signaling(w); opened(w, "b"); }]) {
+    assert.equal((await judged("mid", after)).c.pass, false, String(after));
+  }
+  // No signaling socket (another socket is not it): not judged.
+  const none = await judged("mid", (w) => { closed(w, "a"); w.net("Network.webSocketCreated", { url: "wss://cp.example.test/v1/events" }); });
+  assert.equal(none.c.pass, null);
+  assert.match(none.c.expected, /no signaling socket/);
 });
 
 test("transport-fallback: a fault that changes nothing fails fallback_event, frame_after_fallback and continues_on_webrtc", async () => {

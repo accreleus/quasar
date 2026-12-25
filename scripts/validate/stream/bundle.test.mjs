@@ -230,6 +230,22 @@ test("a browser version, a documentation address and a container's home are not 
   assert.deepEqual(validateBundle(dir), []);
 });
 
+test("#1343: a redaction marker is exempt only alone; punctuation and then a value still counts", () => {
+  for (const s of ["password=<credential>-hunter2secret", "token=<token>.abcd1234", "secret: <credential>/s3cr3t", "password=<credential>&hunter2secret", "token=<token>&hunter2secret=="]) {
+    const dir = bundle();
+    fs.writeFileSync(path.join(dir, SC, "x.log"), `${s}\n`);
+    assert.match(validateBundle(dir).join("\n"), /x.log: holds a credential/, s);
+    assert.equal(scrub(s).includes("hunter2secret") || scrub(s).includes("abcd1234") || scrub(s).includes("s3cr3t"), false, s);
+  }
+  const dir = bundle();
+  fs.writeFileSync(path.join(dir, SC, "x.log"), "`token=<credential>` (password=<credential>): ?token=<credential>&codec=h264 {\"m\":\"secret=<credential>\\nnext\"}\n| token=<token>|\n");
+  assert.deepEqual(validateBundle(dir), []);
+  // What the recorder writes for an API error that quotes a URL: a JSON body as a string inside a JSON row.
+  const body = JSON.stringify({ message: 'Get "https://<stack>/x?token=<credential>": EOF' });
+  fs.writeFileSync(path.join(dir, SC, "x.log"), `${JSON.stringify({ body })}\n${JSON.stringify({ body: JSON.stringify({ body }) })}\n`);
+  assert.deepEqual(validateBundle(dir), []);
+});
+
 test("authorization requirements and none-words with sentence punctuation are prose", () => {
   const dir = bundle();
   fs.writeFileSync(path.join(dir, "README.md"), "authorization: required\nAuthorization: required.\npassword: none.\nsecret: n/a.\naccessToken=none\nauthtoken=<credential>\nmyApiKey=none\nmonkey=1\nmonkey=abcd1234\nhotkey: ctrl+alt+del\nprimaryKey=abcdef12\n");
