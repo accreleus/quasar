@@ -1444,8 +1444,8 @@ impl Media {
         let Some(config) = st.client.as_ref().and_then(|c| c.pyrowave.clone()) else {
             return;
         };
-        // Never the last reference: the runner's teardown clears the metrics' hooks before
-        // it lets them go, so nothing drops under this lock.
+        // If this is the last reference, its hooks are already cleared, so nothing heavy
+        // drops under this lock.
         if let Some(m) = st.metrics.as_ref().and_then(std::sync::Weak::upgrade) {
             m.record_pyrowave_out();
         }

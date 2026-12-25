@@ -2097,6 +2097,8 @@ impl SessionTransports {
             drop(old);
         }
         // Outside the `if`: a rebuilt runtime arrives with no sender and the old one's flag.
+        // The old tap must be gone before `attach_webtransport` below: its `end()` clears the
+        // flag (`Media::leave_pyrowave`), which a new tap's PyroWave client must never lose.
         self.slot.clear_pyrowave();
         let (Some(to), Some((video, feed))) = (to, &self.wt_source) else {
             return Ok(());
