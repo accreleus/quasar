@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/accreleus/quasar/control-plane/internal/admission"
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 var ErrApprovalSuperseded = errors.New("idle approval no longer matches reviewed policy")
@@ -539,7 +540,8 @@ func (s *Store) CurrentIdleApply(ctx context.Context, hostID string) (IdleApplyA
 // cancel_pending until an authenticated agent journal proves nonacceptance.
 // Liveness is read under that lock, never from a registry snapshot taken before
 // it: a disconnect in between would leave a dead host online (#626).
-func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID string) (IdleApplyAttempt, error) {
+// The call that moves the attempt writes its audit row, by actor ("" for none).
+func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID, actor string) (IdleApplyAttempt, error) {
 	var empty IdleApplyAttempt
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -564,11 +566,14 @@ func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID string) (
 			return empty, err
 		}
 	}
-	if err := tx.QueryRow(ctx, `SELECT state FROM host_config_approvals WHERE host_id=$1::uuid AND id=$2::uuid FOR UPDATE`, hostID, attemptID).Scan(&state); err != nil {
+	var group string
+	if err := tx.QueryRow(ctx, `SELECT state,group_key FROM host_config_approvals WHERE host_id=$1::uuid AND id=$2::uuid FOR UPDATE`, hostID, attemptID).Scan(&state, &group); err != nil {
 		return empty, err
 	}
+	var cancelledTo string
 	switch state {
 	case "approved":
+		cancelledTo = "revoked_unstarted"
 		if _, err := tx.Exec(ctx, `UPDATE host_config_approvals SET state='revoked_unstarted' WHERE host_id=$1::uuid AND id=$2::uuid`, hostID, attemptID); err != nil {
 			return empty, err
 		}
@@ -589,6 +594,7 @@ func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID string) (
 			}
 		}
 	case "offered":
+		cancelledTo = "cancel_pending"
 		if _, err := tx.Exec(ctx, `UPDATE host_config_approvals SET state='cancel_pending' WHERE host_id=$1::uuid AND id=$2::uuid`, hostID, attemptID); err != nil {
 			return empty, err
 		}
@@ -599,14 +605,21 @@ func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID string) (
 	default:
 		return empty, ErrIdleAttemptConflict
 	}
+	if cancelledTo != "" {
+		if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.cancel", "host", hostID,
+			map[string]any{"group": group, "attempt_id": attemptID, "phase": cancelledTo}); err != nil {
+			return empty, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return empty, err
 	}
 	return s.GetIdleApply(ctx, hostID, attemptID)
 }
 
-// ApproveIdleApply rechecks a reviewed candidate before acquiring its hold.
-func (s *Store) ApproveIdleApply(ctx context.Context, hostID, group string, review ApprovalReview) (IdleApplyAttempt, error) {
+// ApproveIdleApply rechecks a reviewed candidate before acquiring its hold. A
+// new grant writes its audit row, by actor ("" for none); a replay writes none.
+func (s *Store) ApproveIdleApply(ctx context.Context, hostID, group string, review ApprovalReview, actor string) (IdleApplyAttempt, error) {
 	var empty IdleApplyAttempt
 	if group == "" || !validPolicyDigest(review.ContentSHA256) || !validPolicyDigest(review.PrerequisitesSHA256) ||
 		review.ApprovalBootIncarnation == "" || review.ApprovalReviewID == "" ||
@@ -744,6 +757,10 @@ func (s *Store) ApproveIdleApply(ctx context.Context, hostID, group string, revi
 		if _, err := tx.Exec(ctx, `UPDATE hosts SET status='draining' WHERE id=$1::uuid`, hostID); err != nil {
 			return empty, err
 		}
+	}
+	if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.approve", "host", hostID,
+		map[string]any{"group": group, "attempt_id": id, "revision": review.ExpectedRevision, "content_sha256": review.ContentSHA256}); err != nil {
+		return empty, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return empty, err

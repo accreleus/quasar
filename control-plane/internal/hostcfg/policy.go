@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 func newPolicyAttemptID() string {
@@ -635,6 +639,18 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET status=`+releasedStatusSQL+` WHERE id=$1::uuid AND status='draining'
 		AND NOT EXISTS(SELECT 1 FROM host_admission_restrictions WHERE host_id=$1::uuid)`, hostID); err != nil {
 		return empty, err
+	}
+	// The settings route saves with requireOwned false and records its own
+	// host.settings.update. Names only: a value never enters the log.
+	if requireOwned {
+		actor := ""
+		if updatedBy != nil {
+			actor = *updatedBy
+		}
+		if err := audit.RecordTx(ctx, tx, actor, "host.policy.update", "host", hostID, map[string]any{
+			"groups": slices.Sorted(maps.Keys(groups)), "keys": slices.Sorted(maps.Keys(changes)), "revision": strconv.FormatInt(next, 10)}); err != nil {
+			return empty, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return empty, err
