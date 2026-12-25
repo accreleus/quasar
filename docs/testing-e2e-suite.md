@@ -691,11 +691,11 @@ are `pass: null`.
 
 | criterion | judged as |
 |---|---|
-| `webtransport_closed_first` | `pass: null`. The page does not expose when its WebTransport session closed, the trace has no event for it, and the agent logs nothing of its own for a lost WebTransport client. Needs a client trace event or bench field for the close time, or an agent log line, in the host half |
+| `webtransport_closed_first` | every WebTransport session the page opened is closed before it makes its signaling socket (`/v1/signal`), and none is opened after, in the order the browser reports them over the DevTools protocol (`Network.webTransportCreated`, `webTransportClosed`, `webSocketCreated`; `fallback.json` `transport_order`). Chrome reports a transport closed inside `close()`, or when its connection is lost, so the blocked path does not delay it. `pass: null` with no first frame, no WebTransport reported or no signaling socket. The agent's log cannot show this: the fault stops the page's close from reaching the host |
 | `continues_on_webrtc` | after the fallback the session is not `stopped`/`failed`, and the `<video>` (the WebRTC path; WebTransport draws on a canvas) decodes frames across a 5 s tail |
 | `fallback_event` | the session row's `transport_fallback_reason` (the control plane writes it from the `transport.fallback` event), or that event as the page itself posts it to the stack, has a reason matching `^[a-z0-9_]{1,64}$`; `observed` says which source |
 | `frame_after_fallback` | the `<video>` decoded a frame after the fault went on (it had none before it); `observed` is the seconds from the fault and, in `mid`, how long no frame advanced (see below) |
-| `held_key_released` | `pass: null`. A key held across the fallback (`key-held`, then `key-released` by the runner at the end) is the test; the client cannot see the host's key state. Needs the host half (an agent input log) or the reference app logging individual keys. In `connect` nothing is held: no input is captured before the first picture |
+| `held_key_released` | `pass: null`. A key held across the fallback (`key-held`, then `key-released` by the runner at the end) is the test; the client cannot see the host's key state. Needs the reference app logging each key's down and up, read by the host half. In `connect` nothing is held: no input is captured before the first picture |
 
 `fallback.json` also records why the wait ended (`wait_ended_by`: `fallback_and_frame_seen`,
 `hold_elapsed` or `session_ended`; the same in the timeline step `wait-ended`) with the seconds
@@ -731,7 +731,7 @@ motion and motion that cancels are different bundles.
 | criterion | judged as |
 |---|---|
 | `pointer_lock_taken` | `document.pointerLockElement` is the stream surface after the click on the "Click to play" layer, or on the HUD's "Capture input" button when no layer appeared within the wait and no lock was held (cause unknown); `pass: null` when no first frame was seen (the sequence was not sent) |
-| `keys_match`, `buttons_match`, `motion_sum_matches` | `pass: null`. The reference app does not log individual keys, buttons or motion (its echo is one bit) and the runner cannot see the page's input channel. Needs the app's own input log on the host. `motion_sum_matches`'s `expected` also says how many `mousemove` events the page received, their sum, and the sum sent |
+| `keys_match`, `buttons_match`, `motion_sum_matches` | `pass: null`. The reference app does not log individual keys, buttons or motion (its echo is one bit) and the runner cannot see the page's input channel. Needs the app's own input log on the host: one line per key and mouse button down and up (by name), per wheel step and per relative motion (`dx`, `dy`), each with the host's time, readable per session by the host half. `motion_sum_matches`'s `expected` also says how many `mousemove` events the page received, their sum, and the sum sent |
 | `nothing_held_at_end` | every key and button the page was sent down was also sent up, as the page received them. The product's own held-key set is not exposed, so a key the page failed to release on the host is not seen here |
 | `input_to_photon_ms` | `pass: null` (no limit is calibrated); `expected` carries the count, median and max of the samples from eight `__qBench.pressKey` rounds. A sample that is not a finite number is not counted; none at all says the marker echoed no key |
 

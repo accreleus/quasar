@@ -33,10 +33,11 @@ export const SECRETS = [
   // A token has a digit in it; "Bearer authentication." in prose has none.
   [/\bBearer\s+(?=[\w.~+/-]*\d)[\w.~+/-]{8,}/i, "a bearer token"],
   // A value that says there is none ("password": null, secret: none, token=[REDACTED], password: none.) is not one.
-  // Nor is one of the markers a redaction leaves, alone (token=<credential>); anything else in angle brackets is a value.
+  // Nor is one of the markers a redaction leaves, alone (token=<credential>, then at most punctuation, a next URL parameter or a JSON escape):
+  // a value glued to a marker counts, and anything else in angle brackets is a value.
   // Bare "authorization: required" is prose. Assignments, quoted values and longer tokens still count.
   // Glued names (accessToken=, authtoken=, clientSecret=, userPassword=, setCookie=, myApiKey=) match too; authorization still requires no leading letter so prose exemptions stay exact.
-  [/(?:(?<![A-Za-z])(?!(?<![\w-])authorization:[ \t]+required[.;!?]?[ \t]*(?=[\r\n"']|$))authorization|(?:cookie|password|passwd|secret|token|api[_-]?key))["']?\s*[=:]\s*["']?(?!<(?:credential|token|address|stack|user)>(?!\w))(?!\[?(?:null|none|n\/?a|redacted|omitted|unknown|true|false|bearer)\]?(?=[.;!?]?(?:[\s"',}]|$)))[^\s"',}]{4,}/i, "a credential"],
+  [/(?:(?<![A-Za-z])(?!(?<![\w-])authorization:[ \t]+required[.;!?]?[ \t]*(?=[\r\n"']|$))authorization|(?:cookie|password|passwd|secret|token|api[_-]?key))["']?\s*[=:]\s*["']?(?!<(?:credential|token|address|stack|user)>(?=[.;:!?)\]>`*|]*(?:[\s"',}]|&[\w.-]+=(?!=)|\\+[nrt"]|$)))(?!\[?(?:null|none|n\/?a|redacted|omitted|unknown|true|false|bearer)\]?(?=[.;!?]?(?:[\s"',}]|$)))[^\s"',}]{4,}/i, "a credential"],
 ];
 
 /**
