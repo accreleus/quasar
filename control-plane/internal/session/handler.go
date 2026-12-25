@@ -113,9 +113,6 @@ func (h *Handler) recordActivity(ctx context.Context, actor, action, targetType,
 // Register wires the session routes onto mux. All require authentication.
 func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http.Handler, requireAdmin ...func(http.Handler) http.Handler) {
 	var launch http.Handler = http.HandlerFunc(h.handleLaunch)
-	if h.mediaGate != nil {
-		launch = h.mediaGate(launch)
-	}
 	mux.Handle("POST /v1/sessions", requireAuth(launch))
 	mux.Handle("GET /v1/sessions", requireAuth(http.HandlerFunc(h.handleList)))
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
