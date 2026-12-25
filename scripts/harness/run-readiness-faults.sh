@@ -981,6 +981,17 @@ remove_planted_udev() {
 runtime_entries() { sudo find "$AGENT_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null; }
 has_entry() { local nl=$'\n'; case "$nl$1$nl" in *"$nl$2$nl"*) return 0 ;; esac; return 1; } # $1 listing $2 name
 
+# Set while row 10 has the agent killed and not yet back. Teardown then deletes
+# the agent's owner token, so nothing could ever retire that session's containers.
+ROW10_KILLED_SID=""
+remove_row10_containers() { # $1 session id; anything but a UUID removes nothing
+  local uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' name
+  [[ "$1" =~ $uuid ]] || return 0
+  docker ps -a --format '{{.Names}}' 2>/dev/null \
+    | grep -xE "quasar-sess-$1(-g[0-9]+)?|quasar-pulse-$1" \
+    | while IFS= read -r name; do docker rm -f -v "$name" >/dev/null 2>&1 || true; done || true
+}
+
 # ── Cleanup (idempotent; verified by scenario 9) ────────────────────────────
 # Order: stop sessions and wait stopped -> stop every agent/scripted
 # host/nested agent -> delete every $RID-* host row via the API (asserting
@@ -1018,6 +1029,7 @@ cleanup() {
   if [ "$STACK_UP" = "1" ]; then
     compose_cmd stop quasar-node-agent >/dev/null 2>&1 || true
   fi
+  remove_row10_containers "$ROW10_KILLED_SID" # set only if row 10 was cut off
 
   if [ -n "${ADMIN_TOK:-}" ]; then
     delete_all_rid_hosts
@@ -2439,15 +2451,18 @@ scenario_10() {
   fi
 
   t0=$(now_epoch)
+  ROW10_KILLED_SID="$sid"
   if ! docker kill -s KILL "$cid" >/dev/null 2>&1; then
+    ROW10_KILLED_SID=""
     unperformed "10: could not SIGKILL the agent"
     remove_planted_udev; stop_and_wait "$sid"; return
   fi
   start_real_agent # returns once the new process has sent a capacity report
   if [ "$RECREATED_AT" -lt "$t0" ]; then
     fail "10: the killed agent did not come back with a capacity report"
-    remove_planted_udev; return
+    remove_row10_containers "$sid"; remove_planted_udev; return
   fi
+  ROW10_KILLED_SID="" # its boot retired the session; row 9 judges what is left
 
   if entries=$(runtime_entries); then
     for name in "udev-$sid" "udev-$sid.owner"; do

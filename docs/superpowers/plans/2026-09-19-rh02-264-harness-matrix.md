@@ -103,6 +103,14 @@ Both `fedora:43` + `sleep`, `default_vram_mb` 256.
 | 9 | Ownership cleanup | after teardown | every `<RID>-*` host row deleted through `DELETE /v1/hosts/{id}` (`204`) with its agent stopped first; zero containers, volumes, networks with the owner label; no volume at all that was not there at preflight (an anonymous volume carries no label); zero `quasar-sess-*` / `quasar-pulse-*` / `quasar-probe-*` containers; `/var/lib/<RID>` gone; and no entry under the agent's fixed `/run/quasar-agent` runtime path that was not there at a root-read preflight snapshot, after removing entries this run can attribute to itself (any new entry when the harness's stack was the engine's only Quasar stack; under `--allow-cohabit`, only `udev-<session id>` entries whose session id is one this run created) — `unperformed`, never a pass, if the path could not be read at preflight or at teardown | — | — |
 | 10 | Killed agent's udev export (#286, #293); runs before 8 | launch `app-nohome` to `running` (its `udev-<sid>` and `.owner` must exist, else `unperformed`); plant `udev-<RID>-planted-markerless` and `udev-<RID>-planted-foreign` with another owner's marker; `SIGKILL` the agent container | — | start the agent, wait for its first capacity report | `udev-<sid>` and `udev-<sid>.owner` gone; the agent logged `udev-export-retired` with `removed=1` since the kill; both planted entries still there (the harness then removes exactly those) |
 
+Row 10 alone, on the AMD test host (`REF` is an image reference):
+
+```
+scripts/harness/run-readiness-faults.sh --control-image=REF --agent-image=REF --role=gpu-test-amd --only=10
+```
+
+Stop that host's own Quasar agent first: preflight finds other stacks only by compose project label.
+
 ## Baseline proof
 
 Against images built from `b134085` the control plane has no gate: no `readiness_gate` on the

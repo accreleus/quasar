@@ -4508,13 +4508,17 @@ fi
 
 # Row 10 (#293) run offline: its own functions, extracted, against a temp runtime
 # dir with a stub engine and agent. The `leftover` and `by-name` modes are the
-# point: a row that cannot read fail proves nothing.
-rf10_run() { # $1 reclaim|leftover|by-name -> the row's result lines, then the runtime dir
+# point: a row that cannot read fail proves nothing. `agent-gone` and `odd-sid`
+# cover which containers the row removes when the killed agent stays dead.
+rf10_sid=11111111-1111-1111-1111-111111111111
+rf10_other=22222222-2222-2222-2222-222222222222
+rf10_run() { # $1 reclaim|leftover|by-name|agent-gone|odd-sid -> results, runtime dir, removals
   local dir="$WORK/rf10-$1"
   mkdir -p "$dir"
   bash -c '
     set -euo pipefail
-    AGENT_RUNTIME_DIR=$1 MODE=$2 RID=rh02h-selftest
+    AGENT_RUNTIME_DIR=$1 MODE=$2 RID=rh02h-selftest SID=$4 OTHER=$5
+    [ "$MODE" = odd-sid ] && SID=sid1
     APP_NOHOME_ID=app ADMIN_TOK=tok LAST_SESSION_DIAG="" RECREATED_AT=0
     CREATED_SESSION_IDS=()
     only_run() { return 0; }
@@ -4523,26 +4527,34 @@ rf10_run() { # $1 reclaim|leftover|by-name -> the row's result lines, then the r
     now_epoch() { echo 100; }
     launch_app() { printf "201\t{}\n"; }
     launch_diag() { :; }
-    json_get() { cat >/dev/null; echo sid1; }
-    wait_session_state() { mkdir "$AGENT_RUNTIME_DIR/udev-sid1"; : >"$AGENT_RUNTIME_DIR/udev-sid1.owner"; }
+    json_get() { cat >/dev/null; echo "$SID"; }
+    wait_session_state() { mkdir "$AGENT_RUNTIME_DIR/udev-$SID"; : >"$AGENT_RUNTIME_DIR/udev-$SID.owner"; }
     stop_and_wait() { :; }
     compose_cmd() { echo cid1; }
     docker() {
-      [ "$1" = logs ] || return 0
-      local n=1; [ "$MODE" = leftover ] && n=0
-      echo "INFO boot: token=\"udev-export-retired\" removed=$n unattributable=2 errors=0"
+      case "$1" in
+        ps) printf "quasar-%s\n" "sess-$SID-g1" "pulse-$SID" "sess-$OTHER-g1" "pulse-$OTHER" "sess-$SID-other" ;;
+        rm) echo "rm ${!#}" >>"$AGENT_RUNTIME_DIR.rm" ;;
+        logs)
+          local n=1; [ "$MODE" = leftover ] && n=0
+          echo "INFO boot: token=\"udev-export-retired\" removed=$n unattributable=2 errors=0" ;;
+      esac
     }
     start_real_agent() {
+      case "$MODE" in agent-gone | odd-sid) return 0 ;; esac
       RECREATED_AT=101
       [ "$MODE" = leftover ] && return 0
-      rm "$AGENT_RUNTIME_DIR/udev-sid1.owner"; rmdir "$AGENT_RUNTIME_DIR/udev-sid1"
+      rm "$AGENT_RUNTIME_DIR/udev-$SID.owner"; rmdir "$AGENT_RUNTIME_DIR/udev-$SID"
       [ "$MODE" = by-name ] && rm -r "$AGENT_RUNTIME_DIR"/udev-*
       return 0
     }
     eval "$3"
     scenario_10
     ls -A "$AGENT_RUNTIME_DIR"
-  ' _ "$dir" "$1" "$(sed -n -e '/^planted_udev() {/,/^has_entry() /p' -e '/^scenario_10() {/,/^}/p' "$RF_HARNESS")" 2>&1
+    [ ! -f "$AGENT_RUNTIME_DIR.rm" ] || cat "$AGENT_RUNTIME_DIR.rm"
+    [ -z "$ROW10_KILLED_SID" ] || echo "still-killed $ROW10_KILLED_SID"
+  ' _ "$dir" "$1" "$(sed -n -e '/^planted_udev() {/,/^has_entry() /p' -e '/^ROW10_KILLED_SID=/,/^}/p' \
+    -e '/^scenario_10() {/,/^}/p' "$RF_HARNESS")" "$rf10_sid" "$rf10_other" 2>&1
 }
 if ! find "$WORK" -maxdepth 0 -printf '' 2>/dev/null; then
   warn "readiness-faults:row10" "no GNU find — SKIPPED"
@@ -4554,7 +4566,7 @@ else
     fail "readiness-faults:row10-reclaimed" "$rf10"
   fi
   rf10="$(rf10_run leftover)"
-  if grep -q '^fail 10: udev-sid1 is still there' <<<"$rf10" && grep -q '^fail 10: udev-sid1.owner is still there' <<<"$rf10" \
+  if grep -q "^fail 10: udev-$rf10_sid is still there" <<<"$rf10" && grep -q "^fail 10: udev-$rf10_sid.owner is still there" <<<"$rf10" \
     && grep -q '^fail 10: no udev-export-retired line' <<<"$rf10" && ! grep -q 'planted' <<<"$(grep -v '^pass ' <<<"$rf10")"; then
     pass "readiness-faults:row10-leftover-fails" "a left-behind export reads fail; only the planted entries are removed"
   else
@@ -4565,6 +4577,20 @@ else
     pass "readiness-faults:row10-by-name-fails" "a reclaim that ignores ownership reads fail"
   else
     fail "readiness-faults:row10-by-name-fails" "$rf10"
+  fi
+  rf10="$(rf10_run agent-gone)"
+  if [ "$(grep '^rm ' <<<"$rf10")" = "rm quasar-sess-$rf10_sid-g1"$'\n'"rm quasar-pulse-$rf10_sid" ] \
+    && grep -q '^fail 10: the killed agent did not come back' <<<"$rf10" && grep -qx "still-killed $rf10_sid" <<<"$rf10" \
+    && sed -n '/^cleanup() {/,/^}/p' "$RF_HARNESS" | grep -F 'remove_row10_containers "$ROW10_KILLED_SID"' >/dev/null; then
+    pass "readiness-faults:row10-agent-gone" "exactly this session's two containers are removed, and teardown tries again"
+  else
+    fail "readiness-faults:row10-agent-gone" "$rf10"
+  fi
+  rf10="$(rf10_run odd-sid)"
+  if grep -q '^fail 10: the killed agent did not come back' <<<"$rf10" && ! grep -q '^rm ' <<<"$rf10"; then
+    pass "readiness-faults:row10-odd-sid" "a session id that is not a UUID removes nothing"
+  else
+    fail "readiness-faults:row10-odd-sid" "$rf10"
   fi
 fi
 
