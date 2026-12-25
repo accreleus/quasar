@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -56,6 +57,7 @@ const (
 	browserWriteTimeout = 10 * time.Second
 	browserReadTimeout  = 120 * time.Second
 	browserPingPeriod   = 30 * time.Second
+	closeLinger         = time.Second
 	// Must be >= agentws relayBufMax so Register can drain every pre-browser
 	// signaling frame without its nonblocking send dropping the tail.
 	relayBufSize            = 256
@@ -207,10 +209,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.failures.Release(clientIP)
 		return
 	}
-	defer conn.Close()
+	defer closeAfterPeer(conn)
 	conn.SetReadLimit(browserReadLimit)
 	// Long-lived WS connections outlive the HTTP request context.
 	h.handle(context.Background(), conn, token, clientIP)
+}
+
+// closeAfterPeer closes conn without losing the close frame just written. A TCP
+// socket closed with unread data answers with a reset, and some systems then
+// drop what the client had received but not read: the browser reports 1006, a
+// network fault it retries, instead of the code that told it to stop (#1879).
+// So stop sending, read what is still coming, and close when the client has
+// closed or closeLinger is over.
+func closeAfterPeer(conn *websocket.Conn) {
+	defer conn.Close()
+	tcp, ok := conn.NetConn().(*net.TCPConn)
+	if !ok || tcp.CloseWrite() != nil {
+		return
+	}
+	// A timer, not a read deadline: the reader goroutine's pong handler may still move the deadline.
+	timer := time.AfterFunc(closeLinger, func() { _ = conn.Close() })
+	defer timer.Stop()
+	_, _ = io.Copy(io.Discard, tcp)
 }
 
 // originAllowed is pure ENFORCEMENT: it asks the shared resolver and acts on
