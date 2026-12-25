@@ -59,7 +59,13 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Lets the request finish after the page is gone. */
   keepalive?: boolean;
+  /** Limit on the whole request, body included. Past it the request is aborted and rejects
+   *  with a `TypeError`, as a lost network does; a caller's own abort keeps its `AbortError`. */
+  timeoutMs?: number;
 }
+
+/** The control plane cannot finish an answer later than this either: httpx.WriteTimeout. */
+export const REQUEST_TIMEOUT_MS = 10_000;
 
 async function parseError(res: Response): Promise<ApiError> {
   let code = "internal";
@@ -101,6 +107,31 @@ async function parseError(res: Response): Promise<ApiError> {
  * already accepted.
  */
 export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const { signal, timeoutMs } = opts;
+  if (timeoutMs === undefined) return request<T>(path, opts);
+
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) onCallerAbort();
+  signal?.addEventListener("abort", onCallerAbort, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = !controller.signal.aborted;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await request<T>(path, { ...opts, signal: controller.signal });
+  } catch (err) {
+    // An ApiError's status had arrived; only the rest of its body is missing.
+    if (!timedOut || err instanceof ApiError) throw err;
+    throw new TypeError(`no answer within ${timeoutMs} ms`, { cause: err });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+
+async function request<T>(path: string, opts: RequestOptions): Promise<T> {
   const headers: Record<string, string> = {};
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
