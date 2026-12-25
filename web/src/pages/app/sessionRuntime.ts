@@ -1153,10 +1153,10 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     isCaptured: () => captured,
 
     cancelRecovery: () => transport?.cancelRecovery(),
-    noteSessionEnded,
     hasMicSlot: () => transport?.hasMicSlot() ?? false,
     attachMicTrack: (track) => transport?.attachMicTrack(track) ?? Promise.resolve(),
     detachMicTrack: () => transport?.detachMicTrack() ?? Promise.resolve(),
+    noteSessionEnded,
 
     registerTelemetry(fn) {
       telemetrySubs.add(fn);
