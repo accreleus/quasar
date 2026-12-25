@@ -233,11 +233,7 @@ func TestStartAssignClockBumpsOnceAndIsForgotten(t *testing.T) {
 		must(t, err)
 		return sess.Revision
 	}
-	began := func() bool {
-		l.coord.life.stateMu.RLock()
-		defer l.coord.life.stateMu.RUnlock()
-		return l.coord.life.assigning[l.sessionID]
-	}
+	began := func() bool { return assignClockBegan(l.coord, l.sessionID) }
 	before := revision()
 	l.coord.startAssignClock(l.sessionID)
 	l.coord.startAssignClock(l.sessionID)
@@ -248,4 +244,10 @@ func TestStartAssignClockBumpsOnceAndIsForgotten(t *testing.T) {
 	if began() {
 		t.Fatal("entry kept after the session's terminal cleanup")
 	}
+}
+
+func assignClockBegan(c *Coordinator, sessionID string) bool {
+	c.life.stateMu.RLock()
+	defer c.life.stateMu.RUnlock()
+	return c.life.assigning[sessionID]
 }

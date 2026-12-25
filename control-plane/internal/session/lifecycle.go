@@ -337,7 +337,7 @@ func (k *keyedRWMutex) release(key string, e *refRWMutex) {
 // different envelopes) with per-session and per-host locking instead of a
 // process-wide bottleneck:
 //
-//   - Per-session writers (changeDisplay, noteAppLaunchState) hold sessLocks(S).Lock()
+//   - Per-session writers (changeDisplay, noteAppLaunchState, startAssignClock) hold sessLocks(S).Lock()
 //     across the in-memory mutation and bumpRevision(S) in Postgres, so no reader of S
 //     can observe (old revision, new local state) or (new revision, old local state).
 //     Other sessions never block on S's DB write.
@@ -486,8 +486,9 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 // (control-api.md §Session lifecycle fields). Call it last before the first of
 // the waits assignTimeout sums: the bound counts from a read, so work between a
 // read that served it and that wait is time the bound does not cover.
-// A session that ends between the dispatch bind and this call keeps its entry
-// until restart; it is never served, the state gate in deriveLifecycle sees to that.
+// forgetAppLaunchState drops the entry at every end of a session but one: a
+// session that ends between the dispatch bind and this call keeps it until
+// restart. A stale entry is never served: deriveLifecycle gates on the state.
 func (c *Coordinator) startAssignClock(sessionID string) {
 	key := strings.ToLower(sessionID)
 	unlock := c.life.sessLocks.lock(key)
@@ -499,7 +500,9 @@ func (c *Coordinator) startAssignClock(sessionID string) {
 		unlock()
 		return
 	}
-	err := c.store.bumpRevision(c.ctx, sessionID)
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	err := c.store.bumpRevision(ctx, sessionID)
+	cancel()
 	if err != nil {
 		// Serve null rather than the number under the revision that served null.
 		c.life.stateMu.Lock()
