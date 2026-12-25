@@ -134,7 +134,12 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
       const abs = drop("ma");
       if (abs) wire.reliable(abs);
     } else if (msg.t === "ma") drop("ma");
-    else if (msg.t === "gp") drop(padKey(msg)); // this reliable state is the newest
+    else if (msg.t === "gp") {
+      // A reliable gp that replaces a settling datagram: a datagram sent before it can still
+      // arrive after it, and the host keeps a datagram's axes, so repeat the reliable state
+      // after the settle window to correct a late datagram.
+      if (drop(padKey(msg))) settleLater(padKey(msg), JSON.parse(JSON.stringify(msg)) as InputMsg);
+    }
     wire.reliable(msg);
   }
 
