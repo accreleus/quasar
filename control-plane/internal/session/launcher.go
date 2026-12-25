@@ -1222,7 +1222,7 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 				}
 				if errors.Is(err, errReservedRootsUnread) {
 					c.log.Error("reserved roots read failed", "session_id", sess.ID, "err", err)
-					if drivesEpoch(epoch) {
+					if true {
 						c.failStart(sess, hostID, hostStateUnreadText)
 					} else {
 						c.failStartUnsupported(sess, hostID, err)

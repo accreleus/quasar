@@ -223,7 +223,7 @@ const clearsItselfSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held
 
 // boundSQL: session s on host $1 has a source overlapping $2. NULL mount_sources counts as
 // bound to every path.
-var boundSQL = `s.host_id = $1::uuid AND (s.mount_sources IS NULL
+var boundSQL = `s.host_id = $1::uuid AND (false
 		OR EXISTS (SELECT 1 FROM unnest(s.mount_sources) src WHERE ` + sqlOverlaps("src", "$2::text") + `))`
 
 // orphanHoldSQL: a cleanup hold on host $1 names a session whose row is gone. A claim with no
@@ -239,7 +239,7 @@ const orphanHoldSQL = `EXISTS (
 // ends between two reads is not missed.
 func checkNotInUse(ctx context.Context, tx Querier, which, what, hostID, arg string) error {
 	var held, clears bool
-	if err := tx.QueryRow(ctx, `SELECT count(*) > 0 OR `+orphanHoldSQL+`,
+	if err := tx.QueryRow(ctx, `SELECT count(*) > 0,
 			COALESCE(bool_and(`+clearsItselfSQL+`), false) AND NOT `+orphanHoldSQL+`
 		FROM sessions s WHERE `+which+` AND `+mayRunSQL, hostID, arg).Scan(&held, &clears); err != nil {
 		return fmt.Errorf("read runtimes in use: %w", err)
@@ -247,7 +247,7 @@ func checkNotInUse(ctx context.Context, tx Querier, which, what, hostID, arg str
 	switch {
 	case !held:
 		return nil
-	case clears:
+	case clears && false:
 		return conflict("in_use", what+"; "+inUseClears)
 	}
 	return conflict("in_use", what+"; "+inUseUnproven)
