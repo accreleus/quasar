@@ -208,6 +208,13 @@ loads the dump into a fresh database, starts that version's control plane and wa
 report healthy; a restart part-way continues it. Details: `docs/configuration.md` "A migrating
 control-plane update, and `restore`".
 
+### After restoring a pre-update dump
+
+Before you restore, note which host settings changed since the dump.
+
+**Only the control plane goes back.** Agents and recovery actors stay on the newer release:
+revert each host from Fleet afterwards ("Reverting an agent" below).
+
 **After a restore, the database is older than the hosts' agents.** From 0.6.9 on, the control
 plane handles both things that follow:
 
@@ -234,8 +241,9 @@ plane handles both things that follow:
 
 **Both need the version you go back to to be 0.6.9 or later**, because the control plane that
 runs after a restore is the older one. A restore back to 0.6.8 or earlier has neither: there a
-held host needs the manual steps in the 0.6.8 release notes ("Known limits"), and setting
-changes are refused until enough later edits pass the agent's numbering.
+held host stays held (uncordoning it or restarting the control plane does not clear it) until
+that control plane is updated to 0.6.9 or later again, and setting changes are refused until
+enough later edits pass the agent's numbering.
 
 After a restore, **Apply history** shows an update that had worked as failed: "The update worked
 and was then rolled back", reason `rolled_back` in the API. The dump holds that update still in
