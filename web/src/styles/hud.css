@@ -994,6 +994,15 @@
   gap: var(--s2);
   flex: none;
 }
+/* DESIGN.md: 44px touch target around the --control-h dismiss button (30px dense). */
+.banner-dismiss {
+  position: relative;
+}
+.banner-dismiss::before {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
 
 /* Two banners can be live at once (a recovery notice over a decode failure);
    they stack rather than overlap. */
