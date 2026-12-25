@@ -4035,6 +4035,18 @@ impl RunningHandle {
         self.held.is_none()
     }
 
+    /// Stop the runtime as one no session will adopt. Its id has ended at the control plane:
+    /// what it reports from here is the release, as for a held runtime. The closed adoption
+    /// channel tells its runner so (`runner::reported_bytes_used`), and closes before the stop.
+    fn release(&mut self) {
+        self.adopt = std::sync::mpsc::channel().0;
+        self.stop.store(true, Ordering::Relaxed);
+        self.held = Some(Held {
+            since: self.held.map_or_else(Instant::now, |held| held.since),
+            released: true,
+        });
+    }
+
     /// True while a declined runtime's terminal proof has not yet been delivered.
     fn proof_blocked(&self) -> bool {
         self.proof_gate
@@ -4119,11 +4131,7 @@ struct Restreaming {
 /// bind-mounts them while it stops (#1160).
 fn decline(owner: u64, id: &str, h: &mut RunningHandle) {
     crate::compat_tools::rehold(id, h.compat_tools.clone(), false, owner);
-    h.stop.store(true, Ordering::Relaxed);
-    h.held = Some(Held {
-        since: h.held.map_or_else(Instant::now, |held| held.since),
-        released: true,
-    });
+    h.release();
 }
 
 fn media_client(report: ClientReport) -> AgentMsg {
@@ -6383,13 +6391,7 @@ impl SessionManager {
                 "session {session_id}: not adopting the runtime of {from} ({why}); it is torn \
                  down and the session is built fresh"
             );
-            h.stop.store(true, Ordering::Relaxed);
-            // Its id has ended at the control plane: what it reports from here is the
-            // release, as for a held runtime.
-            h.held = Some(Held {
-                since: h.held.map_or_else(Instant::now, |held| held.since),
-                released: true,
-            });
+            h.release();
             // Amendment 59 via 106: on a cleanup-capable agent the fresh build must wait for
             // the old runtime's qualified terminal proof (verified source removal + durable
             // retirement), not merely thread exit.
@@ -7209,13 +7211,6 @@ impl SessionManager {
         }
         let backstop = self.pending_home_terminal_backstop_interval();
         let handle = self.running.get_mut(session_id)?;
-        // Once the runner has unwound its body (all locals dropped), join it here so the
-        // primary wake never loses a microsecond race against `JoinHandle::is_finished()`.
-        if handle.exited.load(Ordering::Acquire) {
-            if let Some(thread) = handle.thread.take() {
-                let _ = thread.join();
-            }
-        }
         if !handle.runner_finished() {
             handle.pending_home_terminal = Some((event, raw_swap_id));
             if handle.pending_home_terminal_retry.is_none() {
@@ -7272,7 +7267,8 @@ impl SessionManager {
             );
             return None;
         }
-        if let Some(thread) = handle.thread.take() {
+        // `runner_finished` can hold just before the thread itself ends; it then ends detached.
+        if let Some(thread) = handle.thread.take_if(|t| t.is_finished()) {
             let _ = thread.join();
         }
         let released = handle.home_released.clone();
@@ -18848,6 +18844,96 @@ mod tests {
             true,
         )
         .await;
+    }
+
+    /// #1800: a runner thread that has marked its exit and not ended yet does not hold up the
+    /// terminal proof.
+    #[test]
+    fn the_terminal_proof_does_not_wait_for_a_thread_past_its_exit_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _refs) = manager_with_runner(Arc::new(|_, _, _, _, _, _, _, _, _, _, _| {}));
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            dir.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("p0").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+        let (tx, _rx) = mpsc::channel(8);
+        start_seam_session(&mut mgr, "p0", &tx);
+        wait_for_finished_thread(&mgr, "p0");
+
+        // Stands in for the thread between the two; it ends by itself so that a join fails
+        // the test instead of hanging it.
+        let (let_go, held_open) = std::sync::mpsc::channel::<()>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_flag = ended.clone();
+        let handle = mgr.running.get_mut("p0").unwrap();
+        assert!(handle.exited.load(Ordering::Acquire));
+        handle.thread = Some(std::thread::spawn(move || {
+            let _ = held_open.recv_timeout(WAIT);
+            ended_flag.store(true, Ordering::Release);
+        }));
+
+        let proof = mgr.prove_home_terminal(
+            "p0",
+            SessionEvent::Stopped {
+                bytes_used: None,
+                detail: None,
+            },
+            None,
+        );
+        assert!(
+            !ended.load(Ordering::Acquire),
+            "the proof waited for the thread to end"
+        );
+        assert!(
+            matches!(proof, Some(AgentMsg::SessionState { ref state, .. }) if state == "stopped")
+        );
+        assert!(!mgr.running.contains_key("p0"));
+        drop(let_go);
+    }
+
+    /// #1800: declining a parked runtime closes its adoption channel before its runner sees
+    /// the stop, which is how the runner knows not to measure a home nobody reads. A session's
+    /// own stop leaves the channel open.
+    #[test]
+    fn a_declined_parked_runtimes_runner_finds_its_adoption_channel_closed() {
+        use std::sync::mpsc::TryRecvError;
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let runner: RunnerFn = Arc::new(
+            move |sid, cfg, _evt, _diag, stop, _sig, _swap, _display, _cap, _m, adopt_rx| {
+                let _ = started_tx.send((sid.clone(), cfg.kind));
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = ended_tx.send((sid, adopt_rx.try_recv().err()));
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let warm = Warm {
+            started,
+            adopted: std::sync::mpsc::channel().1,
+            swaps: std::sync::mpsc::channel().1,
+            evt_tx,
+            _evt_rx,
+        };
+        parked(&mut mgr, &warm, "k1", (1280, 720));
+        // Larger than k1 was built: declined, and p1 is built fresh.
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        assert_eq!(
+            ended.recv_timeout(WAIT).unwrap(),
+            ("k1".to_string(), Some(TryRecvError::Disconnected))
+        );
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "p1");
+        assert!(acked(stop(&mut mgr, &warm, "p1")));
+        assert_eq!(
+            ended.recv_timeout(WAIT).unwrap(),
+            ("p1".to_string(), Some(TryRecvError::Empty))
+        );
     }
 
     // #1214 U1: the fast backstop retry for `pending_home_terminal` is bounded and disarms
