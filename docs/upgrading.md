@@ -354,7 +354,7 @@ gets the `actor-seed-file-differs` warning.
 What this does not fix: an older actor that finds an update a newer actor left half done. What it
 leaves running depends on how far the update got:
 
-- **The old service was still running.** The update ends `failed` with `interrupted` and the old
+- **The update had not begun to stop the old service.** The update ends `failed` with `interrupted` and the old
   service keeps running, untouched, whether or not the update migrates the database. A previous
   actor from 0.6.9 or older that you start again after the newer one is gone does not have this
   rule: it goes on with the update.
