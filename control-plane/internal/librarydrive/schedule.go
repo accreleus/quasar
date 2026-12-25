@@ -163,12 +163,17 @@ func Schedule(ctx context.Context, tx Querier, c Carry) ([]agentws.LibraryDriveB
 		var drive, folder string
 		var bound bool
 		found := 0
-		if _, err := pgx.ForEachRow(rows, []any{&drive, &folder, &bound}, func() error {
+		for rows.Next() {
+			if err := rows.Scan(&drive, &folder, &bound); err != nil {
+				rows.Close()
+				return nil, nil, fmt.Errorf("scan library drive folder: %w", err)
+			}
 			i := slices.Index(ids, drive)
 			set[i].Folder, set[i].Created = folder, bound
 			found++
-			return nil
-		}); err != nil {
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return nil, nil, fmt.Errorf("lock library drive folders: %w", err)
 		}
 		if found == len(set) {
