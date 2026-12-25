@@ -70,12 +70,12 @@ func TestLostNeverConnectedReport(t *testing.T) {
 			[]step{restartControlPlane, omitted, retired}, lost},
 		{"the agent restarts with a cleanup ledger",
 			[]step{reconnect, recovered, omitted}, restarted},
-		{"stopping stored, then the agent restarts with a cleanup ledger",
-			[]step{stopping, reconnect, recovered, omitted}, idleEnd},
+		{"stopping stored, then the agent reconnects",
+			[]step{stopping, reconnect}, idleEnd},
 		{"stopping stored, then the control plane restarts",
 			[]step{stopping, restartControlPlane, failed, omitted}, idleEnd},
 		{"stopping stored, failed lost on a live connection",
-			[]step{stopping, listed, omitted, retired}, idleEnd},
+			[]step{stopping, listed, omitted}, idleEnd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newReapServer(t, "reaplost@test.local", "reaplost")

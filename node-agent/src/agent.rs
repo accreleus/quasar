@@ -6086,19 +6086,10 @@ impl SessionManager {
                 let _ = t.join();
             }
             self.drop_running(&sid);
-            out.push(AgentMsg::SessionState {
-                session_id: sid,
-                state: "failed".to_string(),
-                detail: None,
-                error: Some("runner thread ended without reporting a terminal state".to_string()),
-                reason_code: None,
-                app_log_tail: None,
-                home_seed: None,
-                runtime_held: None,
-                launch_progress: None,
-                swap_id: None,
-                end_reason: None,
-            });
+            let event = SessionEvent::Failed(
+                "runner thread ended without reporting a terminal state".to_string(),
+            );
+            out.push(self.keep_until_sent(&sid, event, None, Arc::default()));
         }
         self.health.set_sessions(self.running.len());
         self.note_session_count();
@@ -12468,6 +12459,11 @@ mod tests {
             }
             other => panic!("expected session_state, got {other:?}"),
         }
+        assert_eq!(
+            mgr.undelivered_proofs().len(),
+            1,
+            "kept until its send succeeds"
+        );
         assert!(mgr.running.is_empty());
         assert!(live_refs.lock().unwrap().is_empty());
     }
@@ -15366,6 +15362,34 @@ mod tests {
                 "{case}: sent once, never again"
             );
         }
+    }
+
+    /// A report that was sent is not kept: the next connection must not repeat it.
+    #[tokio::test]
+    async fn a_sent_terminal_report_is_not_kept_for_the_next_connection() {
+        let (mut mgr, warm) = warm_manager();
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        mgr.running["p0"].stop.store(true, Ordering::Relaxed);
+        let mut live = Box::pin(futures_util::sink::unfold((), |(), _msg: Message| async {
+            Ok::<(), tungstenite::Error>(())
+        }));
+        let sent = send_report(
+            &mut live,
+            &mut mgr,
+            &mut None,
+            &warm.evt_tx,
+            "p0",
+            SessionEvent::Failed("encoder lost".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(sent.as_slice(), [AgentMsg::SessionState { state, .. }] if state == "failed"),
+            "{sent:?}"
+        );
+        assert!(mgr.undelivered_proofs().is_empty());
     }
 
     /// #1862: the never-connected reap's `stopping` goes out only where the control plane
