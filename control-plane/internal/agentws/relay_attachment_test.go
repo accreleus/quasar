@@ -240,6 +240,43 @@ func TestPeekTypeReadsTheExactMemberNameOnce(t *testing.T) {
 	}
 }
 
+// The relay reads `type`, `pc` and `code` as the decoder a frame is relayed to reads them: by
+// exact name. A struct decode would also take a name in another letter case, and the last one.
+func TestExactStringsMatchesMemberNamesExactly(t *testing.T) {
+	for _, tc := range []struct {
+		raw        string
+		typ, code  string
+		notStrings bool
+	}{
+		{raw: `{"type":"error","code":"c"}`, typ: "error", code: "c"},
+		{raw: `{"\u0074ype":"error"}`, typ: "error"}, // an escaped name is the same name
+		{raw: `{"Type":"error","CODE":"c"}`},
+		{raw: `{"type":"error","code":"c","Type":"ice","Code":"d"}`, typ: "error", code: "c"},
+		{raw: `{"type":"a","type":"b"}`, typ: "b"},
+		{raw: `{"type":"error","code":null}`, typ: "error"},
+		{raw: `null`},
+		{raw: `{"type":"error","code":7}`, notStrings: true},
+		{raw: `[{"type":"error"}]`, notStrings: true},
+		{raw: `{"type":"error"`, notStrings: true},
+	} {
+		got, ok := ExactStrings([]byte(tc.raw), "type", "code")
+		if ok == tc.notStrings || got["type"] != tc.typ || got["code"] != tc.code {
+			t.Errorf("ExactStrings(%s) = %v, %v; want type %q, code %q, ok=%v", tc.raw, got, ok, tc.typ, tc.code, !tc.notStrings)
+		}
+	}
+	// A coded error is dropped while no browser is attached; `Code` is not `code`.
+	for frame, coded := range map[string]bool{
+		`{"type":"error","code":"takeover_abandoned","message":"x"}`:                true,
+		`{"type":"error","Code":"takeover_abandoned","message":"x"}`:                false,
+		`{"type":"error","code":"takeover_abandoned","Code":"","message":"x"}`:      true,
+		`{"type":"ice","Type":"error","code":"takeover_abandoned","candidate":"x"}`: false,
+	} {
+		if got := isCodedError([]byte(frame)); got != coded {
+			t.Errorf("isCodedError(%s) = %v, want %v", frame, got, coded)
+		}
+	}
+}
+
 // R2: a frame that carries `type` or `attachment_id` twice, or in another case, is dropped.
 // encoding/json keeps the last case-insensitive match, so it relayed a report with no valid id
 // as an ordinary frame, and one with no `attachment_id` member as an addressed one.

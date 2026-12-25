@@ -582,3 +582,156 @@ func TestR6ReportQueuedWhenTheSessionEndsIsNotFlushed(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// R11: no displacement lands between the pump's current check and the frame being queued for
+// the node. inSend is that gap: it starts a displacement and gives it a bounded chance to
+// finish. Without the admission around the forward, the displacement finishes inside the send
+// and the frame is queued for the node after its socket was displaced.
+func TestR11NoDisplacementBetweenTheCurrentCheckAndTheForward(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	srv, relay, _ := newStampedServer(t, pool, agent)
+	relay.DisplaceWait = time.Minute // a slow runner must not fire the abort
+	landedInSend := make(chan bool, 1)
+	var once sync.Once
+	agent.inSend = func() {
+		once.Do(func() {
+			landed := make(chan struct{})
+			go func() {
+				relay.Register(sess.ID, make(chan agentws.RelayFrame, 4))
+				close(landed)
+			}()
+			select {
+			case <-landed:
+				landedInSend <- true
+			case <-time.After(200 * time.Millisecond):
+				landedInSend <- false
+			}
+		})
+	}
+
+	first := attach(t, srv, relay, sess, token)
+	frame := `{"type":"ice","pc":"video","candidate":{"candidate":"c"}}`
+	writeBrowserFrame(t, first, frame)
+	select {
+	case landed := <-landedInSend:
+		if landed {
+			t.Fatal("a displacement landed between the current check and the forward of a client frame")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the client frame never reached the forward")
+	}
+	// Forwarded while current; the displacement lands after it.
+	if got := agent.next(t); got.msg != frame {
+		t.Fatalf("the node received %+v, want the frame its socket forwarded while current", got)
+	}
+	if code := awaitClose(t, first); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+}
+
+// stalledAddressedWrite attaches a socket and parks its pump inside the write of a report it
+// was admitted to, as a client that has stopped reading would. The registration of a later
+// attach waits behind that write. unpark lets the write return.
+func stalledAddressedWrite(t *testing.T, pool *pgxpool.Pool) (srv *httptest.Server, relay *agentws.RelayBus,
+	h *Handler, sess session.Session, first *websocket.Conn, unpark func()) {
+	t.Helper()
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	relay = agentws.NewRelayBus(discardLog())
+	relay.DisplaceWait = time.Minute // a later attach must wait for the write, not abort it
+	h = NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
+		origins.NewResolver("", false, nil, discardLog()))
+	h.registry = agent
+	h.authSettled = make(chan string, 4)
+	parked, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.addressedWriteGate = func() {
+		once.Do(func() {
+			close(parked)
+			<-release
+		})
+	}
+	srv = httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	unpark = sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unpark) // a failed run must not leave the pump parked
+
+	first = attach(t, srv, relay, sess, token)
+	<-h.authSettled // the first socket's consume
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`)
+	if !relay.DeliverTo(sess.ID, agent.next(t).attachmentID, []byte(reportFrame)) {
+		t.Fatal("the report for the current socket was not queued")
+	}
+	select {
+	case <-parked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the report never reached the addressed-write gate")
+	}
+	return srv, relay, h, sess, first, unpark
+}
+
+// endSession ends a session as the coordinator does: the terminal state is stored, and only
+// then is the bus told to forget it.
+func endSession(t *testing.T, pool *pgxpool.Pool, relay *agentws.RelayBus, sess session.Session) {
+	t.Helper()
+	store := session.NewStore(pool)
+	for _, st := range []session.State{
+		session.StateStarting, session.StateRunning, session.StateStopping, session.StateStopped,
+	} {
+		if _, err := store.Transition(context.Background(), sess.ID, st, nil, nil); err != nil {
+			t.Fatalf("transition to %s: %v", st, err)
+		}
+	}
+	relay.Forget(sess.ID)
+}
+
+// A socket whose session ended between its token consume and its registration is closed 4404.
+// The consume sees a live session; the registration then waits behind a stalled write while
+// the session ends, and lands on a session the bus has already forgotten. Without the read
+// after registering, that socket stays open and hears nothing.
+func TestSocketRegisteredAfterTheSessionEndedCloses4404(t *testing.T) {
+	pool := testDB(t)
+	srv, relay, h, sess, _, unpark := stalledAddressedWrite(t, pool)
+
+	second := dialNext(t, srv, pool, sess)
+	select {
+	case <-h.authSettled: // consumed against a live session; it registers next
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second socket's token was never consumed")
+	}
+	endSession(t, pool, relay, sess)
+	unpark()
+
+	if code := awaitClose(t, second); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+}
+
+// Ending a session never waits for a client's socket, so a report admitted to its socket
+// before the session ended is written just after, and the 4404 follows it on that socket.
+// RelayBus.WhileCurrent says why the contract allows that order.
+func TestReportAdmittedBeforeTheSessionEndedPrecedesIts4404(t *testing.T) {
+	pool := testDB(t)
+	_, relay, _, sess, first, unpark := stalledAddressedWrite(t, pool)
+
+	forgot := make(chan struct{})
+	go func() {
+		relay.Forget(sess.ID)
+		close(forgot)
+	}()
+	select {
+	case <-forgot:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ending the session waited for a write stalled on a client's socket")
+	}
+	unpark()
+
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the socket read %s, want the report it was admitted to", got)
+	}
+	if code := awaitClose(t, first); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+}

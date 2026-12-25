@@ -319,9 +319,20 @@ func TestOtherAgentErrorsDoNotClose(t *testing.T) {
 	for _, f := range []string{
 		`{"type":"error","code":"other","message":"x"}`, `{"type":"ice"}`, `not json`,
 		`{"type":"offer","code":"taken_over"}`,
+		// Member names in another letter case are not the members a client reads.
+		`{"Type":"error","code":"taken_over"}`, `{"type":"error","Code":"taken_over"}`,
 	} {
 		if isTakenOverError([]byte(f)) {
 			t.Errorf("isTakenOverError(%s) = true", f)
+		}
+	}
+	// A case variant beside the real member does not hide it.
+	for _, f := range []string{
+		`{"type":"error","code":"taken_over","Code":"other"}`,
+		`{"type":"error","Type":"ice","code":"taken_over"}`,
+	} {
+		if !isTakenOverError([]byte(f)) {
+			t.Errorf("isTakenOverError(%s) = false", f)
 		}
 	}
 }
