@@ -24,13 +24,13 @@ pub(crate) fn open_dir(path: &Path) -> io::Result<File> {
 /// Opens the one entry `name` of `dir` as a directory. A symlink there fails with
 /// `ELOOP`, any other non-directory with `ENOTDIR`.
 pub(crate) fn open_dir_at(dir: &File, name: &OsStr) -> io::Result<File> {
-    openat_dir(dir, name, libc::O_RDONLY)
+    openat_dir(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW)
 }
 
 /// [`open_dir_at`] for passing through: an `O_PATH` handle, which like a path lookup
 /// needs no read permission on the directory. [`read_dir`] and the `_at` steps take it.
 pub(crate) fn path_dir_at(dir: &File, name: &OsStr) -> io::Result<File> {
-    openat_dir(dir, name, libc::O_PATH)
+    openat_dir(dir, name, libc::O_RDONLY)
 }
 
 fn openat_dir(dir: &File, name: &OsStr, mode: libc::c_int) -> io::Result<File> {
@@ -41,7 +41,7 @@ fn openat_dir(dir: &File, name: &OsStr, mode: libc::c_int) -> io::Result<File> {
         libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            mode | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {

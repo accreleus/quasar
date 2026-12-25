@@ -680,7 +680,7 @@ fn open_home(configured_root: &Path, root_path: &Path) -> Result<Option<std::fs:
     })?;
     let root = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(configured_root);
     let home = root.and_then(|root| {
         rel.iter().try_fold(root, |dir, name| {
