@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-14.1",
+  "version": "2026-12-25.1",
   "_readme": [
     "The metric manifest: the one dictionary of every metric key on either telemetry wire,",
     "with the four things a number needs before it can be read \u2014 unit, clock, window and",
@@ -1453,7 +1453,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Displayed frames with a readable image in the window, decoded or not."
+      "why": "Displayed frames with a readable image in the window, decoded or not. Since #1797 a WebTransport frame drawn over by a later one in the same refresh is left out, as on WebRTC."
     },
     {
       "key": "decoded",
@@ -1466,7 +1466,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Of those, how many decoded a marker with a valid CRC."
+      "why": "Of those, how many decoded a marker with a valid CRC. Leaves out the overdrawn WebTransport frames n leaves out (#1797)."
     },
     {
       "key": "undecoded",
@@ -1492,7 +1492,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Frames that yielded no pixels: an RVFC callback with no readable <video>, or a PyroWave frame whose texture readback failed or was skipped because the in-flight readback limit was reached. Excluded from n."
+      "why": "Frames that yielded no pixels: an RVFC callback with no readable <video>, or a PyroWave frame whose texture readback failed or was skipped because the in-flight readback limit was reached, or a WebTransport frame whose page was hidden before it was displayed, or that gave up because 120 later ones were waiting too on a visible page that gets no refresh (before #1796, any displayed over 250 ms late). Excluded from n."
     },
     {
       "key": "g2g_p50_ms",
@@ -1505,7 +1505,7 @@
       "n_key": "decoded",
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Marker-based capture-to-display p50, stamped at the frame's expected display on both transports (WebRTC: RVFC expectedDisplayTime; WebTransport since #1791: the display frame after the one the picture is drawn in, before that its submit, one to two refreshes early), from pixels carrying the app's CLOCK_REALTIME stamp. Unlike the browser key of a similar name this is a real end-to-end measurement, and it is per-window, not rolling."
+      "why": "Marker-based capture-to-display p50, stamped at the frame's expected display on both transports (WebRTC: RVFC expectedDisplayTime; WebTransport since #1791: the display frame after the one the picture is drawn in, before that its submit, one to two refreshes early; since #1797 a WebTransport frame drawn over by a later one in the same refresh has no sample, and since #1796 one displayed over 250 ms late on a visible page does), from pixels carrying the app's CLOCK_REALTIME stamp. Unlike the browser key of a similar name this is a real end-to-end measurement, and it is per-window, not rolling."
     },
     {
       "key": "g2g_p95_ms",
@@ -1544,7 +1544,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Frame indices that never reached the display. NOT called 'dropped': the loss may be app, compositor, encoder, network or browser, and attribution needs the app's own presented range."
+      "why": "Frame indices that never reached the display. NOT called 'dropped': the loss may be app, compositor, encoder, network or browser, and attribution needs the app's own presented range. Since #1797 it includes a WebTransport frame drawn over by a later one in the same refresh, which RVFC never reports on WebRTC either."
     },
     {
       "key": "duplicated",

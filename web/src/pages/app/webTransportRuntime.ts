@@ -66,16 +66,21 @@ export function transportFailureDetail(code: string): string {
  * expectedDisplayTime, so WebTransport bench g2g includes present-to-display (#1791).
  * Outside a rAF callback (`inRaf = false`), the draw runs in the first rAF and is on screen by the
  * second; inside Playout's rAF callback (`inRaf = true`, #1790), the draw is already in this
- * rendering update, so one rAF reaches the display frame.
+ * rendering update, so one rAF reaches the display frame. Aborting `signal` cancels the pending rAF.
  */
 export function nextDisplayEpochMs(
   raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
   timeOrigin: number = performance.timeOrigin,
   inRaf = false,
+  signal?: AbortSignal,
+  caf: (id: number) => void = (id) => cancelAnimationFrame(id),
 ): Promise<number> {
   return new Promise((resolve) => {
-    if (inRaf) raf((t) => resolve(timeOrigin + t));
-    else raf(() => raf((t) => resolve(timeOrigin + t)));
+    let id = 0;
+    const stamp = () => (id = raf((t) => resolve(timeOrigin + t)));
+    if (inRaf) stamp();
+    else id = raf(stamp);
+    signal?.addEventListener("abort", () => caf(id));
   });
 }
 
@@ -768,7 +773,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
           // Outside rAF: drawn in the first rAF, on screen by the second (#1791). Inside Playout's
           // rAF callback: drawn in this rendering update, on screen by the next rAF (#1790).
-          displayTime: () => nextDisplayEpochMs(undefined, undefined, benchInRaf),
+          displayTime: (signal) => nextDisplayEpochMs(undefined, undefined, benchInRaf, signal),
           extraWindowFields: () => {
             const out: Record<string, number> = {};
             const drops = telemetry.pyroWaveDrops();
