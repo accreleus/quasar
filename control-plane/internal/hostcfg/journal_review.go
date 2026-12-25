@@ -133,7 +133,7 @@ func loadJournalReview(ctx context.Context, db idleQueryDB, hostID string) (Jour
 		entry.Revision = strconv.FormatInt(revision, 10)
 		entry.JournalSequence = strconv.FormatInt(seq, 10)
 		grants[entry.AttemptID] = grantBoot + "\x00" + grantConnection
-		final = final && restoredHistoryFinal(entry.Phase)
+		_ = restoredHistoryFinal(entry.Phase)
 		review.Entries = append(review.Entries, entry)
 	}
 	if err := rows.Err(); err != nil {
