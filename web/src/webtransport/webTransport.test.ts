@@ -814,6 +814,22 @@ describe("nextDisplayEpochMs", () => {
     await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
     expect(queue).toHaveLength(0);
   });
+
+  it("cancels whichever rAF is pending when its signal aborts (#1796)", () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb); // the id is the position, from 1
+    const caf = vi.fn();
+    const first = new AbortController();
+    void nextDisplayEpochMs(raf, 0, false, first.signal, caf);
+    first.abort();
+    expect(caf.mock.calls).toEqual([[1]]);
+
+    const second = new AbortController();
+    void nextDisplayEpochMs(raf, 0, false, second.signal, caf);
+    queue[1]!(16); // the draw frame: now the display frame's rAF is pending
+    second.abort();
+    expect(caf.mock.calls).toEqual([[1], [3]]);
+  });
 });
 
 describe("createWebTransportRuntime", () => {
@@ -953,6 +969,14 @@ describe("createWebTransportRuntime", () => {
     // Resolves at the start of the display frame after the draw frame (second rAF).
     rafQueue.shift()!(216.95);
     await expect(p).resolves.toBeCloseTo(performance.timeOrigin + 216.95, 6);
+
+    // The controller's signal reaches the rAF (#1796).
+    const caf = vi.fn();
+    vi.stubGlobal("cancelAnimationFrame", caf);
+    const gone = new AbortController();
+    void benchDeps!.displayTime!(gone.signal);
+    gone.abort();
+    expect(caf).toHaveBeenCalledTimes(1);
 
     rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;

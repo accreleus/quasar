@@ -1453,7 +1453,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Displayed frames with a readable image in the window, decoded or not."
+      "why": "Displayed frames with a readable image in the window, decoded or not. Since #1797 a WebTransport frame drawn over by a later one in the same refresh is left out, as on WebRTC."
     },
     {
       "key": "decoded",
@@ -1466,7 +1466,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Of those, how many decoded a marker with a valid CRC."
+      "why": "Of those, how many decoded a marker with a valid CRC. Leaves out the overdrawn WebTransport frames n leaves out (#1797)."
     },
     {
       "key": "undecoded",
@@ -1492,7 +1492,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Frames that yielded no pixels: an RVFC callback with no readable <video>, or a PyroWave frame whose texture readback failed or was skipped because the in-flight readback limit was reached, or a WebTransport frame whose page was hidden before it was displayed (before #1796 also one displayed over 250 ms late on a visible page). Excluded from n."
+      "why": "Frames that yielded no pixels: an RVFC callback with no readable <video>, or a PyroWave frame whose texture readback failed or was skipped because the in-flight readback limit was reached, or a WebTransport frame whose page was hidden before it was displayed, or that gave up because 120 later ones were waiting too on a visible page that gets no refresh (before #1796, any displayed over 250 ms late). Excluded from n."
     },
     {
       "key": "g2g_p50_ms",

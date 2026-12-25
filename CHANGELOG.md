@@ -140,7 +140,7 @@ own; the two do not move together, and that is deliberate.
 - The E2E `stream-hold` runner now launches a 4K profile: `profile: 2160p120` asks the Launch options sheet for its "4K" resolution row instead of "2160p", which it does not have (#1717). `docs/testing-e2e-suite.md` lists the accepted heights.
 - The WebGPU presenter no longer tracks submit completions for frames it draws without the sharpen pass, so the sharpen self-disable check costs nothing while the pass is off (#1754).
 - **Bench g2g on WebTransport no longer counts a frame the viewer never saw (#1797).** When two frames were drawn before the same screen refresh, the first was drawn over but still measured, so g2g read slightly high under bursts. It is now skipped and counts in `missing_indices`, as on WebRTC. Earlier WebTransport bench runs are not comparable under bursts; the metric manifest version moves to `2026-12-25.1`.
-- **Bench g2g on WebTransport now includes a frame shown over 250 ms late (#1796).** On a visible page a long main-thread stall used to drop exactly the worst frames from g2g. Now only a hidden page gives up on a frame, so g2g p95 and max can read higher than in earlier runs (same manifest version as #1797).
+- **Bench g2g on WebTransport now includes a frame shown over 250 ms late (#1796).** On a visible page a long main-thread stall used to drop exactly the worst frames from g2g. Now a frame gives up only when the page is hidden, or when 120 later frames are waiting on a page that gets no refresh, so g2g p95 and max can read higher than in earlier runs (same manifest version as #1797).
 
 ### Security
 

@@ -109,9 +109,11 @@ RVFC never reports it, and `__qBench.stats().overdrawn` counts such frames (#179
 WebTransport runs measured it too, so under bursts their `g2g_ms` and `n` read higher and their
 `missing_indices` lower.
 
-A frame whose display comes late on a visible page is measured however long the wait: a
-main-thread stall is latency the viewer saw. Only a page that is hidden gives up on a frame, which
-then counts as `no_image`. Runs before #1796 dropped every WebTransport frame displayed over 250 ms
+A frame whose display comes late on a visible page is still measured: a stall is latency the viewer
+saw. A frame gives up, and counts as `no_image`, when the page is hidden, or when 120 later frames
+are waiting for a display too: that bounds the memory on a page that reads visible but gets no
+refresh (an occluded window, a sleeping display). So a frame waiting out a stall under 2 s at 60 fps,
+or 1 s at 120 fps, is always measured, and the newest frame is measured however long the stall. Runs before #1796 dropped every WebTransport frame displayed over 250 ms
 late, so their `g2g_max_ms` and `g2g_p95_ms` leave out the worst stalls.
 
 | key | stage | kind |
