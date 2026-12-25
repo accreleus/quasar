@@ -1,12 +1,16 @@
 //! Docker SDK details for the deliberately narrow owned helper lifecycle.
 use super::dialect::{Dialect, Engine, Namespace, PodmanFacts};
-use crate::runtime::helpers::{HelperPhase, HelperProfile, MAX_JOURNAL_BYTES, MAX_LOG_BYTES};
+use crate::runtime::helpers::{
+    HelperPhase, HelperProfile, MAX_JOURNAL_BYTES, MAX_LIBRARY_SCAN_BINDS, MAX_LIBRARY_SCAN_STDOUT,
+    MAX_LOG_BYTES,
+};
 use crate::{
     container_ownership,
     runtime::{
         AudioRun, DiagnosticHelper, DiagnosticRequirements, DiagnosticRun, ErrorKind, GpuProbeRun,
-        HelperIntent, HelperJournal, HelperResult, NvidiaDriverAccess, NvidiaDriverMount,
-        NvidiaGpuRun, OwnedHelperId, RuntimeConfig, RuntimeError,
+        HelperIntent, HelperJournal, HelperResult, LibraryScanRun, LibraryScanStart,
+        NvidiaDriverAccess, NvidiaDriverMount, NvidiaGpuRun, OwnedHelperId, RuntimeConfig,
+        RuntimeError,
     },
 };
 use bollard::{
@@ -408,6 +412,50 @@ fn valid_gpu_probe(run: &GpuProbeRun, name: &str) -> bool {
         // session's application container is given them.
         && (run.nvidia.is_none() || run.nvidia_device_request)
 }
+/// At most eight read-only binds, each at `/scan/<n>` with a distinct `n`, run as a
+/// non-root user. Refused before any engine request otherwise.
+fn valid_library_scan(run: &LibraryScanRun, name: &str) -> bool {
+    let mut targets = std::collections::HashSet::new();
+    name.starts_with(container_ownership::LIBRARY_SCAN_NAME_PREFIX)
+        && valid_execution(&run.entrypoint, &run.command)
+        && run.uid != 0
+        && !run.binds.is_empty()
+        && run.binds.len() <= MAX_LIBRARY_SCAN_BINDS
+        && run.binds.iter().all(|bind| {
+            bind.source.is_absolute()
+                && bind
+                    .source
+                    .to_str()
+                    .is_some_and(|s| !s.contains(['\0', ':']))
+                && bind.source.as_os_str().len() <= 4 * 1024
+                && bind
+                    .target
+                    .strip_prefix("/scan/")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| bind.target == format!("/scan/{n}"))
+                && targets.insert(bind.target.clone())
+        })
+}
+fn library_scan_mount(bind: &crate::runtime::ReadOnlyHostBind) -> Mount {
+    Mount {
+        typ: Some(MountType::BIND),
+        source: bind.source.to_str().map(str::to_owned),
+        target: Some(bind.target.clone()),
+        read_only: Some(true),
+        bind_options: Some(MountBindOptions {
+            create_mountpoint: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+/// The user the profile runs as, as the engine echoes it back.
+fn expected_user(intent: &HelperIntent) -> String {
+    intent
+        .library_scan
+        .as_ref()
+        .map_or_else(|| "0:0".to_owned(), |r| format!("{}:{}", r.uid, r.gid))
+}
 fn valid_audio(run: &AudioRun, name: &str) -> bool {
     let socket = run.socket_dir.to_str();
     let suffix = name.strip_prefix("quasar-pulse-");
@@ -429,10 +477,13 @@ fn fingerprint(
     run: Option<&DiagnosticRun>,
     gpu_probe: Option<&GpuProbeRun>,
     audio: Option<&AudioRun>,
+    library_scan: Option<&LibraryScanRun>,
 ) -> Result<String, RuntimeError> {
     // Existing diagnostic journals fingerprint exactly this two-tuple.  Keep
     // it stable so records written before the audio profile remain replayable.
-    let bytes = if let Some(audio) = audio {
+    let bytes = if let Some(scan) = library_scan {
+        serde_json::to_vec(&(helper, run, scan))
+    } else if let Some(audio) = audio {
         serde_json::to_vec(&(helper, run, audio))
     } else if gpu_probe.is_some() {
         serde_json::to_vec(&(helper, run, gpu_probe))
@@ -453,7 +504,13 @@ fn reserves_final_evidence(intent: &HelperIntent) -> Result<bool, RuntimeError> 
     let mut worst = intent.clone();
     worst.id = Some("f".repeat(64));
     worst.phase = HelperPhase::CleanupPending;
-    let escaped = String::from_utf8(vec![0; MAX_LOG_BYTES]).expect("NUL is valid UTF-8");
+    // A library scan's output is never journaled (see `journaled`).
+    let logged = if worst.profile == HelperProfile::LibraryScan {
+        0
+    } else {
+        MAX_LOG_BYTES
+    };
+    let escaped = String::from_utf8(vec![0; logged]).expect("NUL is valid UTF-8");
     worst.result = Some(HelperResult {
         exit_code: Some(i64::MIN),
         stdout: escaped.clone(),
@@ -480,18 +537,16 @@ fn reserves_final_evidence(intent: &HelperIntent) -> Result<bool, RuntimeError> 
 fn matches(
     intent: &HelperIntent,
     helper: &DiagnosticHelper,
-    run: Option<&DiagnosticRun>,
-    gpu_probe: Option<&GpuProbeRun>,
-    audio: Option<&AudioRun>,
+    request_fingerprint: &str,
     owner: &str,
     config: &RuntimeConfig,
-) -> Result<bool, RuntimeError> {
-    Ok(intent.operation == helper.operation
+) -> bool {
+    intent.operation == helper.operation
         && intent.name == helper.name
         && intent.image == helper.image
         && intent.owner == owner
         && intent.socket == config.socket
-        && intent.request_fingerprint == fingerprint(helper, run, gpu_probe, audio)?)
+        && intent.request_fingerprint == request_fingerprint
 }
 fn helper(intent: &HelperIntent) -> DiagnosticHelper {
     DiagnosticHelper {
@@ -696,7 +751,7 @@ fn inspect_owned(
         || (dialect.echoes_config_image() && c.image.as_deref() != Some(&h.image))
         || (!dialect.echoes_config_image()
             && (image_id.is_none() || info.image.as_deref() != image_id))
-        || c.user.as_deref() != Some("0:0")
+        || c.user.as_deref() != Some(expected_user(intent).as_str())
     {
         return Err(ErrorKind::UnknownOutcome.into());
     }
@@ -913,6 +968,41 @@ fn inspect_owned(
                     }
                 }
             }
+        } else if let Some(scan) = &intent.library_scan {
+            if c.entrypoint.as_ref() != Some(&scan.entrypoint)
+                || c.cmd.as_ref() != Some(&scan.command)
+            {
+                return Err(ErrorKind::Protocol.into());
+            }
+            // Exactly the requested binds, each read-only, in any order.
+            let mounts = info.mounts.unwrap_or_default();
+            let realized_ok = mounts.len() == scan.binds.len()
+                && scan.binds.iter().all(|bind| {
+                    mounts.iter().any(|m| {
+                        m.typ.as_deref() == Some("bind")
+                            && m.source.as_deref() == bind.source.to_str()
+                            && m.destination.as_deref() == Some(&bind.target)
+                            && m.rw == Some(false)
+                    })
+                });
+            let requested = host.mounts.as_deref().unwrap_or(&[]);
+            let requested_ok = !dialect.echoes_mount_requests()
+                || (requested.len() == scan.binds.len()
+                    && scan.binds.iter().all(|bind| {
+                        requested.iter().any(|m| {
+                            m.typ == Some(MountType::BIND)
+                                && m.source.as_deref() == bind.source.to_str()
+                                && m.target.as_deref() == Some(&bind.target)
+                                && m.read_only == Some(true)
+                                && m.bind_options.as_ref().is_none_or(|o| {
+                                    o.create_mountpoint != Some(true)
+                                        && safe_readonly_bind_options(Some(o))
+                                })
+                        })
+                    }));
+            if !realized_ok || !requested_ok {
+                return Err(ErrorKind::Protocol.into());
+            }
         } else if info.mounts.as_ref().is_some_and(|m| !m.is_empty()) {
             return Err(ErrorKind::Protocol.into());
         }
@@ -1016,6 +1106,8 @@ async fn create_or_adopt_inner(
     run: Option<DiagnosticRun>,
     gpu_probe: Option<GpuProbeRun>,
     audio: Option<AudioRun>,
+    library_scan: Option<LibraryScanRun>,
+    source_missing: &mut Option<usize>,
 ) -> Result<(Engine, HelperJournal, HelperIntent), RuntimeError> {
     if !valid_helper(&helper)
         || run.as_ref().is_some_and(|r| !valid_run(r))
@@ -1025,7 +1117,14 @@ async fn create_or_adopt_inner(
         || audio
             .as_ref()
             .is_some_and(|r| !valid_audio(r, &helper.name))
-        || (run.is_some() as u8 + gpu_probe.is_some() as u8 + audio.is_some() as u8) != 1
+        || library_scan
+            .as_ref()
+            .is_some_and(|r| !valid_library_scan(r, &helper.name))
+        || (run.is_some() as u8
+            + gpu_probe.is_some() as u8
+            + audio.is_some() as u8
+            + library_scan.is_some() as u8)
+            != 1
     {
         return Err(ErrorKind::InvalidConfiguration.into());
     }
@@ -1033,15 +1132,14 @@ async fn create_or_adopt_inner(
     let docker = open(config).await?;
     let journal = HelperJournal::acquire(config, &helper.operation).await?;
     if let Some(intent) = journal.read()? {
-        if !matches(
-            &intent,
+        let request_fingerprint = fingerprint(
             &helper,
             run.as_ref(),
             gpu_probe.as_ref(),
             audio.as_ref(),
-            &owner,
-            config,
-        )? {
+            library_scan.as_ref(),
+        )?;
+        if !matches(&intent, &helper, &request_fingerprint, &owner, config) {
             return Err(ErrorKind::UnknownOutcome.into());
         }
         // A completed tombstone is the durable result of this exact operation.
@@ -1085,6 +1183,7 @@ async fn create_or_adopt_inner(
     }
     let is_audio = audio.is_some();
     let is_gpu_probe = gpu_probe.is_some();
+    let is_library_scan = library_scan.is_some();
     let mut intent = HelperIntent {
         operation: helper.operation.clone(),
         name: helper.name.clone(),
@@ -1097,6 +1196,7 @@ async fn create_or_adopt_inner(
             run.as_ref(),
             gpu_probe.as_ref(),
             audio.as_ref(),
+            library_scan.as_ref(),
         )?,
         run,
         nvidia_gpu: None,
@@ -1107,10 +1207,13 @@ async fn create_or_adopt_inner(
             HelperProfile::Audio
         } else if is_gpu_probe {
             HelperProfile::GpuProbe
+        } else if is_library_scan {
+            HelperProfile::LibraryScan
         } else {
             HelperProfile::Diagnostic
         },
         audio,
+        library_scan,
         audio_dir_created: false,
         audio_retired_dir: None,
         audio_dir_device: None,
@@ -1177,30 +1280,25 @@ async fn create_or_adopt_inner(
     labels.insert(container_ownership::LABEL.to_owned(), intent.owner.clone());
     labels.insert(OPERATION_LABEL.to_owned(), helper.operation.clone());
     let access = intent_access(&intent);
-    let mounts = access.as_ref().map(|a| vec![nvidia_mount(a)]).or_else(|| {
-        intent
-            .run
-            .as_ref()
-            .map(|r| {
-                vec![Mount {
-                    typ: Some(MountType::BIND),
-                    source: r.bind.source.to_str().map(str::to_owned),
-                    target: Some(r.bind.target.clone()),
-                    read_only: Some(true),
-                    bind_options: Some(MountBindOptions {
-                        create_mountpoint: Some(false),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }]
-            })
-            .or_else(|| {
-                intent.audio.as_ref().map(|r| {
+    let mounts = access
+        .as_ref()
+        .map(|a| vec![nvidia_mount(a)])
+        .or_else(|| {
+            intent
+                .library_scan
+                .as_ref()
+                .map(|r| r.binds.iter().map(library_scan_mount).collect())
+        })
+        .or_else(|| {
+            intent
+                .run
+                .as_ref()
+                .map(|r| {
                     vec![Mount {
                         typ: Some(MountType::BIND),
-                        source: r.socket_dir.to_str().map(str::to_owned),
-                        target: r.socket_dir.to_str().map(str::to_owned),
-                        read_only: Some(false),
+                        source: r.bind.source.to_str().map(str::to_owned),
+                        target: Some(r.bind.target.clone()),
+                        read_only: Some(true),
                         bind_options: Some(MountBindOptions {
                             create_mountpoint: Some(false),
                             ..Default::default()
@@ -1208,8 +1306,22 @@ async fn create_or_adopt_inner(
                         ..Default::default()
                     }]
                 })
-            })
-    });
+                .or_else(|| {
+                    intent.audio.as_ref().map(|r| {
+                        vec![Mount {
+                            typ: Some(MountType::BIND),
+                            source: r.socket_dir.to_str().map(str::to_owned),
+                            target: r.socket_dir.to_str().map(str::to_owned),
+                            read_only: Some(false),
+                            bind_options: Some(MountBindOptions {
+                                create_mountpoint: Some(false),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]
+                    })
+                })
+        });
     let injection =
         super::dialect::recorded_injection(intent_device_request(&intent), intent.gpu_injection);
     let requirements = DiagnosticRequirements::FIXED;
@@ -1228,7 +1340,7 @@ async fn create_or_adopt_inner(
         .map(|probe| probe.groups.iter().map(u32::to_string).collect::<Vec<_>>());
     let (user, readonly_rootfs, cap_drop, security_opt) = match requirements.security {
         crate::runtime::DiagnosticSecurity::LockedDownRoot => (
-            "0:0",
+            expected_user(&intent),
             true,
             vec!["ALL".into()],
             vec!["no-new-privileges".into()],
@@ -1240,7 +1352,7 @@ async fn create_or_adopt_inner(
     let body = ContainerCreateBody {
         image: Some(intent.image_id.clone().unwrap_or(helper.image)),
         labels: Some(labels),
-        user: Some(user.into()),
+        user: Some(user),
         entrypoint: intent
             .gpu_probe
             .as_ref()
@@ -1251,6 +1363,7 @@ async fn create_or_adopt_inner(
                     .as_ref()
                     .map(|r| r.entrypoint.clone())
                     .or_else(|| intent.audio.as_ref().map(|r| r.entrypoint.clone()))
+                    .or_else(|| intent.library_scan.as_ref().map(|r| r.entrypoint.clone()))
             }),
         cmd: intent
             .gpu_probe
@@ -1262,6 +1375,7 @@ async fn create_or_adopt_inner(
                     .as_ref()
                     .map(|r| r.command.clone())
                     .or_else(|| intent.audio.as_ref().map(|r| r.command.clone()))
+                    .or_else(|| intent.library_scan.as_ref().map(|r| r.command.clone()))
             }),
         env: access.as_ref().map(nvidia_env).or_else(|| {
             intent.audio.as_ref().map(|r| {
@@ -1334,7 +1448,15 @@ async fn create_or_adopt_inner(
                 retire_audio_dir(&mut intent, &journal)?;
                 cleanup_audio_dir(&intent)?;
             }
-            journal.discard_definitive()?;
+            if intent.profile == HelperProfile::LibraryScan {
+                journal.delete_completed()?;
+            } else {
+                journal.discard_definitive()?;
+            }
+            *source_missing = intent
+                .library_scan
+                .as_ref()
+                .and_then(|r| missing_bind_source(&error, r));
             return Err(super::classify(error));
         }
         Err(_) => return Err(ErrorKind::UnknownOutcome.into()),
@@ -1354,7 +1476,7 @@ pub(crate) async fn run(
     helper: DiagnosticHelper,
     run: DiagnosticRun,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, Some(run), None, None).await
+    run_inner(config, helper, Some(run), None, None, None, &mut None).await
 }
 
 async fn run_inner(
@@ -1363,9 +1485,19 @@ async fn run_inner(
     run: Option<DiagnosticRun>,
     gpu_probe: Option<GpuProbeRun>,
     audio: Option<AudioRun>,
+    library_scan: Option<LibraryScanRun>,
+    source_missing: &mut Option<usize>,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    let (docker, journal, mut intent) =
-        create_or_adopt_inner(config, helper, run, gpu_probe, audio).await?;
+    let (docker, journal, mut intent) = create_or_adopt_inner(
+        config,
+        helper,
+        run,
+        gpu_probe,
+        audio,
+        library_scan,
+        source_missing,
+    )
+    .await?;
     if intent.phase == HelperPhase::Completed {
         return owned(&intent);
     }
@@ -1445,7 +1577,7 @@ pub(crate) async fn run_gpu_probe(
     helper: DiagnosticHelper,
     run: GpuProbeRun,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, None, Some(run), None).await
+    run_inner(config, helper, None, Some(run), None, None, &mut None).await
 }
 
 pub(crate) async fn run_audio(
@@ -1453,16 +1585,71 @@ pub(crate) async fn run_audio(
     helper: DiagnosticHelper,
     run: AudioRun,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, None, None, Some(run)).await
+    run_inner(config, helper, None, None, Some(run), None, &mut None).await
 }
 
-fn append_raw_bounded(dst: &mut Vec<u8>, bytes: &[u8]) {
-    let room = MAX_LOG_BYTES.saturating_sub(dst.len());
+pub(crate) async fn run_library_scan(
+    config: &RuntimeConfig,
+    helper: DiagnosticHelper,
+    run: LibraryScanRun,
+) -> Result<LibraryScanStart, RuntimeError> {
+    let mut missing = None;
+    match run_inner(config, helper, None, None, None, Some(run), &mut missing).await {
+        Ok(id) => Ok(LibraryScanStart::Started(id)),
+        Err(error) => missing.map(LibraryScanStart::SourceMissing).ok_or(error),
+    }
+}
+
+/// The bind whose source Docker's create refused as absent: status 400 with exactly
+/// moby's `errBindSourceDoesNotExist` text (measured on Engine 29.8). Anything else is
+/// no match, so an unrecognised refusal stays a launch failure.
+fn missing_bind_source(error: &Error, run: &LibraryScanRun) -> Option<usize> {
+    let Error::DockerResponseServerError {
+        status_code: 400,
+        message,
+    } = error
+    else {
+        return None;
+    };
+    run.binds.iter().position(|bind| {
+        bind.source.to_str().is_some_and(|source| {
+            *message
+                == format!(
+                    "invalid mount config for type \"bind\": bind source path does not exist: {source}"
+                )
+        })
+    })
+}
+
+fn append_raw_bounded(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+    let room = cap.saturating_sub(dst.len());
     dst.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+/// A library scan keeps one byte past its cap, so its caller can tell over-cap output
+/// from output that fits.
+fn stdout_cap(intent: &HelperIntent) -> usize {
+    if intent.profile == HelperProfile::LibraryScan {
+        MAX_LIBRARY_SCAN_STDOUT + 1
+    } else {
+        MAX_LOG_BYTES
+    }
+}
+/// The result as the journal keeps it: a library scan's output never reaches disk.
+fn journaled(intent: &HelperIntent, result: &HelperResult) -> HelperResult {
+    if intent.profile == HelperProfile::LibraryScan {
+        HelperResult {
+            exit_code: result.exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    } else {
+        result.clone()
+    }
 }
 async fn final_logs(
     docker: &bollard::Docker,
     id: &OwnedHelperId,
+    stdout_cap: usize,
 ) -> Result<(String, String), RuntimeError> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -1479,9 +1666,11 @@ async fn final_logs(
     );
     while let Some(item) = stream.next().await {
         match item.map_err(super::classify)? {
-            LogOutput::StdOut { message } => append_raw_bounded(&mut stdout, &message),
-            LogOutput::StdErr { message } => append_raw_bounded(&mut stderr, &message),
-            LogOutput::Console { message } => append_raw_bounded(&mut stdout, &message),
+            LogOutput::StdOut { message } => append_raw_bounded(&mut stdout, &message, stdout_cap),
+            LogOutput::StdErr { message } => {
+                append_raw_bounded(&mut stderr, &message, MAX_LOG_BYTES)
+            }
+            LogOutput::Console { message } => append_raw_bounded(&mut stdout, &message, stdout_cap),
             LogOutput::StdIn { .. } => {}
         }
     }
@@ -1520,7 +1709,7 @@ pub(crate) async fn observe(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    let (stdout, stderr) = final_logs(&docker, &id).await?;
+    let (stdout, stderr) = final_logs(&docker, &id, stdout_cap(&intent)).await?;
     if exit.is_none() {
         return Err(ErrorKind::UnknownOutcome.into());
     }
@@ -1530,7 +1719,7 @@ pub(crate) async fn observe(
         stderr,
     };
     intent.phase = HelperPhase::Stopped;
-    intent.result = Some(result.clone());
+    intent.result = Some(journaled(&intent, &result));
     let journal = HelperJournal::acquire(config, &id.operation).await?;
     // The log drain ran without the lease so an explicit cleanup could proceed.
     // Never overwrite that newer cleanup decision with this stale observation.
@@ -1545,6 +1734,7 @@ pub(crate) async fn observe(
         || latest.gpu_probe != intent.gpu_probe
         || latest.profile != intent.profile
         || latest.audio != intent.audio
+        || latest.library_scan != intent.library_scan
     {
         return Err(ErrorKind::UnknownOutcome.into());
     }
@@ -1571,10 +1761,7 @@ pub(crate) async fn stop(config: &RuntimeConfig, id: OwnedHelperId) -> Result<()
     // Stopping a sidecar or a probe is a durable teardown request: record it
     // before touching a daemon that may be unavailable, so recovery reconciles
     // the same immutable container. Diagnostic behavior stays byte-for-byte.
-    let durable_stop = matches!(
-        intent.profile,
-        HelperProfile::Audio | HelperProfile::GpuProbe | HelperProfile::NvidiaGpu
-    );
+    let durable_stop = intent.profile == HelperProfile::Audio || retired_at_boot(intent.profile);
     if durable_stop && intent.phase == HelperPhase::Completed {
         return Ok(());
     }
@@ -1601,7 +1788,7 @@ pub(crate) async fn stop(config: &RuntimeConfig, id: OwnedHelperId) -> Result<()
         journal.write(&intent)?;
         return Ok(());
     }
-    if is_probe_profile(intent.profile)
+    if retired_at_boot(intent.profile)
         && !running
         && exit.is_none()
         && intent.phase == HelperPhase::Stopping
@@ -1730,8 +1917,7 @@ pub(crate) async fn cleanup(config: &RuntimeConfig, id: OwnedHelperId) -> Result
             }) => {
                 retire_audio_dir(&mut intent, &journal)?;
                 cleanup_audio_dir(&intent)?;
-                intent.phase = HelperPhase::Completed;
-                return journal.write(&intent);
+                return complete(&journal, &mut intent);
             }
             Ok(info) => {
                 let _ = read_back(&docker, info, &intent).await?;
@@ -1744,13 +1930,16 @@ pub(crate) async fn cleanup(config: &RuntimeConfig, id: OwnedHelperId) -> Result
         return Err(ErrorKind::Busy.into());
     }
     if intent.result.is_none() {
-        let (stdout, stderr) = final_logs(&docker, &id).await?;
+        let (stdout, stderr) = final_logs(&docker, &id, stdout_cap(&intent)).await?;
         let (_, _, exit) = inspect(&docker, &intent).await?;
-        intent.result = Some(HelperResult {
-            exit_code: exit,
-            stdout,
-            stderr,
-        });
+        intent.result = Some(journaled(
+            &intent,
+            &HelperResult {
+                exit_code: exit,
+                stdout,
+                stderr,
+            },
+        ));
     }
     intent.phase = HelperPhase::CleanupPending;
     journal.write(&intent)?;
@@ -1787,12 +1976,21 @@ pub(crate) async fn cleanup(config: &RuntimeConfig, id: OwnedHelperId) -> Result
         }) => {
             retire_audio_dir(&mut intent, &journal)?;
             cleanup_audio_dir(&intent)?;
-            intent.phase = HelperPhase::Completed;
-            journal.write(&intent)
+            complete(&journal, &mut intent)
         }
         Ok(_) => Err(ErrorKind::UnknownOutcome.into()),
         Err(error) => Err(uncertain_inspection(error)),
     }
+}
+
+/// A library-scan journal is deleted, not kept as a tombstone: an agent that predates
+/// the profile fails closed on it and reads every probe as Busy after a rollback.
+fn complete(journal: &HelperJournal, intent: &mut HelperIntent) -> Result<(), RuntimeError> {
+    intent.phase = HelperPhase::Completed;
+    if intent.profile == HelperProfile::LibraryScan {
+        return journal.delete_completed();
+    }
+    journal.write(intent)
 }
 
 pub(crate) async fn recover(config: &RuntimeConfig) -> Result<(), RuntimeError> {
@@ -1807,6 +2005,12 @@ pub(crate) async fn recover(config: &RuntimeConfig) -> Result<(), RuntimeError> 
 
 fn is_probe_profile(profile: HelperProfile) -> bool {
     matches!(profile, HelperProfile::GpuProbe | HelperProfile::NvidiaGpu)
+}
+
+/// One-shot helpers whose deadline dies with the agent process: boot retirement stops
+/// one still running. A library scan is not a probe: it never makes a probe `Busy`.
+fn retired_at_boot(profile: HelperProfile) -> bool {
+    is_probe_profile(profile) || profile == HelperProfile::LibraryScan
 }
 
 /// Every helper journal under this state root, with the first failure met while
@@ -1889,15 +2093,15 @@ fn another_probe_unreconciled(config: &RuntimeConfig) -> Result<bool, RuntimeErr
         }))
 }
 
-/// Boot-only retirement of the previous agent's recorded GPU probes. A probe's
-/// deadline died with the process that owned it, so one still running is
+/// Boot-only retirement of the previous agent's recorded GPU probes and library-scan
+/// helpers. Their deadline died with the process that owned it, so one still running is
 /// stopped here; routine recovery never does that. Journals of any other
 /// profile are left untouched.
 pub(crate) async fn retire_gpu_probes(config: &RuntimeConfig) -> Result<(), RuntimeError> {
     let (records, mut failure) = scan_journals(config)?;
     let mut operations = Vec::new();
     for intent in records {
-        if intent.phase == HelperPhase::Completed || !is_probe_profile(intent.profile) {
+        if intent.phase == HelperPhase::Completed || !retired_at_boot(intent.profile) {
             continue;
         }
         if current_intent(config, &intent).is_err() {
@@ -1952,6 +2156,10 @@ async fn reconcile_probe(config: &RuntimeConfig, operation: &str) -> Result<(), 
     }
     current_intent(config, &intent)?;
     finish_recorded(config, journal, intent).await
+}
+
+pub(crate) async fn recover_library_scans(config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    recover_profile(config, HelperProfile::LibraryScan).await
 }
 
 pub(crate) async fn recover_audio(config: &RuntimeConfig) -> Result<(), RuntimeError> {

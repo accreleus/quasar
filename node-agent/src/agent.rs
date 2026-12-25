@@ -31,7 +31,7 @@ use crate::session::capture::{self, CaptureRequest, CaptureSlot};
 use crate::session::console_hotplug::ConsoleHotplugWatcher;
 use crate::session::container::{ContainerRuntime, ContainerSpec};
 use crate::session::gc::{self, LiveRefs};
-use crate::session::library_scan::LibraryScanClient;
+use crate::session::library_scan::{HelperMountReader, LibraryScanClient};
 use crate::session::metrics::SessionMetrics;
 use crate::session::mount_policy::MountPolicy;
 use crate::session::runner::{
@@ -7628,7 +7628,10 @@ fn spawn_library_scanner(cp: crate::cp_http::CpClient) -> LibraryScanGuard {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.tick().await; // discard the immediate first tick
         loop {
-            let client = LibraryScanClient::new(cp.clone());
+            let client = LibraryScanClient::with_mount_reader(
+                cp.clone(),
+                std::sync::Arc::new(HelperMountReader::default()),
+            );
             if let Err(e) = tokio::task::spawn_blocking(move || client.run_pass()).await {
                 warn!(
                     token = "library-scan-join-error",

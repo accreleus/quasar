@@ -49,6 +49,9 @@ enum Mode {
     /// #407: holds or reconciles console mode's virtual terminal for the agent
     /// (`session::console_vt`). Spawned as a child; one answer line on stdout.
     ConsoleVt { args: Vec<String> },
+    /// Inside the library-scan helper container (amendment 115): reads `/scan/<n>` and
+    /// prints one JSON reply on stdout (`session::library_scan::helper_main`).
+    LibraryScanHelper { args: Vec<String> },
     /// Builds the encoder branch through the same code a session uses. A hand-typed
     /// `gst-launch` probe shares no code with production and negotiated `profile=main-444`,
     /// which read as a driver regression.
@@ -156,6 +159,9 @@ fn parse_mode(args: &[String]) -> Result<Mode, String> {
             }
         }
         Some(session::console_vt::HELPER_ARG) => Mode::ConsoleVt {
+            args: args[1..].to_vec(),
+        },
+        Some(session::library_scan::HELPER_ARG) => Mode::LibraryScanHelper {
             args: args[1..].to_vec(),
         },
         Some("inject-selftest") => Mode::InjectSelfTest,
@@ -273,6 +279,9 @@ async fn run(mode: Mode) {
         Mode::SessionAnswerer { url } => run_session_answerer(url).await,
         Mode::HomesGc { dry_run } => run_homes_gc(dry_run),
         Mode::ConsoleVt { args } => std::process::exit(session::console_vt::helper_main(&args)),
+        Mode::LibraryScanHelper { args } => {
+            std::process::exit(session::library_scan::helper_main(&args))
+        }
         Mode::ProbeEncoder {
             codec,
             width,
@@ -841,6 +850,7 @@ mod tests {
             ),
             ("homes-gc", "HomesGc"),
             ("console-vt", "ConsoleVt"),
+            ("library-scan-helper", "LibraryScanHelper"),
             ("probe-encoder", "ProbeEncoder"),
             ("inject-selftest", "InjectSelfTest"),
             ("vinput-selftest", "VirtualInputSelfTest"),
