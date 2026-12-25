@@ -222,6 +222,15 @@ running on it.
 
 Docker is not affected, and neither is a restore between two releases after 0.4.1.
 
+### After restoring a pre-update dump
+
+- **Only the control plane goes back.** Agents and recovery actors stay on the newer release. Revert each host from Fleet afterwards.
+- **The history can mislead.** The update you rolled back can still show as succeeded in Fleet ▸ Releases. The control-plane version shown there is correct (#1870).
+- **A host can stay on hold.** If an administrator approved a hardware change on a host after the dump was taken, Fleet shows "Agent journal review" and the host takes no sessions. Uncordoning it or restarting the control plane does not clear this, and 0.6.8 has no repair in the console (#1865).
+- **A setting change can stay pending.** A group of host settings changed after the dump may refuse new changes with `stale_revision` until its revision passes the one the agent already accepted (#1875).
+
+Before you restore, note which host settings changed since the dump.
+
 ### Reverting an agent
 
 A host row also offers **Revert** once that host has one succeeded update behind it: an apply
