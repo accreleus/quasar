@@ -8,9 +8,9 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
-// #1795: the agent's two idle-reap orders, as node-agent/src/session/runner.rs sends
-// them, and what each is stored as. semantics: control-api.md §Session lifecycle fields
-func TestIdleReapOfANeverConnectedSessionIsAFailedLaunch(t *testing.T) {
+// #1795: pins what the agent's two idle-reap report orders (node-agent/src/session/runner.rs)
+// are stored as. semantics: control-api.md §Session lifecycle fields
+func TestIdleReapReportsAreStoredFailedWithTheCodeOrStopped(t *testing.T) {
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

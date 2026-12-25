@@ -5065,7 +5065,7 @@ pub fn run_blocking(
             let ice = readings.0.ice;
             let link = own.link(transports.video.id, client_link(ice, own.ever_connected));
             own.fold(link, now);
-            streamed |= own.ever_connected;
+            streamed |= own.has_connected(transports.video.id, ice_is_connected(ice));
             // #484: charge the never-connected window from the app-presented instant, not
             // the first offer — a cold app boot is 30–50 s. Appless sessions keep the old
             // clock. A replaced transport gets the whole window to connect, from its own
