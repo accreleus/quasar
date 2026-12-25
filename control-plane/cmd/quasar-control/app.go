@@ -618,6 +618,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 
 	authHandler := auth.NewHandler(authSvc, auditStore).
 		WithVersionPolicy(cfg.MinClientVersion, cfg.LatestClientVersion).
+		WithMediaEngineFloor(cfg.MinGStreamerVersion).
 		WithTrustedProxies(cfg.TrustedProxies).
 		WithPublicBaseURL(cfg.PublicBaseURL).
 		WithLogger(log)
@@ -633,7 +634,8 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	crudHandler.SetSessionRevoker(coordinator.StopUnentitledSessions)
 	sessionHandler := session.NewHandler(coordinator, sessionStore, auditStore).
 		WithPublicBaseURL(cfg.PublicBaseURL).
-		WithICEServers(cfg.ICEServers)
+		WithICEServers(cfg.ICEServers).
+		WithMediaEngineGate(authHandler.RequireMediaEngine)
 	// #509: log the state either way - "none configured" is the default and also the
 	// whole explanation for a WAN session that negotiates but never gets media.
 	// Credentials must stay redacted.

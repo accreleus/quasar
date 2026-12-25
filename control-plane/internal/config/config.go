@@ -183,6 +183,7 @@ type Config struct {
 	// clients sending no version always proceed. Min is a hard floor (426
 	// client_too_old at login), Latest is advisory and client-enforced.
 	MinClientVersion    string // QUASAR_MIN_CLIENT_VERSION
+	MinGStreamerVersion string // QUASAR_MIN_GSTREAMER_VERSION
 	LatestClientVersion string // QUASAR_LATEST_CLIENT_VERSION
 
 	// Cover artwork (UI-P7) ships dark: an empty ArtworkAPIKey constructs no
@@ -521,6 +522,12 @@ func Load() (*Config, error) {
 	}
 	if c.LatestClientVersion != "" && !semver.Valid(c.LatestClientVersion) {
 		return nil, fmt.Errorf("QUASAR_LATEST_CLIENT_VERSION %q: must be MAJOR.MINOR.PATCH semver", c.LatestClientVersion)
+	}
+	// Fails startup for the same reason as the client floor: a floor that does
+	// not parse would let every client through unnoticed.
+	c.MinGStreamerVersion = os.Getenv("QUASAR_MIN_GSTREAMER_VERSION")
+	if c.MinGStreamerVersion != "" && !semver.Valid(c.MinGStreamerVersion) {
+		return nil, fmt.Errorf("QUASAR_MIN_GSTREAMER_VERSION %q: must be MAJOR.MINOR.PATCH", c.MinGStreamerVersion)
 	}
 
 	c.ArtworkDir = envOr("QUASAR_ARTWORK_DIR", "/var/lib/quasar-control/artwork")

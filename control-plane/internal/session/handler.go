@@ -44,6 +44,16 @@ type Handler struct {
 	iceServers []ice.Server
 	// requireAuth is kept so the event stream can re-run it on each heartbeat.
 	requireAuth func(http.Handler) http.Handler
+	// mediaGate wraps the routes that hand out a stream (control-api.md §Media
+	// engine); nil is no gate.
+	mediaGate func(http.Handler) http.Handler
+}
+
+// WithMediaEngineGate sets the middleware run, inside the auth middleware, on
+// launch and the two reconnect mints.
+func (h *Handler) WithMediaEngineGate(gate func(http.Handler) http.Handler) *Handler {
+	h.mediaGate = gate
+	return h
 }
 
 // capacityExhaustedRetryAfterSeconds is the Retry-After on a 503
@@ -92,13 +102,17 @@ func (h *Handler) recordActivity(ctx context.Context, actor, action, targetType,
 
 // Register wires the session routes onto mux. All require authentication.
 func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http.Handler, requireAdmin ...func(http.Handler) http.Handler) {
-	mux.Handle("POST /v1/sessions", requireAuth(http.HandlerFunc(h.handleLaunch)))
+	streamAuth := requireAuth
+	if h.mediaGate != nil {
+		streamAuth = func(next http.Handler) http.Handler { return requireAuth(h.mediaGate(next)) }
+	}
+	mux.Handle("POST /v1/sessions", streamAuth(http.HandlerFunc(h.handleLaunch)))
 	mux.Handle("GET /v1/sessions", requireAuth(http.HandlerFunc(h.handleList)))
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
 	h.requireAuth = requireAuth
 	mux.Handle("GET /v1/sessions/{id}/events", requireAuth(http.HandlerFunc(h.handleEvents)))
-	mux.Handle("POST /v1/sessions/{id}/signaling-token", requireAuth(http.HandlerFunc(h.handleSignalingToken)))
-	mux.Handle("POST /v1/sessions/{id}/transport-token", requireAuth(http.HandlerFunc(h.handleTransportToken)))
+	mux.Handle("POST /v1/sessions/{id}/signaling-token", streamAuth(http.HandlerFunc(h.handleSignalingToken)))
+	mux.Handle("POST /v1/sessions/{id}/transport-token", streamAuth(http.HandlerFunc(h.handleTransportToken)))
 	stop := requireAuth(http.HandlerFunc(h.handleStop))
 	mux.HandleFunc("DELETE /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		// Count authentication against the budget and leave time to write the response.
