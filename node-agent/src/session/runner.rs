@@ -5837,7 +5837,8 @@ fn compute_bytes_used(cfg: &SessionConfig) -> Option<u64> {
 
 /// [`compute_bytes_used`] for a session's own end. `None`, with no walk, where the agent
 /// discards the size (`SessionManager::release_terminal`): a held runtime, or a declined one,
-/// whose adoption channel the agent closed (`RunningHandle::release`).
+/// whose adoption channel the agent closed (`RunningHandle::release`). A warm-up's channel is
+/// closed from launch, and nothing reads its size.
 fn reported_bytes_used(
     cfg: &SessionConfig,
     held: bool,

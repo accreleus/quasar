@@ -251,6 +251,49 @@ fn a_parked_session_is_never_reaped_or_revealed_and_a_claim_streams_on_it() {
     end(session, &mut b);
 }
 
+/// #1800: a parked runtime the agent declined ends with no size, as nobody reads it; one that
+/// ends by itself reports its home's.
+#[test]
+fn a_declined_parked_session_ends_without_measuring_its_home() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, declined, size) in [("kept", false, Some(128)), ("declined", true, None)] {
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::write(runtime.path().join("quasar-launch-helper"), b"").unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        let home = homes.path().join("u1");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("save"), [0u8; 128]).unwrap();
+        let mut session = Session::start_with(tag, Duration::from_secs(60), |cfg| {
+            cfg.runtime_dir = runtime.path().to_str().unwrap().into();
+            cfg.kind = Some(SessionKind::Parked);
+            cfg.home_root = homes.path().to_str().unwrap().into();
+            cfg.container = Some(ContainerSpec {
+                mounts: vec![format!("{}:/home/quasar:rw", home.display())],
+                ..app("-silent")
+            });
+        });
+        session.mute = true;
+        let mut nobody = Peer::new();
+        let offered = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+            s.offers == [1, 1]
+        });
+        assert!(offered, "{tag}: offers per PC: {:?}", session.offers);
+
+        if declined {
+            // As `RunningHandle::release` does: the channel closes before the stop.
+            session.adopt = std::sync::mpsc::channel().0;
+        }
+        session.stop.store(true, Ordering::SeqCst);
+        match session.ends_within(Duration::from_secs(20)) {
+            Some(SessionEvent::Stopped { bytes_used, .. }) => assert_eq!(bytes_used, size, "{tag}"),
+            other => panic!("{tag}: ended with {other:?}"),
+        }
+    }
+}
+
 /// Amendment 111 G10 through the runner: a restart offer the parked session's client never
 /// answered is not what the adopting session is sent. It gets an offer of its own.
 #[test]
@@ -272,8 +315,20 @@ fn an_adoption_sends_a_new_offer_not_the_previous_clients_waiting_one() {
         s.offers == [1, 1]
     });
     assert!(offered, "offers per PC: {:?}", session.offers);
-    // Past G2: `webrtcbin` holds its first offer, so the request makes the next one.
-    session.pump(&mut nobody, Duration::from_millis(500), |_, _| false);
+    // Past G2: a candidate leaves only once `webrtcbin` holds its first offer, so the request
+    // makes the next one.
+    let holds_its_offer = session.pump(&mut nobody, Duration::from_secs(10), |s, _| {
+        s.log.iter().any(|e| {
+            matches!(
+                e,
+                SessionEvent::Signaling(SignalMsg::Ice {
+                    pc: Some(PcId::Video),
+                    ..
+                })
+            )
+        })
+    });
+    assert!(holds_its_offer, "the video transport sent no candidate");
     session.send_signal(SignalMsg::RestartIce {
         pc: Some(PcId::Video),
     });

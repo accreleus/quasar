@@ -393,23 +393,37 @@ fn g9_the_runner_offers_once_for_a_joined_restart_when_the_page_goes_away() {
         return;
     }
     let _serial = serial();
-    let mut session = Session::start("g9runner", Duration::from_secs(600));
-    let mut a = Peer::new();
-    let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
-    assert!(up, "the peer never streamed: {}", describe(&a));
     let video = PcId::Video as usize;
-    assert_eq!(session.offer_seqs[video], [Some(1)]);
+    // The second request joins only while offer 2 is on its way out, so a runner paused between
+    // the two answers it with offer 2 again: that try says nothing about G9.
+    let (mut session, mut a, asked) = (0..3)
+        .find_map(|n| {
+            let mut session = Session::start(&format!("g9runner{n}"), Duration::from_secs(600));
+            let mut a = Peer::new();
+            let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
+            assert!(up, "the peer never streamed: {}", describe(&a));
+            assert_eq!(session.offer_seqs[video], [Some(1)]);
 
-    // The restart offer is never answered, and the second request joins it (G3).
-    session.mute = true;
-    let asked = Instant::now();
-    for _ in 0..2 {
-        session.send_signal(SignalMsg::RestartIce {
-            pc: Some(PcId::Video),
-        });
-    }
-    session.pump(&mut a, Duration::from_secs(1), |_, _| false);
-    assert_eq!(session.offer_seqs[video], [Some(1), Some(2)], "G1, G3");
+            // The restart offer is never answered.
+            session.mute = true;
+            let asked = Instant::now();
+            for _ in 0..2 {
+                session.send_signal(SignalMsg::RestartIce {
+                    pc: Some(PcId::Video),
+                });
+            }
+            session.pump(&mut a, Duration::from_secs(5), |s, _| s.offers[video] == 2);
+            session.pump(&mut a, Duration::from_millis(500), |_, _| false);
+            if session.offer_seqs[video] == [Some(1), Some(2)] {
+                return Some((session, a, asked));
+            }
+            // Dropping a session does not wait for its runner.
+            session.stop.store(true, Ordering::SeqCst);
+            let ended = session.ends_within(Duration::from_secs(20));
+            assert!(ended.is_some(), "the runner never ended");
+            None
+        })
+        .expect("G3: the second request never joined");
 
     close_as_a_browser(&mut session, &mut a);
     let mut nobody = Peer::new();
