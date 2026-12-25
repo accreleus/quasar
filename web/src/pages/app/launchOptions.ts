@@ -122,6 +122,17 @@ const CODEC_ORDER: readonly CatalogCodec[] = ["h264", "hevc", "av1"];
 // Copy comes from the code (reasonSentence); the message is never shown.
 const NOT_DECODABLE: ProfileReason = { code: "codec_not_supported", message: "" };
 
+const PERF_FAILED = "historical_client_performance_failed";
+const RETRY_DUE: ProfileReason = { code: "performance_retry_due", message: "" };
+
+/** A profile due a retry carries PERF_FAILED on top of its top rung's own reasons; one whose
+ * top rung merely failed to decode only repeats that rung's, and Auto starts below it (#1830). */
+function autoReasons(p: LaunchProfileEvaluation, top: ProfileEvaluation | undefined): ProfileReason[] {
+  const count = (rs: readonly ProfileReason[] = []) => rs.filter((r) => r.code === PERF_FAILED).length;
+  if (p.eligibility !== "risky" || count(p.reasons) <= count(top?.reasons)) return p.reasons;
+  return [RETRY_DUE, ...p.reasons.filter((r) => r.code !== PERF_FAILED)];
+}
+
 /** The most PyroWave uses at a stream height and frame rate: the formula of
  * record in codec-pyrowave.md §Rate, before the profile's Maximum bitrate cap
  * (which the profiles response does not carry), so an upper bound. */
@@ -168,7 +179,7 @@ export function buildOptionSpace(
       bitrateKbps: viaPyroWave ? pyrowaveTargetKbps(p.nominal.height, p.nominal.fps) : p.nominal.bitrate_kbps,
       profileId: p.id,
       eligibility: undecodable ? "ineligible" : p.eligibility,
-      reasons: undecodable ? [NOT_DECODABLE, ...p.reasons] : p.reasons,
+      reasons: undecodable ? [NOT_DECODABLE, ...p.reasons] : autoReasons(p, rungs[0]),
       recommended: p.id === recommendedId && !undecodable,
       pyrowave: p.pyrowave,
       viaPyroWave,
@@ -429,9 +440,10 @@ const REASON_COPY: Record<string, ReasonCopy> = {
   },
   historical_client_performance_failed: {
     hard: "This device couldn't keep up with this option last time it ran. Pick a lower quality.",
-    // Risky covers a profile due a retry and one whose best format failed and starts lower.
-    // Only a run clears the mark, so the line must not steer away from one.
-    soft: "This didn't run well on this device last time. You can try it again.",
+  },
+  // Not a wire code (autoReasons). Only a run clears the mark, so the line must not steer away from one.
+  performance_retry_due: {
+    hard: "This didn't run well on this device last time. You can try it again.",
   },
   profile_disallows: { hard: "This profile doesn't allow PyroWave." },
   host_no_pyrowave: { hard: "No host here can stream PyroWave right now." },

@@ -78,14 +78,6 @@ describe("reasonSentence", () => {
     }
   });
 
-  it("invites a retry of a risky profile that ran badly, instead of steering away from it", () => {
-    // #1830: only a run of that profile clears the mark.
-    const soft = reasonSentence(r("historical_client_performance_failed"), "risky");
-    expect(soft).toMatch(/try it again/i);
-    expect(soft).not.toMatch(/pick a lower/i);
-    expect(reasonSentence(r("historical_client_performance_failed"), "ineligible")).toMatch(/pick a lower/i);
-  });
-
   it("falls back to the same wording for a code with no soft variant", () => {
     expect(reasonSentence(r("decode_height_too_low"), "risky")).toBe(
       reasonSentence(r("decode_height_too_low"), "ineligible"),

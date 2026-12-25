@@ -116,10 +116,11 @@ const ClientPerfFailureExpiry = 14 * 24 * time.Hour
 
 // PresentationRetryAfter is how long a presentation fail hides its chain. Past
 // it the chain is offered as risky until the fail clears or expires: only a run
-// on that chain can write the clearing pass (#1830). A failed retry renews
-// updated_at and hides the chain again: at most one recorded failure per
-// period. Decode fails get no retry: clamp 4 picks rungs unasked, and an
-// undecodable one is a black stream.
+// on that chain can write the clearing pass (#1830). A failing session renews
+// updated_at on every sustained sample, so the chain is hidden again from its
+// last one. Admins and launches with a stream size, fps, bitrate or
+// h264_profile skip the gate and can renew it sooner. Decode fails get no
+// retry: clamp 4 picks rungs unasked, and an undecodable one is a black stream.
 const PresentationRetryAfter = 24 * time.Hour
 
 // activeFailSQL is the predicate, on alias h, for a fail row that still counts:

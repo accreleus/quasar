@@ -15,8 +15,10 @@ package profile
 // The counterweight, without which the inversion would silently recommend a "4K"
 // profile that always streams 1080p: a launch profile whose TOP rung is
 // ineligible while a lower one is not is classified `risky`, NOT `eligible`.
-// recommend() only ever picks a fully eligible entry, so a launch profile that
-// is *going* to fall through can never become the recommendation.
+// With a fresh probe recommendLaunch picks a fully eligible entry when there is
+// one, so a launch profile that is *going* to fall through is not recommended
+// over it. With no fresh probe, or nothing eligible, it names a fallback
+// whatever its verdict, with low confidence.
 
 // LaunchProfile is an ordered chain of stream-profile rungs, best first. Rungs
 // is in `position` order (position 1 = tried first) and is never empty for a
