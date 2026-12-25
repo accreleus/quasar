@@ -545,7 +545,31 @@ impl PolicyAgent {
         }
         policy_catalog::compose_groups(settings, snapshots).map_err(str::to_string)?;
         self.mark_ladder_choices(settings);
+        if self.journal.ever_accepted_typed.contains("hardware") {
+            if let Some(active) = self.journal.active_groups.get("hardware") {
+                self.mark_encoder_choice(settings, &active.digest);
+            }
+        }
         Ok(())
+    }
+
+    /// `apply_json` takes every typed encoder as chosen. It is still the auto-selected
+    /// default when the hardware record behind `digest` says `automatic`, or `deployment`
+    /// over a blank env: only then may a GPU fall back from it (#1784).
+    /// shortcut: a seeded snapshot has no record, so it counts as chosen and never falls
+    /// back until the hardware group is saved once.
+    fn mark_encoder_choice(&self, settings: &mut RuntimeSettings, digest: &str) {
+        let source = self
+            .journal
+            .records
+            .values()
+            .find(|record| record.group == "hardware" && record.digest == digest)
+            .and_then(|record| record.settings["encoder"]["source"].as_str());
+        settings.encoder_auto = match source {
+            Some("automatic") => true,
+            Some("deployment") => self.deployment_baseline.encoder_auto,
+            _ => false,
+        };
     }
 
     /// `apply_json` marks every ladder value it is given as set, but a typed group's
@@ -797,18 +821,23 @@ impl PolicyAgent {
                     .map(BootPreparation::Complete);
             }
         }
-        let target = if recovering {
-            record
+        let (target, digest) = if recovering {
+            let known_good = record
                 .known_good
                 .as_ref()
-                .ok_or(std::io::Error::other("recovery target missing"))?
-                .resolved_settings
-                .clone()
+                .ok_or(std::io::Error::other("recovery target missing"))?;
+            (
+                known_good.resolved_settings.clone(),
+                known_good.digest.as_str(),
+            )
         } else {
-            record.resolved_settings.clone()
+            (record.resolved_settings.clone(), record.digest.as_str())
         };
         let mut next = settings.clone();
         let result = compose_candidate(&mut next, &record.group, &target);
+        if record.group == "hardware" {
+            self.mark_encoder_choice(&mut next, digest);
+        }
         let readback_ok = result.is_ok()
             && target.as_object().is_some_and(|values| {
                 let actual = next.deployment_map();
@@ -2764,6 +2793,56 @@ mod tests {
             disk.records[id].digest
         );
         assert!(disk.records[id].verified_at.is_some());
+    }
+
+    /// #1784: a typed `vulkan` is the auto-selected default only when its recorded choice
+    /// says so, at the startup proof and on every later start.
+    #[test]
+    fn a_typed_encoder_is_auto_selected_only_when_its_choice_was() {
+        let id = "00000000-0000-4000-8000-000000000110";
+        let settled = |choice: Value, env: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("policy.json");
+            let hardware = json!({"encoder":"vulkan","render_node":"software","cuda_device":0});
+            let mut attempt = record("hardware", "2", "awaiting_startup", 2, hardware);
+            attempt.scope = "restart".into();
+            attempt.settings = json!({"encoder": choice});
+            let mut journal = Journal::default();
+            journal.records.insert(id.into(), attempt);
+            fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+            let start = || {
+                let mut runtime = RuntimeSettings::baseline_with(&|_| None);
+                runtime.encoder = crate::session::EncoderChoice::Vulkan;
+                runtime.encoder_auto = env.is_none();
+                runtime
+            };
+            let boot = PolicyAgent::bootstrap(&path).unwrap();
+            let mut runtime = start();
+            let mut agent = open_at(&path, &mut runtime);
+            let BootPreparation::Verify(readback) = agent.prepare_boot(&boot, &runtime).unwrap()
+            else {
+                panic!("the candidate must be proved at startup");
+            };
+            let at_proof = readback.settings().encoder_auto;
+            agent.complete_boot(*readback, true, &mut runtime).unwrap();
+            assert_eq!(runtime.encoder_auto, at_proof);
+            let mut journal = Journal::load(&fs::read(&path).unwrap()).unwrap();
+            journal.ever_accepted_typed.insert("hardware".into());
+            fs::write(&path, serde_json::to_vec(&journal.on_disk()).unwrap()).unwrap();
+            let mut later = start();
+            open_at(&path, &mut later);
+            assert_eq!(later.encoder_auto, at_proof, "a later start agrees");
+            at_proof
+        };
+        assert!(settled(json!({"source":"automatic"}), None));
+        assert!(settled(json!({"source":"automatic"}), Some("vulkan")));
+        assert!(settled(json!({"source":"deployment"}), None));
+        assert!(!settled(json!({"source":"deployment"}), Some("vulkan")));
+        assert!(!settled(
+            json!({"source":"explicit","value":"vulkan"}),
+            None
+        ));
     }
 
     #[test]
