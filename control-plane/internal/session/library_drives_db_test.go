@@ -492,7 +492,7 @@ func TestAnAgentsDriveFailureIsAcceptedOnlyForASessionThatCarriesTheDrive(t *tes
 		id := launched(t, f)
 		report(f, id, failureDriveUnavailable, `{"id":"`+drive+`","reason":"marker_missing"}`)
 		detail, code := "agent detail", "app_exited"
-		if _, _, err := f.store.transitionFromHost(ctx, id, f.hostID, StateFailed, &detail, &agentText, &code, nil, nil); err != nil {
+		if _, _, err := f.store.transitionFromHost(ctx, id, f.hostID, StateFailed, &detail, &agentText, &code, nil, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.store.SetFailureDetail(ctx, id, &code, &tail); err != nil {
@@ -590,6 +590,69 @@ func TestAFolderIsBoundAtFirstRunningAndDetachedWhenItNeverRan(t *testing.T) {
 			t.Errorf("second launch's set = %+v, want the same folder %s with created true", set, first)
 		}
 	})
+}
+
+// wantRelease asserts that a release of the retired drive is refused in_use, or accepted.
+func (f *warmFixture) wantRelease(t *testing.T, when, drive string, accepted bool) {
+	t.Helper()
+	err := librarydrive.NewStore(f.pool).Release(context.Background(), "", drive)
+	var refused librarydrive.ConflictError
+	if inUse := errors.As(err, &refused) && refused.Reason == "in_use"; accepted && err != nil || !accepted && !inUse {
+		t.Fatalf("release %s = %v, want accepted=%v or in_use", when, err, accepted)
+	}
+}
+
+// A failed adopter whose stop nobody answered may have the drive's folder mounted. No hold
+// names it here, so its durable mark alone refuses the release, on any coordinator.
+// Red when mayRunSQL loses adopter_stop_pending, or, on the stop count, when the reconcile
+// scan loses owedAdopterStopsSQL and a lost stop reserves the root for good.
+func TestAReleaseWaitsForAFailedAdoptersOwnProof(t *testing.T) {
+	f, drive := newDriveFixture(t)
+	ctx := context.Background()
+	k, q := f.lostStartAck(t)
+	if set := f.driveSetOf(t, q); len(set) != 1 || set[0].ID != drive {
+		t.Fatalf("the adopter's set = %+v, want the one drive", set)
+	}
+	f.proof(k)
+	f.clearHolds(t)
+	must(t, librarydrive.NewStore(f.pool).Retire(ctx, "", drive))
+	f.wantRelease(t, "with the failed adopter's stop pending", drive, false)
+
+	f.restart(t)
+	f.wantRelease(t, "on the restarted control plane", drive, false)
+	f.coord.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{f.disp})
+	if n := f.disp.stopsFor(q); n != 1 {
+		t.Fatalf("reconcile sent %d stops for an adopter no hold names, want 1", n)
+	}
+	f.proof(q)
+	f.wantRelease(t, "after the failed adopter's own proof", drive, true)
+}
+
+// A session the teardown bound ended while its host still lists it may have the folder mounted.
+// Red when mayRunSQL loses teardown_held.
+func TestAReleaseWaitsForAHeldTeardown(t *testing.T) {
+	f, drive := newDriveFixture(t)
+	ctx := context.Background()
+	id := f.startedLaunch(t, f.steam)
+	if _, err := f.coord.Stop(ctx, id, "user_requested"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if _, err := f.store.EndOverdueStop(ctx, id); err != nil {
+		t.Fatalf("end the overdue stop: %v", err)
+	}
+	f.clearHolds(t)
+	must(t, librarydrive.NewStore(f.pool).Retire(ctx, "", drive))
+	f.wantRelease(t, "with the teardown held", drive, false)
+
+	f.restart(t)
+	if _, err := f.store.ReleaseTeardownHolds(ctx, f.hostID, []string{id}); err != nil {
+		t.Fatalf("heartbeat that lists the session: %v", err)
+	}
+	f.wantRelease(t, "on the restarted control plane, the host still listing it", drive, false)
+	if ids, err := f.store.ReleaseTeardownHolds(ctx, f.hostID, []string{}); err != nil || !slices.Equal(ids, []string{id}) {
+		t.Fatalf("released teardown holds = %v, %v, want %s", ids, err, id)
+	}
+	f.wantRelease(t, "once the host no longer lists it", drive, true)
 }
 
 // Rule 5: a sharing desktop that does not run as the drive's identity is scheduled without
@@ -719,7 +782,7 @@ func TestAParkedRowRecordsItsMountSources(t *testing.T) {
 	if !known || !covers {
 		t.Errorf("parked row: mount record known=%v, covers the adopted runtime's=%v; want both", known, covers)
 	}
-	_, err := librarydrive.NewStore(f.pool).Create(ctx, librarydrive.Write{Name: "More", AppID: f.steam,
+	_, err := librarydrive.NewStore(f.pool).Create(ctx, "", librarydrive.Write{Name: "More", AppID: f.steam,
 		HostID: f.hostID, HostPath: "/mnt/more", ContainerPath: "/more", Enabled: true})
 	var refused librarydrive.ConflictError
 	if errors.As(err, &refused) && refused.Reason == "in_use" {

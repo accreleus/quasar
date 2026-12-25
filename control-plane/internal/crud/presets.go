@@ -183,7 +183,6 @@ func (s *store) createRuntimePreset(ctx context.Context, w presetWrite) (Runtime
 	for i := range args {
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 	}
-	var id string
 	q := fmt.Sprintf(`INSERT INTO runtime_presets (%s) VALUES (%s) RETURNING id::text`,
 		strings.Join(cols, ", "), strings.Join(placeholders, ", "))
 	id, err := s.writePreset(ctx, w.Mounts, q, args)

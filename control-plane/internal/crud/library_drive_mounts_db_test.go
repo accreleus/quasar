@@ -28,9 +28,14 @@ func TestAppDeleteWithADriveNeverTakesItsHostRow(t *testing.T) {
 	_, err = held.Exec(ctx, `SELECT 1 FROM hosts WHERE id=$1::uuid FOR UPDATE`, ids.hostID)
 	mustExec(t, err)
 
-	_, retired, err := s.deleteApp(ctx, ids.appID, false)
-	if err != nil || len(retired) != 1 || retired[0] != driveID {
-		t.Fatalf("app delete beside a held host row = %v, %v; want the drive retired without a wait", retired, err)
+	if _, err := s.deleteApp(ctx, "", ids.appID, false); err != nil {
+		t.Fatalf("app delete beside a held host row: %v; want the drive retired without a wait", err)
+	}
+	var audited bool
+	mustExec(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM admin_activity WHERE action='app.delete' AND target_id=$1
+		AND details->'retired_library_drives' ? $2)`, ids.appID, driveID).Scan(&audited))
+	if !audited {
+		t.Error("the app.delete audit row does not name the drive it retired")
 	}
 	var kept bool
 	mustExec(t, pool.QueryRow(ctx, `SELECT retired_at IS NOT NULL AND app_id IS NULL FROM library_drives WHERE id=$1::uuid`, driveID).Scan(&kept))

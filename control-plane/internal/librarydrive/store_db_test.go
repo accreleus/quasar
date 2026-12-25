@@ -21,7 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
-	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/migrate"
 	"github.com/accreleus/quasar/control-plane/migrations"
@@ -118,7 +118,7 @@ func newHarness(t *testing.T) *harness {
 
 	ah := auth.NewHandler(svc)
 	mux := http.NewServeMux()
-	NewHandler(h.store, audit.NewStore(pool), h).Register(mux, func(next http.Handler) http.Handler {
+	NewHandler(h.store, h).Register(mux, func(next http.Handler) http.Handler {
 		return ah.RequireAuth(ah.RequireAdmin(next))
 	})
 	h.srv = httptest.NewServer(mux)
@@ -244,6 +244,12 @@ func (h *harness) hold(sessionID string) {
 		ON CONFLICT (user_id, canonical_app_id) DO UPDATE SET pending_home_session_id = EXCLUDED.pending_home_session_id,
 			pending_home_token = EXCLUDED.pending_home_token, pending_home_started_at = EXCLUDED.pending_home_started_at`,
 		h.userID, h.steam, h.host, sessionID)
+}
+
+// mark sets one of the durable columns that keep an ended session's runtime in question.
+func (h *harness) mark(sessionID, column string) {
+	h.t.Helper()
+	h.exec(`UPDATE sessions SET `+column+` = true WHERE id = $1::uuid`, sessionID)
 }
 
 // reset drops every session, hold and drive, keeping the apps, the host and the users.
@@ -467,6 +473,10 @@ func TestDeclareRefusedWhileARuntimeMayStillBeBound(t *testing.T) {
 		{"an ended session held for cleanup", func() { h.hold(h.session(h.host, "stopped", []string{"/mnt/games"})) }, true},
 		{"an ended held session with no record", func() { h.hold(h.session(h.host, "failed", nil)) }, true},
 		{"a hold whose session row is missing", func() { h.hold(missingSession) }, true},
+		// Red when mayRunSQL loses teardown_held or adopter_stop_pending.
+		{"an ended session its host still lists", func() { h.mark(h.session(h.host, "stopped", []string{"/mnt/games"}), "teardown_held") }, true},
+		{"a failed adopter that owes its proof", func() { h.mark(h.session(h.host, "failed", []string{"/mnt/games"}), "adopter_stop_pending") }, true},
+		{"a failed adopter that owes its proof, with another source", func() { h.mark(h.session(h.host, "failed", []string{"/srv/other"}), "adopter_stop_pending") }, false},
 		{"an ended session that holds nothing", func() { h.session(h.host, "stopped", []string{"/mnt/games"}) }, false},
 		{"an ended session with no record that holds nothing", func() { h.session(h.host, "failed", nil) }, false},
 		{"a live session on another host", func() { h.session(other, "running", []string{"/mnt/games"}) }, false},
@@ -695,6 +705,12 @@ func TestDeleteRetiresAndReleaseForgets(t *testing.T) {
 	h.hold(missingSession)
 	release("a hold on the host names a session whose row is missing", true)
 	h.exec(clearHolds)
+	// Red when Release stops reading mayRunSQL's two columns.
+	for _, column := range []string{"teardown_held", "adopter_stop_pending"} {
+		h.mark(live, column)
+		release("its ended session has "+column, true)
+		h.exec(`UPDATE sessions SET `+column+` = false WHERE id = $1::uuid`, live)
+	}
 	// Another drive's live session does not hold this one.
 	h.session(h.host, "running", []string{}, missingSession)
 	release("nothing holds it", false)
@@ -714,6 +730,57 @@ func TestDeleteRetiresAndReleaseForgets(t *testing.T) {
 	}
 	if status, _, raw := h.do("POST", "/v1/admin/library-drives", h.admin, driveBody("Again", h.steam, h.host, "/mnt/games", "/mnt/again")); status != http.StatusCreated {
 		t.Errorf("a released root can be declared again: %d %s", status, raw)
+	}
+}
+
+// All five drive writes and their audit row are one transaction (#1856): a write whose row
+// cannot be stored is not made, and the repeat records one row.
+// Red for a write whose recordTx is replaced by a record after the commit.
+func TestDriveWritesCommitWithTheirAuditRow(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	w := Write{Name: "Games", AppID: h.steam, HostID: h.host, HostPath: "/mnt/games", ContainerPath: "/mnt/library", Enabled: true}
+	var id string
+	renamed := "Fast disk"
+	for _, tc := range []struct {
+		action string
+		write  func() error
+		made   string // true once the write is stored; $1 is the drive's id
+	}{
+		{"create", func() error {
+			d, err := h.store.Create(ctx, "", w)
+			if err == nil {
+				id = d.ID
+			}
+			return err
+		}, `SELECT EXISTS (SELECT 1 FROM library_drives WHERE $1::text = '' OR id::text = $1::text)`},
+		{"update", func() error { _, err := h.store.Patch(ctx, "", id, &renamed, nil); return err },
+			`SELECT name = 'Fast disk' FROM library_drives WHERE id::text = $1::text`},
+		{"assign", func() error { _, err := h.store.Assign(ctx, "", id, []Subject{{Type: "all"}}); return err },
+			`SELECT EXISTS (SELECT 1 FROM library_drive_assignments WHERE drive_id::text = $1::text)`},
+		{"delete", func() error { return h.store.Retire(ctx, "", id) },
+			`SELECT retired_at IS NOT NULL FROM library_drives WHERE id::text = $1::text`},
+		{"release", func() error { return h.store.Release(ctx, "", id) },
+			`SELECT NOT EXISTS (SELECT 1 FROM library_drives WHERE id::text = $1::text)`},
+	} {
+		var made bool
+		lift := audittest.Refuse(t, h.pool, "library_drive."+tc.action)
+		if err := tc.write(); err == nil {
+			t.Fatalf("%s with its audit row refused succeeded", tc.action)
+		}
+		if h.scan(&made, tc.made, id); made {
+			t.Errorf("%s was stored without its audit row", tc.action)
+		}
+		lift()
+		if err := tc.write(); err != nil {
+			t.Fatalf("%s: %v", tc.action, err)
+		}
+		if h.scan(&made, tc.made, id); !made {
+			t.Errorf("%s was not stored", tc.action)
+		}
+		if n := audittest.Count(t, h.pool, "library_drive."+tc.action, id); n != 1 {
+			t.Errorf("%s has %d audit rows, want 1", tc.action, n)
+		}
 	}
 }
 
@@ -760,7 +827,7 @@ func TestAssignLocksItsUsersBeforeTheAssignments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	user := Subject{Type: "user", ID: &h.userID}
-	if _, _, err := h.store.Assign(ctx, id, []Subject{user}); err != nil {
+	if _, err := h.store.Assign(ctx, "", id, []Subject{user}); err != nil {
 		t.Fatal(err)
 	}
 	// A user delete from its DELETE on: the users row, then the cascade.
@@ -774,7 +841,7 @@ func TestAssignLocksItsUsersBeforeTheAssignments(t *testing.T) {
 	}
 	assigned := make(chan error, 1)
 	go func() {
-		_, _, err := h.store.Assign(ctx, id, []Subject{user, {Type: "all"}})
+		_, err := h.store.Assign(ctx, "", id, []Subject{user, {Type: "all"}})
 		assigned <- err
 	}()
 	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
@@ -814,7 +881,7 @@ func TestDrivePostWaitsOnAHostDelete(t *testing.T) {
 	}
 	posted := make(chan error, 1)
 	go func() {
-		_, err := h.store.Create(ctx, Write{Name: "B", AppID: h.steam, HostID: h.host, HostPath: "/mnt/b", ContainerPath: "/mnt/b", Enabled: true})
+		_, err := h.store.Create(ctx, "", Write{Name: "B", AppID: h.steam, HostID: h.host, HostPath: "/mnt/b", ContainerPath: "/mnt/b", Enabled: true})
 		posted <- err
 	}()
 	deadline := time.Now().Add(10 * time.Second)

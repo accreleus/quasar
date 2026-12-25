@@ -40,9 +40,18 @@ func (s *Store) ClearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 // (clearQualifiedHomeHolds) says it is not. A row that ran needs no mark: its first non-terminal
 // report moved the hold to it (transitionCore). One that only reported `starting` has the hold
 // too, and is marked all the same; its own proof clears both.
-// A mark left behind cannot strand a home: it holds nothing itself, and a hold it takes over is
-// on a terminal row, whose stop ReconcilePendingHomes repeats until the agent answers.
+// A mark left behind strands neither a home nor a library drive's root (librarydrive mayRunSQL
+// reads it): ReconcilePendingHomes repeats the row's stop until the agent answers, through the
+// hold it took over or, with no hold, through owedAdopterStopsSQL.
 const adopterOwesProofSQL = `adopt_session_id IS NOT NULL AND started_at IS NULL`
+
+// owedAdopterStopsSQL is the ended adopters on host $1 that owe a proof no hold scan asks for:
+// an app with no managed home has no claim. An adopter whose hold is still on the runtime it
+// was to adopt waits for that runtime's proof first.
+const owedAdopterStopsSQL = `SELECT q.id::text AS id FROM sessions q
+		WHERE q.host_id=$1::uuid AND q.adopter_stop_pending
+		  AND NOT EXISTS (SELECT 1 FROM managed_home_claims c
+		        WHERE c.pending_home_session_id IN (q.id, q.adopt_session_id))`
 
 // clearQualifiedHomeHolds is ClearQualifiedHomeHolds reporting how many holds
 // it released.
@@ -157,21 +166,23 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 }
 
 // HeldTerminalSessionIDsOnHost is the periodic (30 s) recovery scan for
-// terminal managed-home holds with no live adopter. A lost terminal may have
-// been followed by heartbeat reaping on the same connection, so this branch
-// stays on the retry tick. A runtime a live row is adopting is skipped here:
+// terminal managed-home holds with no live adopter, and for
+// owedAdopterStopsSQL. A lost terminal may have been followed by heartbeat
+// reaping on the same connection, so this branch stays on the retry tick. A runtime a live row is adopting is skipped here:
 // stopping it while the adopter is still pending/assigned would cold-start
 // that row, and stopping it every 30 s for a healthy adopter would spam older
 // agents (v0.6.7 logs unknown-id stops at INFO).
 func (s *Store) HeldTerminalSessionIDsOnHost(ctx context.Context, hostID string) ([]string, error) {
-	return s.scanHeldTerminalSessionIDs(ctx, hostID, `SELECT DISTINCT c.pending_home_session_id::text
+	return s.scanHeldTerminalSessionIDs(ctx, hostID, `SELECT c.pending_home_session_id::text AS id
 		FROM managed_home_claims c
 		LEFT JOIN sessions s ON s.id=c.pending_home_session_id
 		WHERE c.host_id=$1::uuid AND c.pending_home_session_id IS NOT NULL
 		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
 		  AND NOT EXISTS (SELECT 1 FROM sessions a WHERE a.adopt_session_id=c.pending_home_session_id
 		        AND a.state NOT IN ('stopped','failed'))
-		ORDER BY 1`)
+		UNION
+		`+owedAdopterStopsSQL+`
+		ORDER BY id`)
 }
 
 // HeldTerminalSessionIDsOnHostAtRegister is the one-shot register recovery
@@ -198,6 +209,8 @@ func (s *Store) HeldTerminalSessionIDsOnHostAtRegister(ctx context.Context, host
 		  AND a.adopt_session_id IS NOT NULL
 		  AND a.state IN ('starting','running','stopping')
 		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
+		UNION
+		`+owedAdopterStopsSQL+`
 	) t
 	ORDER BY id`)
 }
