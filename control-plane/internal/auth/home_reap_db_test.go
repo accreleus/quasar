@@ -298,7 +298,7 @@ func TestDeleteUserDoesNotWaitOnAHostDelete(t *testing.T) {
 	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, h); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.DeleteUser(ctx, u.ID); err != nil {
+	if err := svc.DeleteUser(ctx, "", u.ID); err != nil {
 		t.Fatalf("delete a user while a host delete holds the host of its home: %v", err)
 	}
 	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = now() WHERE host_id::text = $1 AND gc_after IS NULL`, h); err != nil {
