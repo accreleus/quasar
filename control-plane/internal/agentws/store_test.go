@@ -745,7 +745,7 @@ func withRestartGap(t *testing.T, gap time.Duration) {
 // as continuous uptime across a mere WebSocket blip.
 func TestReconnectHostBlipDoesNotCountAsRestart(t *testing.T) {
 	pool := testPool(t)
-	withRestartGap(t, 2*time.Second)
+	withRestartGap(t, time.Hour) // a slow database must not stretch the blip past it
 	s := storeWithMintedTokens(pool, nil)
 
 	hostID := seedHostWithSecret(t, pool, "blip-host", "secret-1")
@@ -754,7 +754,7 @@ func TestReconnectHostBlipDoesNotCountAsRestart(t *testing.T) {
 	// on Linux — darwin's time.Now() is already microsecond-aligned.
 	processStart := time.Now().Add(-time.Hour).Truncate(time.Microsecond) // long-running process, well before this blip
 	setAgentProcessStartedAt(t, pool, hostID, &processStart)
-	disconnectedAt := time.Now().Add(-100 * time.Millisecond) // well under the 2s threshold
+	disconnectedAt := time.Now().Add(-100 * time.Millisecond) // well under the threshold
 	setAgentDisconnectedAt(t, pool, hostID, &disconnectedAt)
 
 	result, err := s.reconnectHost(context.Background(), "blip-host", "0.3.0", nil, "secret-1")
