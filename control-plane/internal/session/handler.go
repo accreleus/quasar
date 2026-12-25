@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,7 +55,7 @@ type Handler struct {
 const capacityExhaustedRetryAfterSeconds = "5"
 
 // homeStoppingRetryAfterSeconds is the Retry-After on a launch's 409 home_in_use
-// whose holder is already stopping.
+// whose stopping holder may not be named to the coordinator's stop clock.
 const homeStoppingRetryAfterSeconds = "2"
 
 const stopWriteHeadroom = time.Second
@@ -607,11 +608,13 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// running session instead of showing a generic failure for an app the user did
 	// not click. Absent rather than empty when the guard named none.
 	case errors.Is(err, ErrHomeInUse):
-		// A stopping holder clears by itself. A swap sends no Retry-After.
-		// semantics: control-api.md §Session lifecycle fields (amendment 123)
+		// A stopping holder clears by itself, within the teardown bound. A swap
+		// sends no Retry-After.
+		// semantics: control-api.md §Session lifecycle fields (amendments 123, 124)
 		var hiu *HomeInUseError
 		if errors.As(err, &hiu) && hiu.Stopping {
-			w.Header().Set("Retry-After", homeStoppingRetryAfterSeconds)
+			retryAfter := h.coord.stoppingRetryAfter(cmp.Or(hiu.SessionID, hiu.parkedID))
+			w.Header().Set("Retry-After", cmp.Or(retryAfter, homeStoppingRetryAfterSeconds))
 		}
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return

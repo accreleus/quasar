@@ -97,7 +97,7 @@ func (c candidacy) pinGate(a *argset) string {
 // candidate and explanation reads use it; the reservation then locks and rechecks the
 // row so a concurrent removal cannot admit a new session after it commits.
 func (c candidacy) placementGate(a *argset) string {
-	return c.appPlacementGate(a) + c.compatGate(a)
+	return c.appPlacementGate(a) + c.compatGate(a) + teardownHoldSQL
 }
 
 // compatGate keeps a launch whose game has a per-game GE mapping off hosts where the tool is not

@@ -598,6 +598,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	log.Info("session stale-host sweep started",
 		"grace_secs", cfg.SessionGraceSecs, "booted_at", bootedAt.Format(time.RFC3339))
 	go coordinator.RunEntitlementSweep(janitorCtx)
+	go coordinator.RunTeardownSweep(janitorCtx)
 
 	jobRegistry.MustRegister(jobs.Definition{
 		ID:          "session.parked_expire",

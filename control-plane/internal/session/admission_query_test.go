@@ -28,6 +28,8 @@ func withoutRH05Restriction(s string) string {
 	// RH05 owner restriction, in the same unconditional position. The
 	// historical capture predates it.
 	s = strings.ReplaceAll(s, normSQL(consoleAccessHoldSQL), "")
+	// #1880 adds the teardown hold after the placement predicate.
+	s = strings.ReplaceAll(s, normSQL(teardownHoldSQL), "")
 	// RH05 #345 adds a managed-image cleanup gate inside imageReadySQL. The
 	// historical SQL capture predates that gate; its exact predicate is checked
 	// separately below before removing it for the legacy comparison.
@@ -222,6 +224,9 @@ func TestAdmissionSQLMatchesPreRefactor(t *testing.T) {
 			}
 			if !placementAnchorGate.MatchString(s) {
 				t.Fatalf("%s query omitted the app placement predicate", shape)
+			}
+			if !strings.Contains(s, normSQL(teardownHoldSQL)) {
+				t.Fatalf("%s query omitted the teardown hold", shape)
 			}
 			if !strings.Contains(s, "h.config_policy_gate_connection IS NULL") {
 				t.Fatalf("%s query omitted the RH05 settings delivery gate", shape)

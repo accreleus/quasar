@@ -1295,19 +1295,24 @@ func (s *Store) NonTerminalSessionIDsOnHost(ctx context.Context, hostID string) 
 //     counts, through either home: the agent proves the outgoing container's
 //     exit before the target starts (control-api.md §Storage, amendment 62).
 //
+//  4. A session the teardown sweep ended still holds the home while its host
+//     lists it (sessions.teardown_held): its container may still be mounted.
+//
 // It returns the conflicting SESSION ID, not a count (§2.1's 409 body carries
 // it), with its kind and whether it is stopping (homeInUse). $3 (excludeID) is
 // "" at the launch call site, so the exclusion must stay a short-circuited text
 // comparison: an unconditional `::uuid` cast would error on the empty string
 // instead of being the always-true no-op that path needs.
 const liveHomeSessionSQL = `
-	SELECT s.id::text, s.kind, s.state = 'stopping', COALESCE(a.parent_app_id, a.id) <> $2::uuid
+	SELECT s.id::text, s.kind, s.state = 'stopping', COALESCE(a.parent_app_id, a.id) <> $2::uuid,
+	       s.teardown_held
 	FROM sessions s
 	JOIN apps a ON a.id = s.app_id
 	WHERE s.user_id = $1::uuid
 	  AND (COALESCE(a.parent_app_id, a.id) = $2::uuid OR s.shared_home_app_id = $2::uuid)
 	  AND ($3 = '' OR s.id != $3::uuid)
-	  AND s.state IN ('pending','assigned','starting','running','stopping')
+	  AND (s.state IN ('pending','assigned','starting','running','stopping') OR s.teardown_held)
+	ORDER BY s.teardown_held
 	LIMIT 1`
 
 // HasLiveUserAppSession is the swap-path single-writer guard (P5-04): the
@@ -1346,13 +1351,17 @@ func (s *Store) HasLiveUserAppSession(ctx context.Context, userID, homeAppID, ex
 // parked holder is never named (control-api.md §Warm Steam, "Claim").
 func homeInUse(ctx context.Context, q rowQuerier, userID, homeAppID, excludeID string) (*HomeInUseError, error) {
 	var id, kind string
-	var stopping, shares bool
-	err := q.QueryRow(ctx, liveHomeSessionSQL, userID, homeAppID, excludeID).Scan(&id, &kind, &stopping, &shares)
+	var stopping, shares, held bool
+	err := q.QueryRow(ctx, liveHomeSessionSQL, userID, homeAppID, excludeID).Scan(&id, &kind, &stopping, &shares, &held)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if held {
+		// Ended, so nothing to go to or wait for: answered as an overdue hold is.
+		return nil, ErrHomeConflict
 	}
 	if kind == KindParked {
 		return &HomeInUseError{Stopping: stopping, parkedID: id}, nil

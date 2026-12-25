@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -149,8 +150,8 @@ func TestNeverConnectedReapReadsStoppingThenFailed(t *testing.T) {
 	if _, has := body.Raw["reason"]; has {
 		t.Errorf("a stopping holder carries no reason, got %v", body.Raw["reason"])
 	}
-	if got := resp.Header.Get("Retry-After"); got != homeStoppingRetryAfterSeconds {
-		t.Errorf("Retry-After = %q, want %q", got, homeStoppingRetryAfterSeconds)
+	if got, _ := strconv.Atoi(resp.Header.Get("Retry-After")); got < 1 || got > int((teardownTimeout+teardownSweepInterval)/time.Second) {
+		t.Errorf("Retry-After = %q, want the seconds left of the teardown bound", resp.Header.Get("Retry-After"))
 	}
 
 	r.reapFailed(holder.ID)
