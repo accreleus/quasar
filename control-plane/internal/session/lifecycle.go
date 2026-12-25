@@ -232,7 +232,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		}
 	}
 	live := slices.Contains(tokenMintStates, s.State) && local.AgentConn != ""
-	out.Reconnectable = reconnectableResp{Signaling: live, Transport: live && s.Transport == "webtransport"}
+	out.Reconnectable = reconnectableResp{Signaling: live, Transport: live && s.transportUsable}
 	switch s.State {
 	case StateStopping, StateStopped, StateFailed:
 		out.EndReason = s.EndReason
@@ -359,6 +359,9 @@ func (k *keyedRWMutex) release(key string, e *refRWMutex) {
 //     Sessions on other hosts never block on H's DB write.
 //   - Readers of a live session S on host H hold hostLocks(H).RLock() then
 //     sessLocks(S).RLock() across reading the row and reading process-local state.
+//   - The host's WebTransport endpoint has no writer here: many statements move it, and so does
+//     a certificate's expiry. The read that finds it changed bumps the revision
+//     (fenceTransportUsable), as one does for a passed reveal deadline.
 //   - Terminal envelopes are pure-row (ignore all process-local state), so terminal
 //     reads and terminal cleanup (forgetAppLaunchState) need no lock across DB I/O.
 //
@@ -379,10 +382,15 @@ type lifecycleLock struct {
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
+
+	// transportServed is the transportUsable last served per canonical session id, under stateMu.
+	transportServed map[string]servedTransport
 }
 
 func newLifecycleLock() *lifecycleLock {
 	return &lifecycleLock{
+		transportServed: map[string]servedTransport{},
+
 		hostLocks: newKeyedRWMutex(),
 		sessLocks: newKeyedRWMutex(),
 		hostConn:  map[string]string{},
@@ -415,7 +423,7 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 		if hostKey, ok := c.life.cachedHost(key); ok {
 			unlockHost := c.life.hostLocks.rlock(hostKey)
 			unlockSess := c.life.sessLocks.rlock(key)
-			sess, err := c.store.Get(ctx, id)
+			sess, err := c.store.getServed(ctx, id)
 			if err != nil {
 				unlockSess()
 				unlockHost()
@@ -428,27 +436,36 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 				unlockHost()
 				continue
 			}
-			sess, latched := c.latchRevealDeadline(ctx, sess)
+			sess, bumped, err := c.settleServed(ctx, sess)
+			if err != nil {
+				unlockSess()
+				unlockHost()
+				return Session{}, sessionResp{}, err
+			}
 			resp := build(sess)
 			unlockSess()
 			unlockHost()
-			if latched {
+			if bumped {
 				c.wakeSession(sess.ID)
 			}
 			return sess, resp, nil
 		}
 
 		unlockSess := c.life.sessLocks.rlock(key)
-		sess, err := c.store.Get(ctx, id)
+		sess, err := c.store.getServed(ctx, id)
 		if err != nil {
 			unlockSess()
 			return Session{}, sessionResp{}, err
 		}
 		if sess.State.IsTerminal() || sess.HostID == nil {
-			sess, latched := c.latchRevealDeadline(ctx, sess)
+			sess, bumped, err := c.settleServed(ctx, sess)
+			if err != nil {
+				unlockSess()
+				return Session{}, sessionResp{}, err
+			}
 			resp := build(sess)
 			unlockSess()
-			if latched {
+			if bumped {
 				c.wakeSession(sess.ID)
 			}
 			return sess, resp, nil
@@ -459,15 +476,19 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 	}
 	// Unreachable unless HostID mutated twice during two reads; fall back cleanly.
 	unlockSess := c.life.sessLocks.rlock(key)
-	sess, err := c.store.Get(ctx, id)
+	sess, err := c.store.getServed(ctx, id)
 	if err != nil {
 		unlockSess()
 		return Session{}, sessionResp{}, err
 	}
-	sess, latched := c.latchRevealDeadline(ctx, sess)
+	sess, bumped, err := c.settleServed(ctx, sess)
+	if err != nil {
+		unlockSess()
+		return Session{}, sessionResp{}, err
+	}
 	resp := build(sess)
 	unlockSess()
-	if latched {
+	if bumped {
 		c.wakeSession(sess.ID)
 	}
 	return sess, resp, nil
@@ -566,6 +587,7 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	// sessHost after terminal cleanup deletes it. No DB I/O happens here.
 	unlock := c.life.sessLocks.lock(key)
 	c.life.stateMu.Lock()
+	delete(c.life.transportServed, key)
 	delete(c.life.appLaunch, key)
 	delete(c.life.sessHost, key)
 	delete(c.life.assigning, key)
@@ -645,6 +667,54 @@ func (c *Coordinator) changeDisplay(sessionID string, fn func()) {
 	c.wakeSession(sessionID)
 }
 
+type servedTransport struct {
+	revision int64
+	usable   bool
+}
+
+// settleServed makes the changes that only a read notices, before the envelope is derived, and
+// reports whether it bumped the revision. Call it under the locks of readSessionLifecycle.
+func (c *Coordinator) settleServed(ctx context.Context, s Session) (Session, bool, error) {
+	s, latched := c.latchRevealDeadline(ctx, s)
+	s, moved, err := c.fenceTransportUsable(ctx, s)
+	return s, latched || moved, err
+}
+
+// fenceTransportUsable gives a changed transportUsable a new revision: one revision never
+// serves both values, whichever of several concurrent reads gets here first.
+func (c *Coordinator) fenceTransportUsable(ctx context.Context, s Session) (Session, bool, error) {
+	key := strings.ToLower(s.ID)
+	bumped := false
+	for !s.State.IsTerminal() && s.Transport == transportWebTransport {
+		now := servedTransport{s.Revision, s.transportUsable}
+		c.life.stateMu.Lock()
+		last, ok := c.life.transportServed[key]
+		if !ok || last.revision < now.revision || last == now {
+			c.life.transportServed[key] = now
+			c.life.stateMu.Unlock()
+			break
+		}
+		c.life.stateMu.Unlock()
+		// The row is older than one already served, or the value moved under one revision.
+		if last.revision == now.revision {
+			wrote, err := c.store.bumpRevisionFrom(ctx, s.ID, s.Revision)
+			if err != nil {
+				// Serve the old value rather than the new one under the revision that served the old.
+				c.log.Warn("bump revision for a moved webtransport endpoint failed", "session_id", s.ID, "err", err)
+				s.transportUsable = last.usable
+				break
+			}
+			bumped = bumped || wrote
+		}
+		fresh, err := c.store.getServed(ctx, s.ID)
+		if err != nil {
+			return Session{}, false, err
+		}
+		s = fresh
+	}
+	return s, bumped, nil
+}
+
 // latchRevealDeadline opens a running generation's reveal once its deadline has
 // passed, as a row write, so the change carries its own revision. Call it under
 // readLifecycle before the derive; it returns the row to serve and whether a
@@ -662,7 +732,7 @@ func (c *Coordinator) latchRevealDeadline(ctx context.Context, s Session) (Sessi
 		return s, false
 	}
 	if latched {
-		if fresh, err := c.store.Get(ctx, s.ID); err == nil {
+		if fresh, err := c.store.getServed(ctx, s.ID); err == nil {
 			return fresh, true
 		}
 		return s, true
@@ -738,6 +808,13 @@ func (s *Store) bumpRevision(ctx context.Context, id string) error {
 	}
 	_, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE id = $1::uuid`, id)
 	return err
+}
+
+// bumpRevisionFrom bumps only a row still at revision from, so concurrent readers of one change
+// write once; it reports whether this call wrote.
+func (s *Store) bumpRevisionFrom(ctx context.Context, id string, from int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE id = $1::uuid AND revision = $2`, id, from)
+	return tag.RowsAffected() > 0, err
 }
 
 func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) ([]string, error) {
