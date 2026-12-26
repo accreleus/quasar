@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -27,8 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/auth"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	migrations "github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 // --- fake provider ----------------------------------------------------------
@@ -126,32 +124,7 @@ func (f *fakeProvider) ArtByExternalRef(_ context.Context, source, id string) (C
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM sessions;
-		DELETE FROM app_artwork;
-		DELETE FROM user_app_favourites;
-		DELETE FROM apps;
-		DELETE FROM auth_tokens;
-		DELETE FROM users;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 type harness struct {
@@ -334,6 +307,7 @@ func jsonBody(t *testing.T, v any) []byte {
 // With no provider configured, a sweep must write nothing for a GAME and leave
 // cover_url NULL — the gradient tile, byte-for-byte the pre-UI-P7 behaviour.
 func TestUnconfiguredDeploymentChangesNothingForGames(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil) // no provider
 
@@ -363,6 +337,7 @@ func TestUnconfiguredDeploymentChangesNothingForGames(t *testing.T) {
 // The provider-backed admin actions answer a clean 409 rather than 500 — an
 // unconfigured deployment is the documented default, not a fault.
 func TestUnconfiguredProviderRejectsSearchCleanly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Portal 2", "game")
@@ -396,6 +371,7 @@ func TestUnconfiguredProviderRejectsSearchCleanly(t *testing.T) {
 // that added context to the error silently lost the explanation. Both are
 // covered below. No database: this is pure error plumbing.
 func TestProviderUnavailableReasonComesFromProviderInfo(t *testing.T) {
+	t.Parallel()
 	h := NewHandler(nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	const problem = "An artwork API key is stored but the configured master key does not match it."
 	const generic = "no artwork provider is configured on this deployment"
@@ -443,6 +419,7 @@ func TestProviderUnavailableReasonComesFromProviderInfo(t *testing.T) {
 // The LOCAL half must work with no provider at all — this is what makes a
 // desktop app a solved case rather than a permanent gradient.
 func TestUploadWorksWithNoProvider(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Blender", "desktop")
@@ -464,6 +441,7 @@ func TestUploadWorksWithNoProvider(t *testing.T) {
 // ============================================================================
 
 func TestResolveMatchesGameAndCachesBothCrops(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{results: map[string][]Candidate{}, art: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -519,6 +497,7 @@ func TestResolveMatchesGameAndCachesBothCrops(t *testing.T) {
 // ART SURVIVES A REDEPLOY: a second sweep must make no third-party call, and
 // the blobs must still be on disk and servable.
 func TestResolvedArtIsNotRefetched(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results: map[string][]Candidate{"Portal 2": {{Ref: "1234", Name: "Portal 2"}}},
@@ -549,6 +528,7 @@ func TestResolvedArtIsNotRefetched(t *testing.T) {
 // A DESKTOP app must never reach the provider — Blender is not in a games
 // database, and asking leaks the app name for a guaranteed miss.
 func TestDesktopAppIsNeverQueried(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{}
 	h := newHarness(t, pool, fp)
@@ -574,6 +554,7 @@ func TestDesktopAppIsNeverQueried(t *testing.T) {
 
 // An unmatched game is a NEGATIVE CACHE, not a retry loop.
 func TestUnmatchedGameIsCachedAsNone(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{results: map[string][]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -599,6 +580,7 @@ func TestUnmatchedGameIsCachedAsNone(t *testing.T) {
 // A provider OUTAGE must NOT be cached as "no art" — otherwise a transient
 // blip permanently gradients the whole catalogue.
 func TestProviderErrorIsNotCached(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{searchErr: fmt.Errorf("upstream is down")}
 	h := newHarness(t, pool, fp)
@@ -620,6 +602,7 @@ func TestProviderErrorIsNotCached(t *testing.T) {
 
 // A locked (admin-overridden) row must survive every later sweep.
 func TestSweepNeverOverwritesAnAdminOverride(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results: map[string][]Candidate{"Portal 2": {{Ref: "wrong", Name: "Portal 2 Fan Remake"}}},
@@ -652,6 +635,7 @@ func TestSweepNeverOverwritesAnAdminOverride(t *testing.T) {
 // ============================================================================
 
 func TestAdminCanOverrideAWrongMatch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	// §12.1 CHANGED WHAT A "WRONG MATCH" CAN BE, and this setup moves with it.
 	// The automatic path no longer accepts a candidate whose title merely looks
@@ -715,6 +699,7 @@ func TestAdminCanOverrideAWrongMatch(t *testing.T) {
 // The operator-supplied-URL override — the path for art the provider does not
 // have. It must go through the SAME fetch guards.
 func TestAdminCanApplyExplicitURLs(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Blender", "desktop")
@@ -739,6 +724,7 @@ func TestAdminCanApplyExplicitURLs(t *testing.T) {
 
 // Replacing only the hero must leave the tile alone.
 func TestApplyURLsLeavesTheOtherCropAlone(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -767,6 +753,7 @@ func TestApplyURLsLeavesTheOtherCropAlone(t *testing.T) {
 
 // Clearing returns an app to the gradient tile.
 func TestAdminCanClearArtwork(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -788,6 +775,7 @@ func TestAdminCanClearArtwork(t *testing.T) {
 }
 
 func TestArtworkCascadesOnAppDelete(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -814,6 +802,7 @@ func TestArtworkCascadesOnAppDelete(t *testing.T) {
 // Server-enforced admin gating on EVERY mutating route (CLAUDE.md invariant #6).
 // Hiding the Artwork panel in the UI is not the access control.
 func TestMutatingRoutesRejectNonAdminServerSide(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "game")
@@ -854,6 +843,7 @@ func TestMutatingRoutesRejectNonAdminServerSide(t *testing.T) {
 // The asset route must 404 (never 500, never a file) for anything that is not a
 // valid content-addressed name.
 func TestAssetRouteRejectsTraversal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 
@@ -874,6 +864,7 @@ func TestAssetRouteRejectsTraversal(t *testing.T) {
 // A crop URL that serves HTML while claiming image/png must be rejected, and
 // nothing must be written.
 func TestMislabelledRemoteContentIsRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -895,6 +886,7 @@ func TestMislabelledRemoteContentIsRejected(t *testing.T) {
 // service uses the unguarded fetcher for loopback (so tests can serve art), so
 // this asserts against a genuinely private RFC1918 address instead.
 func TestOperatorURLCannotReachAPrivateAddress(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	// Restore the production fetcher for this test only.
@@ -921,6 +913,7 @@ func TestOperatorURLCannotReachAPrivateAddress(t *testing.T) {
 // An oversized upload is refused by the server's own reader, not by trusting
 // what the client declared.
 func TestUploadEnforcesSizeCap(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -938,6 +931,7 @@ func TestUploadEnforcesSizeCap(t *testing.T) {
 }
 
 func TestUploadRejectsNonImage(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -950,6 +944,7 @@ func TestUploadRejectsNonImage(t *testing.T) {
 }
 
 func TestUploadRejectsUnknownCrop(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -963,6 +958,7 @@ func TestUploadRejectsUnknownCrop(t *testing.T) {
 
 // The served asset must carry the headers that stop a browser reinterpreting it.
 func TestAssetResponseHeaders(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "desktop")
@@ -996,6 +992,7 @@ func TestAssetResponseHeaders(t *testing.T) {
 
 // 404 for an app that does not exist, on every route.
 func TestUnknownAppIs404(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	missing := "00000000-0000-0000-0000-000000000000"
@@ -1017,6 +1014,7 @@ func TestUnknownAppIs404(t *testing.T) {
 
 // An apply with no usable intent is a 400, not a silent no-op.
 func TestApplyRequiresAnIntent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Thing", "game")
@@ -1031,6 +1029,7 @@ func TestApplyRequiresAnIntent(t *testing.T) {
 // --- orphan pruning against real rows ---------------------------------------
 
 func TestPruneOrphansKeepsReferencedBlobs(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	keptApp := h.seedApp(t, "Kept", "desktop")
@@ -1114,6 +1113,7 @@ func reresolveHarness(t *testing.T) (*harness, map[string]string) {
 // The headline behaviour: a bulk re-resolve replaces art fetched under the old
 // query for unlocked apps, and leaves a locked (admin-corrected) app alone.
 func TestBulkReresolveReplacesArtAndSkipsLockedRows(t *testing.T) {
+	t.Parallel()
 	h, ids := reresolveHarness(t)
 
 	// The operator has corrected Gamma by hand; that must survive.
@@ -1164,6 +1164,7 @@ func TestBulkReresolveReplacesArtAndSkipsLockedRows(t *testing.T) {
 
 // force is the deliberate override — and the only way past a correction.
 func TestBulkReresolveForceReplacesLockedRows(t *testing.T) {
+	t.Parallel()
 	h, ids := reresolveHarness(t)
 	if resp, _ := do(t, http.MethodPost,
 		h.srv.URL+"/v1/admin/apps/"+ids["Gamma"]+"/artwork/upload?crop=tile",
@@ -1193,6 +1194,7 @@ func TestBulkReresolveForceReplacesLockedRows(t *testing.T) {
 // unconditionally, so it silently discarded an admin's correction — the one
 // thing `locked` exists to prevent. It must now refuse, and take force.
 func TestSingleAppRematchRefusesALockedRecordUnlessForced(t *testing.T) {
+	t.Parallel()
 	h, ids := reresolveHarness(t)
 	appID := ids["Alpha"]
 	if resp, _ := do(t, http.MethodPost,
@@ -1232,6 +1234,7 @@ func TestSingleAppRematchRefusesALockedRecordUnlessForced(t *testing.T) {
 // already runs at control-plane boot — asserted rather than assumed. After a
 // re-resolve the OLD blob is unreferenced and the existing prune reclaims it.
 func TestReresolveOrphansAreReclaimedByTheExistingPrune(t *testing.T) {
+	t.Parallel()
 	h, ids := reresolveHarness(t)
 	oldCover, _ := h.appURLs(t, ids["Alpha"])
 
@@ -1267,6 +1270,7 @@ func TestReresolveOrphansAreReclaimedByTheExistingPrune(t *testing.T) {
 // deployment simply has not opted in — and it must not clear anybody's art on
 // the way to saying so.
 func TestBulkReresolveWithNoProviderIsAConflictAndChangesNothing(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	appID := h.seedApp(t, "Blender", "desktop")
@@ -1288,6 +1292,7 @@ func TestBulkReresolveWithNoProviderIsAConflictAndChangesNothing(t *testing.T) {
 // Two apps matching the SAME art share one blob — content addressing — and
 // clearing one must not break the other.
 func TestSharedBlobSurvivesTheOtherAppsClear(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 	a := h.seedApp(t, "A", "desktop")

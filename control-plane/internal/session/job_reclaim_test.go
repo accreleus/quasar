@@ -40,6 +40,7 @@ func (r *recordingReclaimer) seen() []struct{ hostID, reason string } {
 // TestAgentReconnectReclaimsHostJobRuns is the wiring claim: the ONE liveness
 // signal the jobs framework ever gets about a host's agent must reach it.
 func TestAgentReconnectReclaimsHostJobRuns(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -79,6 +80,7 @@ func TestAgentReconnectReclaimsHostJobRuns(t *testing.T) {
 // is proven about the host's state until it re-registers, so the disconnect path
 // leaves the rows alone and the claim-timeout reaper stays the authority.
 func TestHostDisconnectDoesNotReclaimJobRuns(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -97,6 +99,7 @@ func TestHostDisconnectDoesNotReclaimJobRuns(t *testing.T) {
 // best-effort. A failing (or absent) reclaim must not cost the host its session
 // reconciliation — that is what releases GPU reservations.
 func TestAgentReconnectReconcilesSessionsWhenReclaimFails(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -120,6 +123,7 @@ func TestAgentReconnectReconcilesSessionsWhenReclaimFails(t *testing.T) {
 // literals without giving the production package a dependency the JobReclaimer
 // seam exists to avoid.
 func TestReclaimReasonMatchesTheJobsFallback(t *testing.T) {
+	t.Parallel()
 	if jobReclaimReason != jobs.DefaultReclaimReason {
 		t.Fatalf("reason drift: session %q vs jobs fallback %q — job_runs.error must read "+
 			"the same whichever path wrote it", jobReclaimReason, jobs.DefaultReclaimReason)
@@ -128,6 +132,7 @@ func TestReclaimReasonMatchesTheJobsFallback(t *testing.T) {
 
 // TestAgentReconnectWithoutAJobReclaimer: nil is a quiet default, not a panic.
 func TestAgentReconnectWithoutAJobReclaimer(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

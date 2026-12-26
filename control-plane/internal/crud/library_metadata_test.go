@@ -89,6 +89,7 @@ func parseTime(t *testing.T, v any) time.Time {
 func near(a, b time.Time) bool { return a.Sub(b).Abs() < 5*time.Second }
 
 func TestPlayHistoryCountsSessionsThatRanAndNotFailed(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	now := time.Now()
 	app := f.seedApp(t, "Counted", now.Add(-time.Hour))
@@ -117,6 +118,7 @@ func TestPlayHistoryCountsSessionsThatRanAndNotFailed(t *testing.T) {
 }
 
 func TestPlayHistoryClampsAnUnreconciledSessionTo24Hours(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	started := time.Now().Add(-72 * time.Hour)
 	app := f.seedApp(t, "Orphaned", started)
@@ -130,6 +132,7 @@ func TestPlayHistoryClampsAnUnreconciledSessionTo24Hours(t *testing.T) {
 
 // User A never sees user B's history, and B sees only B's.
 func TestPlayHistoryIsTheCallersOwn(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	now := time.Now()
 	shared := f.seedApp(t, "Shared", now)
@@ -154,6 +157,7 @@ func TestPlayHistoryIsTheCallersOwn(t *testing.T) {
 }
 
 func TestPlayHistoryIsOrderedAndHidesRevokedTitles(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	now := time.Now()
 	older := f.seedApp(t, "Older", now)
@@ -170,6 +174,7 @@ func TestPlayHistoryIsOrderedAndHidesRevokedTitles(t *testing.T) {
 }
 
 func TestPlayHistoryEmptyAndUnauthenticated(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	if items := f.playHistory(t, f.token); len(items) != 0 {
 		t.Fatalf("items %v", items)
@@ -180,6 +185,7 @@ func TestPlayHistoryEmptyAndUnauthenticated(t *testing.T) {
 }
 
 func TestAppReadsCarryTitleFacts(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	ctx := context.Background()
 	created := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
@@ -243,6 +249,7 @@ func TestAppReadsCarryTitleFacts(t *testing.T) {
 
 // Each of the eight is read-only: naming it on a create or a patch is 400.
 func TestTitleFactsAreNotWritable(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	appID := f.seedApp(t, "Writable?", time.Now())
 	for field, value := range map[string]any{
@@ -263,6 +270,7 @@ func TestTitleFactsAreNotWritable(t *testing.T) {
 // A disabled app's history is hidden, and so is a derived tile's once its parent is
 // revoked (amendment 22's parent rule).
 func TestPlayHistoryHidesDisabledAppsAndTilesOfARevokedParent(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	ctx := context.Background()
 	now := time.Now()

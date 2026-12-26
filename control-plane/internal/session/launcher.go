@@ -773,54 +773,26 @@ func (c *Coordinator) gatherStreamInputs(
 
 		HoldsPyroWaveSlot: sess.PyroWaveSlot,
 	}
-	// Only a profile that can want WebTransport pays for the endpoint read.
-	if sess.HostID != nil && (chain.Transport == transportWebTransport || chain.Transport == transportOptIn) {
-		if host, err := wtendpoint.Load(ctx, c.store.pool, *sess.HostID); err != nil {
-			c.log.Warn("transport: host endpoint load failed, planning WebRTC",
-				"host_id", *sess.HostID, "err", err)
-		} else {
-			in.Transport.Endpoint = wtendpoint.Resolve(host, in.Now).Endpoint
-		}
-	}
-
-	// Placed-host encoder capability. A missing host is an h264-only host; an
-	// unreported encoder capability skips clamp 5 (unknown → allow).
+	// Placed-host and placed-GPU capabilities in one round-trip (replacing six
+	// separate reads of hosts/gpus). A missing host or read error degrades to
+	// the h264-only floor with unknown encoder caps and WebRTC transport.
+	var gpuDriverIdentity string
 	if sess.HostID != nil {
-		hc, err := c.store.HostCodecs(ctx, *sess.HostID)
+		caps, err := c.store.HostStreamCapabilities(ctx, *sess.HostID, sess.GPUIndex)
 		if err != nil {
-			c.log.Warn("rung: host codec set load failed, logging it as h264-only",
+			c.log.Warn("rung: host stream capabilities load failed, degrading to h264-only",
 				"host_id", *sess.HostID, "err", err)
 			in.HostCodecs = []string{wireCodecH264}
+			in.GPUCodecs = []string{wireCodecH264}
 		} else {
-			in.HostCodecs = hc
-		}
-		// Clamp 1's set. A failed read floors at h264, never the host union: the
-		// union is what dispatched AV1 to a GPU that cannot encode it (#303).
-		in.GPUCodecs = []string{wireCodecH264}
-		if sess.GPUIndex != nil {
-			if gc, err := c.store.GPUCodecs(ctx, *sess.HostID, *sess.GPUIndex); err != nil {
-				c.log.Warn("rung: GPU codec set load failed, assuming h264-only",
-					"host_id", *sess.HostID, "gpu_index", *sess.GPUIndex, "err", err)
-			} else {
-				in.GPUCodecs = gc
+			in.HostCodecs = caps.HostCodecs
+			in.GPUCodecs = caps.GPUCodecs
+			in.HostEncoder = caps.HostEncoder
+			gpuDriverIdentity = caps.GPUDriverIdentity
+			// Only a profile that can want WebTransport resolves an endpoint.
+			if caps.HostFound && (chain.Transport == transportWebTransport || chain.Transport == transportOptIn) {
+				in.Transport.Endpoint = wtendpoint.Resolve(caps.WTHost, in.Now).Endpoint
 			}
-		}
-		known, hw, encName, err := c.store.HostHardwareEncoder(ctx, *sess.HostID)
-		if err != nil {
-			c.log.Warn("rung: host encoder capability load failed, skipping the hardware-encoder clamp",
-				"host_id", *sess.HostID, "err", err)
-		} else {
-			in.HostEncoder = hostEncoderCaps{Known: known, HardwareEncoder: hw, Name: encName}
-		}
-		// The per-codec throughput hint for clamp 6, written onto the same
-		// HostEncoder struct clamp 5 reads. A read error leaves it nil, which is
-		// "unknown" and clamps nothing — unlike the codec set there is no floor to
-		// degrade to, and none is wanted (Store.HostCodecPixelRates).
-		if rates, err := c.store.HostCodecPixelRates(ctx, *sess.HostID); err != nil {
-			c.log.Warn("rung: host codec throughput load failed, skipping the encoder-throughput clamp",
-				"host_id", *sess.HostID, "err", err)
-		} else {
-			in.HostEncoder.PixelRates = rates
 		}
 	}
 
@@ -864,15 +836,8 @@ func (c *Coordinator) gatherStreamInputs(
 		}
 	}
 
-	// The placed GPU's current driver identity, which pickCert refuses a measurement
-	// from another driver against. A read error leaves it empty, i.e. unknown, which
-	// caps against every row exactly as before the identity existed.
-	if identity, err := c.store.GPUDriverIdentity(ctx, *sess.HostID, int(*sess.GPUIndex)); err != nil {
-		c.log.Warn("rung: GPU driver identity load failed, matching certs without it",
-			"host_id", *sess.HostID, "gpu_index", *sess.GPUIndex, "err", err)
-	} else {
-		in.GPUDriverIdentity = identity
-	}
+	// The placed GPU's current driver identity, loaded in the host+GPU read above.
+	in.GPUDriverIdentity = gpuDriverIdentity
 
 	certs, err := c.store.CertsForRungs(ctx, *sess.HostID, int(*sess.GPUIndex), rungIDs, CertStaleness)
 	if err != nil {

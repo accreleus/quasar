@@ -72,6 +72,7 @@ func createProviderApp(t *testing.T, pool *pgxpool.Pool, srv, admin, name string
 // that an admin can hand-create a tile through the existing app editor API —
 // "the validated gpu-test experiment made shippable", with no background job.
 func TestDerivedTileRoundTripsThroughTheAdminEditor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -162,6 +163,7 @@ func TestDerivedTileRoundTripsThroughTheAdminEditor(t *testing.T) {
 // Phase 4's reconciler (§7.7) needs exactly this, so it lands on the create path
 // where the reconciler inherits it rather than reimplementing it.
 func TestDerivedTileInheritsTheParentsLaunchDefaults(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -253,6 +255,7 @@ func TestDerivedTileInheritsTheParentsLaunchDefaults(t *testing.T) {
 // The enforcement is decodeJSON's DisallowUnknownFields rather than a bespoke
 // branch, so this test is what proves the enforcement exists at all.
 func TestOriginIsReadOnly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -321,6 +324,7 @@ func TestOriginIsReadOnly(t *testing.T) {
 // Each case is asserted through the HTTP API, because a CHECK violation reaching
 // a client as a 500 would be a lie: the request is malformed, not the server.
 func TestDerivedShapeCheckRejectsARuntimeOfItsOwn(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -431,6 +435,7 @@ func TestDerivedShapeCheckRejectsARuntimeOfItsOwn(t *testing.T) {
 // Steam client as two extra ARGUMENTS. That makes this an injection grammar, not
 // a format preference.
 func TestExternalIDIsValidatedAtTheWritePath(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -470,6 +475,7 @@ func TestExternalIDIsValidatedAtTheWritePath(t *testing.T) {
 // bounded by the union of installed appids, not by users × games. A second user's
 // scan of the same game must find the existing tile, never create a duplicate.
 func TestOneTilePerParentAndAppid(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -511,6 +517,7 @@ func TestOneTilePerParentAndAppid(t *testing.T) {
 // and whose runtime_spec is '{}' by CHECK. Every one of §2's seven sites would
 // then agree with each other about the wrong answer.
 func TestParentAppIDMustNameANonDerivedApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -600,6 +607,7 @@ func TestParentAppIDMustNameANonDerivedApp(t *testing.T) {
 // ("an admin deletes a junk tile instead of ignoring it"); the parent is the same
 // hazard multiplied by the size of the library.
 func TestDeletingAProviderAppNeedsConfirmation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -682,6 +690,7 @@ func TestDeletingAProviderAppNeedsConfirmation(t *testing.T) {
 // otherwise cascade a tile out from under a RUNNING session, and the session's
 // app row would simply vanish mid-stream.
 func TestDeletingAProviderAppRefusesWhileATileIsLive(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()

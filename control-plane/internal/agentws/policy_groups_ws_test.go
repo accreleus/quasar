@@ -171,6 +171,7 @@ func connectTypedAgentAt(t *testing.T, pool *pgxpool.Pool, h *Handler, advertise
 }
 
 func TestRegisterEchoesEveryNextSessionGroupButNotHardware(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	h := NewHandler(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, store, nil)
@@ -187,6 +188,7 @@ func TestRegisterEchoesEveryNextSessionGroupButNotHardware(t *testing.T) {
 // group through the agent socket, without any operator event after the save:
 // the heartbeat sends the offers. Each group's state lands on that group only.
 func TestTypedAgentEveryNextSessionGroupReportsIndependently(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -300,6 +302,7 @@ func TestTypedAgentEveryNextSessionGroupReportsIndependently(t *testing.T) {
 }
 
 func TestGroupExecutionUnavailableParksAnyKnownGroup(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -321,6 +324,7 @@ func TestGroupExecutionUnavailableParksAnyKnownGroup(t *testing.T) {
 }
 
 func TestWithdrawStaleProbeCodecsOnlyWhenTheProbedValueDiffers(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	s := storeWithMintedTokens(pool, nil)
@@ -363,6 +367,7 @@ func keys(m map[string]map[string]any) []string {
 // A live report replaces an outstanding attempt's cached state. It must not
 // retain the report's error, scope or evidence, which only the 1 MiB frame bounds.
 func TestLivePolicyReportDoesNotGrowRetainedState(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()

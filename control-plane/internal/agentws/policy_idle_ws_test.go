@@ -18,6 +18,7 @@ import (
 // Once the durable current-connection journal and legacy map are complete,
 // a reviewed idle offer must not depend on an in-memory delivery ID.
 func TestIdleOfferAfterCompletedCurrentJournal(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	hostID := seedHost(t, pool)
@@ -104,6 +105,7 @@ func TestIdleOfferAfterCompletedCurrentJournal(t *testing.T) {
 // A restart-scope report is checked against the durable idle journal before
 // its sequence is cached, so fabricated attempt ids cannot grow the connection.
 func TestFabricatedRestartAttemptsAreNotCached(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -229,6 +231,7 @@ func TestFabricatedRestartAttemptsAreNotCached(t *testing.T) {
 // same sequence conflict (the report has a type, the entry none) and drop the
 // connection (#656).
 func TestARestartReportBeforeTheJournalLeavesThePageToApply(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()

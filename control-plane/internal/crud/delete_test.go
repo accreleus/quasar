@@ -9,50 +9,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
 	"github.com/accreleus/quasar/control-plane/internal/session"
-	"github.com/accreleus/quasar/control-plane/migrations"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// testPool opens a connection to the test database, runs migrations, truncates
-// all rows, and registers a cleanup to close the pool.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM session_metrics; DELETE FROM user_homes;
-		DELETE FROM user_app_favourites;
-		DELETE FROM sessions; DELETE FROM gpus; DELETE FROM hosts;
-		DELETE FROM apps; DELETE FROM runtime_presets;
-		DELETE FROM auth_tokens; DELETE FROM users;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 // seedBasic inserts one user, one app, one host, and one GPU. Returns their IDs.
@@ -113,6 +85,7 @@ func insertHome(t *testing.T, pool *pgxpool.Pool, ids basicIDs) string {
 // --- app-delete tests -------------------------------------------------------
 
 func TestDeleteAppHeldHomeRefusesWithoutTombstone(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -146,6 +119,7 @@ func TestDeleteAppHeldHomeRefusesWithoutTombstone(t *testing.T) {
 // TestDeleteApp_RefusedWhileActive: app-delete must return ErrAppHasActiveSessions
 // when a non-terminal session references the app.
 func TestDeleteApp_RefusedWhileActive(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -162,6 +136,7 @@ func TestDeleteApp_RefusedWhileActive(t *testing.T) {
 // asserts that managed homes are tombstoned and that terminal session history
 // is cascade-deleted.
 func TestDeleteApp_Succeeds(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -207,6 +182,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 
 // TestDeleteApp_NotFound: deleting an unknown ID returns ErrNotFound.
 func TestDeleteApp_NotFound(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	_, err := s.deleteApp(context.Background(), "", "00000000-0000-0000-0000-000000000000", false)
@@ -220,6 +196,7 @@ func TestDeleteApp_NotFound(t *testing.T) {
 // TestDeleteHost_RefusedWhileActiveSessions: host-delete must return
 // ErrHostHasActiveSessions when a non-terminal session is on the host.
 func TestDeleteHost_RefusedWhileActiveSessions(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -232,6 +209,7 @@ func TestDeleteHost_RefusedWhileActiveSessions(t *testing.T) {
 }
 
 func TestDeleteHostWaitsForRunningTransitionBeforeTombstone(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -289,6 +267,7 @@ func TestDeleteHostWaitsForRunningTransitionBeforeTombstone(t *testing.T) {
 // that shares the control plane's machine is 409 host_not_removable and the row
 // survives; any other offline host is still forgotten (204).
 func TestDeleteHostHTTP_RefusesOwnMachine(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ids := seedBasic(t, pool)
 	h := NewHandler(pool)
@@ -325,6 +304,7 @@ func TestDeleteHostHTTP_RefusesOwnMachine(t *testing.T) {
 // TestDeleteHost_Succeeds: host-delete succeeds when offline and no active
 // sessions exist; asserts homes tombstoned and GPU + terminal session cascaded.
 func TestDeleteHost_Succeeds(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -374,6 +354,7 @@ func TestDeleteHost_Succeeds(t *testing.T) {
 
 // TestDeleteHost_NotFound: deleting an unknown ID returns ErrNotFound.
 func TestDeleteHost_NotFound(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	_, err := s.deleteHost(context.Background(), "", "00000000-0000-0000-0000-000000000000")
@@ -385,6 +366,7 @@ func TestDeleteHost_NotFound(t *testing.T) {
 // #1001: a live session mounting this app's home as a shared home refuses the
 // delete, with no hold on the claim (a dispatch that was not cleanup-capable).
 func TestDeleteApp_RefusedWhileASessionSharesItsHome(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -404,6 +386,7 @@ func TestDeleteApp_RefusedWhileASessionSharesItsHome(t *testing.T) {
 
 // An app delete never takes a host row: deleteHost holds it while it takes the homes.
 func TestDeleteAppDoesNotWaitOnAHostDelete(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -440,6 +423,7 @@ func TestDeleteAppDoesNotWaitOnAHostDelete(t *testing.T) {
 // on that session holding no claim. Taking the claims first, its cascade then waited on the
 // session while the other side waited on the claim: 40P01.
 func TestDeleteHostLocksEndedSessionsBeforeClaims(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -489,6 +473,7 @@ func TestDeleteHostLocksEndedSessionsBeforeClaims(t *testing.T) {
 // tile's row too) while its cascade takes that row's homes; a host delete that updated a home
 // twice waited on that row holding the home.
 func TestDeleteHostDoesNotWaitOnAUserOrAppRow(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ids := seedBasic(t, pool)
@@ -549,6 +534,7 @@ func (*claimGate) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndDat
 // an app delete holds the claims when it takes the app row. The delete takes the app lock
 // first, so it waits holding nothing, then answers for what the other side committed.
 func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
+	t.Parallel()
 	for _, side := range []string{"launch", "swap"} {
 		t.Run(side, func(t *testing.T) {
 			pool := testPool(t)
@@ -573,7 +559,7 @@ func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
 			})
 
 			gate := &claimGate{reached: make(chan struct{}), release: make(chan struct{})}
-			cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+			cfg, err := pgxpool.ParseConfig(dbtest.URLFor(t))
 			mustExec(t, err)
 			cfg.ConnConfig.Tracer = gate
 			gated, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -630,6 +616,7 @@ func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
 // A host delete and an app delete tombstone their homes in id order: waiting on the lowest id,
 // they hold no other. The higher id is stored first, so an unordered update takes it first.
 func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
+	t.Parallel()
 	const low, high = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
 	// Already tombstoned: the cascade touches those homes too.
 	tombstoned := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

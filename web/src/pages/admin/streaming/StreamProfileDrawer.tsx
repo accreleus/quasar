@@ -10,7 +10,8 @@ import type { CatalogCodec, StreamProfile, StreamProfileWrite } from "../../../a
 import { Button } from "../../../components/Button";
 import { Chip } from "../../../components/Chip";
 import { Drawer } from "../../../components/Drawer";
-import { SelectField, Switch, TextField } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
+import { SelectField, TextField } from "../../../components/TextField";
 import { deleteDisabledTitle, isStreamProfileInUse } from "./streamProfileHelpers";
 
 interface StreamProfileDrawerProps {

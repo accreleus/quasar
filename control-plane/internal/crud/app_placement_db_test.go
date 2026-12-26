@@ -9,6 +9,7 @@ import (
 )
 
 func TestPlacementReportsFrozenAdoptedImageAndSafePreparationReason(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -101,6 +102,7 @@ func TestPlacementReportsFrozenAdoptedImageAndSafePreparationReason(t *testing.T
 }
 
 func TestAppPlacementParentTransitions(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -151,6 +153,7 @@ func TestAppPlacementParentTransitions(t *testing.T) {
 }
 
 func TestAppPlacementReadinessRequiresFreshEvidence(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -198,6 +201,7 @@ func TestAppPlacementReadinessRequiresFreshEvidence(t *testing.T) {
 // Operator reads and edits are the contract seam: authorization, inherited
 // placement and optimistic conflicts must hold for custom and managed apps.
 func TestAppPlacementOperatorContract(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -271,6 +275,7 @@ func TestAppPlacementOperatorContract(t *testing.T) {
 }
 
 func TestPlacementPreparationRequiresCurrentConnectionInventory(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	connected, observed, snapshot := false, false, false
 	srv, authSvc := newTestServer(t, pool, func(_, _ string) (bool, bool, bool) {
@@ -343,6 +348,7 @@ func TestPlacementPreparationRequiresCurrentConnectionInventory(t *testing.T) {
 // placement edit takes the selected hosts' rows before any placement row, so it waits on the
 // delete holding nothing the delete needs, then answers that the host is unknown.
 func TestPlacementEditWaitsOnAHostDelete(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

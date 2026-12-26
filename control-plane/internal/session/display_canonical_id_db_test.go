@@ -9,6 +9,7 @@ import (
 
 // The display cache is keyed on the row's id, whatever case the PATCH path used (#1100).
 func TestDisplayUpdateKeysCacheOnCanonicalID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()

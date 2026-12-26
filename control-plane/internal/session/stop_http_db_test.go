@@ -12,6 +12,7 @@ import (
 )
 
 func TestDeleteSessionAnswersBeforeWriteTimeoutWhenAgentDoesNotAck(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := t.Context()
 	store := NewStore(pool)

@@ -13,6 +13,7 @@ import (
 )
 
 func TestSignalingRedeemRefusesATransportToken(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -48,6 +49,7 @@ func TestSignalingRedeemRefusesATransportToken(t *testing.T) {
 }
 
 func TestMintedTokensCarryTheirKind(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -122,6 +124,7 @@ func TestEachSignalingMintIsLaterThanTheLast(t *testing.T) {
 }
 
 func TestMintTransportTokenRefusesATerminalSession(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

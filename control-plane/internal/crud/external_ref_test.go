@@ -16,6 +16,7 @@ import (
 // The write path round-trips both fields, and they are visible on the read path
 // to admin and non-admin callers alike (they are identity, not operator config).
 func TestExternalRefRoundTripsThroughCreateAndPatch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -92,6 +93,7 @@ func TestExternalRefRoundTripsThroughCreateAndPatch(t *testing.T) {
 // the fuzzy matcher — the same shape as the incident where omitted create fields
 // zeroed encode slots and bypassed admission.
 func TestExternalRefUnchangedByAPatchThatOmitsThem(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -133,6 +135,7 @@ func TestExternalRefUnchangedByAPatchThatOmitsThem(t *testing.T) {
 // The HANDLER is the real gate (the CHECK is the backstop), so a bad value is a
 // 400 validation_failed and never a 500 from a constraint violation.
 func TestExternalRefValidationRejectsBadValues(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -189,6 +192,7 @@ func TestExternalRefValidationRejectsBadValues(t *testing.T) {
 // four validation points that survives an admin editing the value by some other
 // route later, so it is asserted directly rather than only through the handler.
 func TestExternalRefDatabaseCheckRejectsBadAppIDs(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 

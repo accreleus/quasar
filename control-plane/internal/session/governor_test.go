@@ -23,6 +23,7 @@ import (
 // A 2048 MB GPU with 10 slots used to fit exactly two 1024-MB launches. It now
 // fits ten, because slots are what bind — and reserved_vram_mb is written 0.
 func TestDeclaredVramNoLongerBinds(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seedCap(t, pool, 2048, 10) // 2048 MB vram, 10 slots
@@ -53,6 +54,7 @@ func TestDeclaredVramNoLongerBinds(t *testing.T) {
 // TestNoHostAvailable_Offline: with no online host, a launch is no_host_available
 // (nothing could serve it), distinct from capacity_exhausted.
 func TestNoHostAvailable_Offline(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -70,6 +72,7 @@ func TestNoHostAvailable_Offline(t *testing.T) {
 // host out of placement even while its status still reads online, and out of
 // the refusal's online count (#626).
 func TestNoHostAvailable_RecordedDisconnect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -89,6 +92,7 @@ func TestNoHostAvailable_RecordedDisconnect(t *testing.T) {
 }
 
 func TestNoHostAvailable_UntrustedCapacity(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -119,6 +123,7 @@ func TestNoHostAvailable_UntrustedCapacity(t *testing.T) {
 }
 
 func TestSchedulerUsesOnlyConfiguredGPUNode(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -151,6 +156,7 @@ func TestSchedulerUsesOnlyConfiguredGPUNode(t *testing.T) {
 // (a fresh deploy leaves QUASAR_RENDER_NODE unset and compose passes empty);
 // a mismatched non-empty value still excludes the host.
 func TestSchedulerUnsetRenderNodeSchedulesAnyGPU(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -187,6 +193,7 @@ func TestSchedulerUnsetRenderNodeSchedulesAnyGPU(t *testing.T) {
 }
 
 func TestCapacityFailureSerializesWithAdmission(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -228,6 +235,7 @@ func TestCapacityFailureSerializesWithAdmission(t *testing.T) {
 }
 
 func TestInventoryRemovalDuringAdmissionRetriesCleanly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -273,6 +281,7 @@ func TestInventoryRemovalDuringAdmissionRetriesCleanly(t *testing.T) {
 // TestVetoImpossibleFloorIsNoHostAvailable in vram_admission_test.go — declared
 // VRAM no longer participates in admission at all.)
 func TestNoHostAvailable_ExceedsTotals(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seedCap(t, pool, 512, 1) // GPU has 1 encode slot
@@ -290,6 +299,7 @@ func TestNoHostAvailable_ExceedsTotals(t *testing.T) {
 // must be admitted, the rest rejected with capacity_exhausted, and the reserved
 // sum must never exceed the total.
 func TestConcurrentLaunchesNoOvercommit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	const capacity = 3
@@ -341,6 +351,7 @@ func TestConcurrentLaunchesNoOvercommit(t *testing.T) {
 // TestReleaseFreesBudgetUnderConcurrency: after the concurrent fill, stopping one
 // admitted session frees exactly one slot for a subsequent launch.
 func TestReleaseFreesBudgetAfterStop(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)

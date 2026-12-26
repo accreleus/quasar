@@ -11,10 +11,10 @@ package storage
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"sync"
 	"testing"
 
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -294,7 +294,7 @@ func TestListHomes_NamesResolveWithoutNPlusOne(t *testing.T) {
 	ctx := context.Background()
 
 	counter := &queryCounter{}
-	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	cfg, err := pgxpool.ParseConfig(dbtest.URLFor(t))
 	if err != nil {
 		t.Fatalf("parse config: %v", err)
 	}

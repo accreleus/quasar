@@ -25,6 +25,7 @@ func installLazyDigest(t *testing.T, pool *pgxpool.Pool, appID string) {
 // has the exact image. The operator launch must be admitted so the agent can
 // perform that preparation; eager adoptions keep their prior-ready gate.
 func TestOperatorLaunchAdmitsLazyManagedImageWithoutPriorReadyReport(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installLazyDigest(t, pool, f.openAppID)
@@ -35,6 +36,7 @@ func TestOperatorLaunchAdmitsLazyManagedImageWithoutPriorReadyReport(t *testing.
 }
 
 func TestOperatorLaunchKeepsEagerManagedImageReadyGate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installCatalogImage(t, pool, false)
@@ -53,6 +55,7 @@ func TestOperatorLaunchKeepsEagerManagedImageReadyGate(t *testing.T) {
 // coordinator's lazy-template preparation builds it before assignment
 // (images.Ensurer.PrepareLazyImage; lazy_template_launch_db_test.go).
 func TestOperatorLaunchAdmitsBuildableLazyTemplate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installCatalogImage(t, pool, true)
@@ -82,6 +85,7 @@ func TestOperatorLaunchAdmitsBuildableLazyTemplate(t *testing.T) {
 }
 
 func TestOperatorLaunchRequiresPriorReadyForLazyTemplateAndUnpinnedRef(t *testing.T) {
+	t.Parallel()
 	// An unresolved build context cannot be prepared on demand.
 	t.Run("unbuildable template", func(t *testing.T) {
 		pool := testDB(t)
@@ -110,6 +114,7 @@ func TestOperatorLaunchRequiresPriorReadyForLazyTemplateAndUnpinnedRef(t *testin
 }
 
 func TestOperatorLaunchKeepsLazyImageCleanupFences(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installLazyDigest(t, pool, f.openAppID)
@@ -150,6 +155,7 @@ func TestOperatorLaunchKeepsLazyImageCleanupFences(t *testing.T) {
 // A lazy update adopts a new digest. The removed attempt names the old ref,
 // so it neither blocks nor is required for the new one.
 func TestOperatorLaunchAdmitsUpdatedLazyDigestAfterOldRemoval(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installLazyDigest(t, pool, f.openAppID)
@@ -174,6 +180,7 @@ func TestOperatorLaunchAdmitsUpdatedLazyDigestAfterOldRemoval(t *testing.T) {
 // A cleanup that raises the removing fence while a lazy launch is placing
 // wins: the launch waits on the fence row, then refuses the host.
 func TestLazyDigestLaunchWaitsForUncommittedCleanupFence(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -229,6 +236,7 @@ func TestLazyDigestLaunchWaitsForUncommittedCleanupFence(t *testing.T) {
 // Only the pinned digest earns the removal exception. A lazy tag ref still
 // needs a ready report newer than its confirmed removal.
 func TestOperatorLaunchBlocksLazyTagRefAfterExactRemoval(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installCatalogImage(t, pool, true)
@@ -252,6 +260,7 @@ func TestOperatorLaunchBlocksLazyTagRefAfterExactRemoval(t *testing.T) {
 }
 
 func TestOperatorLaunchBlocksPrunedLazyImageAfterExactRemoval(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	installLazyDigest(t, pool, f.openAppID)

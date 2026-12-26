@@ -118,6 +118,7 @@ func verdictSession(t *testing.T) (sid, ownerTok, adminTok string, store *Store,
 // The admin route is gated by RequireAdmin, so a valid NON-admin bearer is 403
 // before any lookup — an admin endpoint must never leak existence.
 func TestAdminVerdictAdminGate(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, _, srvURL := adminBundleSession(t)
 
 	if code, _ := getVerdict(t, srvURL+"/v1/admin/sessions/"+sid+"/verdict", ownerTok); code != http.StatusForbidden {
@@ -137,6 +138,7 @@ func TestAdminVerdictAdminGate(t *testing.T) {
 // session routes use: the owner reads their own session, an admin reads anyone's,
 // an unknown id is 404.
 func TestSessionVerdictOwnerAccess(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, _, srvURL := adminBundleSession(t)
 
 	if code, _ := getVerdict(t, srvURL+"/v1/sessions/"+sid+"/verdict", ownerTok); code != http.StatusOK {
@@ -154,6 +156,7 @@ func TestSessionVerdictOwnerAccess(t *testing.T) {
 // A different (non-admin) user must not read someone else's verdict. Ownership
 // is server-enforced here, never UI-gated.
 func TestSessionVerdictOtherUserForbidden(t *testing.T) {
+	t.Parallel()
 	sid, _, _, _, srvURL, authSvc := verdictSession(t)
 	if _, err := authSvc.Register(context.Background(), "stranger@test.local", "stranger", "unrelated-pw-17"); err != nil {
 		t.Fatalf("register stranger: %v", err)
@@ -174,6 +177,7 @@ func TestSessionVerdictOtherUserForbidden(t *testing.T) {
 // carries as `classifier`. Three copies of "is this healthy" is the thing this
 // whole change exists to prevent.
 func TestVerdictRoutesAgreeWithBundleClassifier(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, store, srvURL := adminBundleSession(t)
 	seedCongestion(t, store, sid)
 
@@ -213,6 +217,7 @@ func TestVerdictRoutesAgreeWithBundleClassifier(t *testing.T) {
 // The full value over real rows: sample counts from the DB, an unmeasured clock
 // stated as such, and falsifiers computed off the stored series.
 func TestVerdictOverRealRows(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, store, srvURL := adminBundleSession(t)
 	seedCongestion(t, store, sid)
 
@@ -255,6 +260,7 @@ func TestVerdictOverRealRows(t *testing.T) {
 
 // A measured clock lifts the tier to full and is reported with its uncertainty.
 func TestVerdictMeasuredClockOverDB(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, store, srvURL := adminBundleSession(t)
 	seedCongestion(t, store, sid)
 	if err := store.Telemetry().UpsertClock(context.Background(), sid, -3.2, 1.8); err != nil {
@@ -276,6 +282,7 @@ func TestVerdictMeasuredClockOverDB(t *testing.T) {
 // A session with no telemetry at all must say so — insufficient, with null
 // falsifiers — rather than report a confident nominal over nothing.
 func TestVerdictEmptyWindowIsInsufficient(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, _, srvURL := adminBundleSession(t)
 
 	code, v := getVerdict(t, srvURL+"/v1/admin/sessions/"+sid+"/verdict", adminTok)
@@ -306,6 +313,7 @@ func TestVerdictEmptyWindowIsInsufficient(t *testing.T) {
 // a now-anchored default answered "insufficient, 0 host, 0 client samples" over
 // hundreds of rows the store still held.
 func TestEndedSessionReadsItsOwnLastWindow(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, svc, st := newMetricsServer(t, pool)
 	ctx := context.Background()

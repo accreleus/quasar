@@ -51,6 +51,7 @@ func decisionRung(t *testing.T, doc codecDecisionDoc, rungID string) codecDecisi
 // The setup is the same host-encoder clamp TestSessionCodecHostClamp exercises;
 // what is asserted here is the diagnosis, not the outcome.
 func TestCodecDecisionPersistsTheRejectingClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -95,6 +96,7 @@ func TestCodecDecisionPersistsTheRejectingClamp(t *testing.T) {
 // as a rung that won on merit, even though the persisted row's `codec` column is
 // identical in both cases.
 func TestCodecDecisionPersistsAnOverrideAsAnOverride(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -141,6 +143,7 @@ func TestCodecDecisionPersistsAnOverrideAsAnOverride(t *testing.T) {
 // `codec_decision` with the walk in it, and `negotiated_codec` present-but-null
 // before the client has reported one.
 func TestCodecDecisionIsOnTheSessionResponse(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -200,6 +203,7 @@ func TestCodecDecisionIsOnTheSessionResponse(t *testing.T) {
 // decision. ScheduleAndCreate on its own is the reachable representative of
 // "nothing was walked".
 func TestCodecDecisionNullWhenNoRungChainWasWalked(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
@@ -232,6 +236,7 @@ func TestCodecDecisionNullWhenNoRungChainWasWalked(t *testing.T) {
 // explains itself. A regression here would silently blank the decision for the
 // single most common launch shape there is.
 func TestCodecDecisionRecordedOnTheDefaultProfileLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -253,6 +258,7 @@ func TestCodecDecisionRecordedOnTheDefaultProfileLaunch(t *testing.T) {
 // telemetry path, lands on the session, and a DISAGREEMENT with the
 // server-resolved codec is visible to an operator rather than only in the client.
 func TestNegotiatedCodecRoundTripsAndDisagrees(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -337,6 +343,7 @@ func TestNegotiatedCodecRoundTripsAndDisagrees(t *testing.T) {
 // side-effect specifically, because a 403 that still mutated the row would be
 // worse than no gate at all.
 func TestNegotiatedCodecIsOwnerGated(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -376,6 +383,7 @@ func TestNegotiatedCodecIsOwnerGated(t *testing.T) {
 // gate so a future refactor that moves the codec comparison onto the metrics read
 // cannot quietly widen it.
 func TestNegotiatedCodecAdminMetricsReadStaysAdminGated(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -411,6 +419,7 @@ func TestNegotiatedCodecAdminMetricsReadStaysAdminGated(t *testing.T) {
 // decoupled from session lifecycle) but the codec it carries must not land on a
 // row that is now the historical record of what happened.
 func TestNegotiatedCodecNotWrittenOnStoppedSession(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()

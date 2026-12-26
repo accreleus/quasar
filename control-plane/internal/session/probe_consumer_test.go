@@ -72,6 +72,7 @@ func seed1080pApp(t *testing.T, pool *pgxpool.Pool) (userID, appID, hostID strin
 // TestProbeConsumerProbeStale: a probe whose measured_at is older than 30 days
 // is treated as absent → default tier = playout0=50.
 func TestProbeConsumerProbeStale(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -96,6 +97,7 @@ func TestProbeConsumerProbeStale(t *testing.T) {
 
 // TestProbeConsumerProbeAbsent: no user_devices row → default tier = playout0=50.
 func TestProbeConsumerProbeAbsent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -129,6 +131,7 @@ func TestProbeConsumerProbeAbsent(t *testing.T) {
 // it — capping is now expressed via profile_policy/default_profile_id, not the
 // legacy app default_* dimensions (see TestProbeConsumerAppForcedProfileCaps).
 func TestProbeConsumerRecommendedProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -163,6 +166,7 @@ func TestProbeConsumerRecommendedProfile(t *testing.T) {
 // TestProbeConsumerOverrideBeatsProbe: an explicit bitrate override beats the
 // tier selection for that field; un-overridden fields still come from the tier.
 func TestProbeConsumerOverrideBeatsProbe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -198,6 +202,7 @@ func TestProbeConsumerOverrideBeatsProbe(t *testing.T) {
 // resolution. A 'force'-policy app pins every omitted-profile launch to its
 // configured profile regardless of the probe.
 func TestProbeConsumerAppForcedProfileCaps(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -249,6 +254,7 @@ func TestProbeConsumerAppForcedProfileCaps(t *testing.T) {
 // TestUnboundProbeParsing exercises the probe an unbound caller resolves to:
 // absent row, stale measured_at, and fresh measured_at.
 func TestUnboundProbeParsing(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -367,6 +373,7 @@ func unboundProbe(store *Store, ctx context.Context, userID string) (*DeviceProb
 
 // TestParseDeviceProbeReadsBrowserName: browser.name reaches eligibility (amendment 34).
 func TestParseDeviceProbeReadsBrowserName(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC().Format(time.RFC3339)
 	caps, _ := json.Marshal(map[string]any{"browser": map[string]any{"name": "Safari", "version": "18.0"}, "measured_at": now})
 	if dp := parseDeviceProbe(caps); dp == nil || dp.BrowserName != "Safari" {
@@ -384,6 +391,7 @@ func TestParseDeviceProbeReadsBrowserName(t *testing.T) {
 // (control-api.md §Codec resolution, amendment 35); absent, true or a non-boolean
 // accepts it and keeps the rest of the probe, and a stale false is no probe at all.
 func TestParseDeviceProbeH264Refused(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC().Format(time.RFC3339)
 	caps, _ := json.Marshal(map[string]any{"codecs": map[string]any{"h264": false, "av1": true}, "measured_at": now})
 	if dp := parseDeviceProbe(caps); dp == nil || !dp.H264Refused || !dp.AV1 {

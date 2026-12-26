@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/crud"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/hostcfg"
 )
 
@@ -128,6 +128,7 @@ func seedBoundSingleUseToken(t *testing.T, pool *pgxpool.Pool, token, nodeName s
 // it must refuse a re-enrollment, an uncordon must not open it, and deleting the host
 // is the way to re-add a machine that never returns.
 func TestAfterAControlPlaneRestartAHostRefusesReEnrollmentUntilItIsDeleted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	const firstToken = "restart-596-first"
@@ -135,7 +136,7 @@ func TestAfterAControlPlaneRestartAHostRefusesReEnrollmentUntilItIsDeleted(t *te
 
 	// The process that is about to die has its own pool: closing it first is what
 	// makes its teardown record nothing, as a real exit does.
-	dying, err := pgxpool.New(ctx, os.Getenv("TEST_DATABASE_URL"))
+	dying, err := pgxpool.New(ctx, dbtest.URLFor(t))
 	must(t, err)
 	t.Cleanup(dying.Close)
 	old := startRestartProcess(t, dying)

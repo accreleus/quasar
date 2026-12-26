@@ -12,7 +12,8 @@ import { IconMore } from "../../components/icons";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import { Table } from "../../components/Table";
 import type { TableColumn } from "../../components/Table";
-import { Checkbox, SearchInput, SelectField, Switch, TextField } from "../../components/TextField";
+import { Switch } from "../../components/Switch";
+import { Checkbox, SearchInput, SelectField, TextField } from "../../components/TextField";
 import { SectionHeadProvider } from "../../components/shell/sectionHead";
 import type { SectionTab } from "../../components/shell/sectionTabs";
 

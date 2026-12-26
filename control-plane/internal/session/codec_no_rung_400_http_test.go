@@ -20,6 +20,7 @@ import (
 // override naming a codec no rung of the chosen launch profile offers is
 // refused with 400 validation_failed. The message names the codec and profile.
 func TestPostSessionsExplicitCodecNoRungReturns400(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _, _ := newStopServer(t, pool)
 	ctx := context.Background()

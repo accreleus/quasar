@@ -77,6 +77,7 @@ func compatLaunch(s seedIDs, gameID string) CreateParams {
 // host-1 has far more free slots, so the spread policy picks it unless the gate excludes it.
 // Deleting compatGate from the queries fails the first launch.
 func TestPlacementWaitsForAHostThatHasTheMappedTool(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -142,6 +143,7 @@ func TestPlacementWaitsForAHostThatHasTheMappedTool(t *testing.T) {
 
 // Only a per-game GE mapping constrains: an unmapped game, a Valve build and the fleet default do not.
 func TestOnlyAPerGameGEMappingConstrainsPlacement(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -157,7 +159,10 @@ func TestOnlyAPerGameGEMappingConstrainsPlacement(t *testing.T) {
 	}
 
 	// The fleet default is never a placement constraint.
-	_, err := pool.Exec(ctx, `UPDATE instance_settings SET compat_tool_default_id = $1::uuid`, tool)
+	_, err := pool.Exec(ctx, `
+		INSERT INTO instance_settings (id, compat_tool_default_id)
+		VALUES (true, $1::uuid)
+		ON CONFLICT (id) DO UPDATE SET compat_tool_default_id = EXCLUDED.compat_tool_default_id`, tool)
 	must(t, err)
 	if _, err := store.ScheduleAndCreate(ctx, compatLaunch(s, "778")); err != nil {
 		t.Fatalf("a game on the fleet default GE tool: %v", err)
@@ -180,6 +185,7 @@ func TestOnlyAPerGameGEMappingConstrainsPlacement(t *testing.T) {
 // A host that has the tool but is full is capacity_exhausted, not compat_tool_missing; a host
 // without it does not rescue the launch.
 func TestAFullHostWithTheToolIsCapacityExhausted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 1)
@@ -199,6 +205,7 @@ func TestAFullHostWithTheToolIsCapacityExhausted(t *testing.T) {
 }
 
 func TestCompatToolMissingIsAReasonedNoHostAvailable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		usable bool
 		want   string
@@ -219,6 +226,7 @@ func TestCompatToolMissingIsAReasonedNoHostAvailable(t *testing.T) {
 // The real launch path: a Steam tile is pinned to the host of the user's home, and that host has
 // not installed the tool, so the launch waits (compat_tool_missing) instead of mounting nothing.
 func TestTileLaunchWaitsForTheToolOnItsHomeHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -246,6 +254,7 @@ func TestTileLaunchWaitsForTheToolOnItsHomeHost(t *testing.T) {
 // The home host being offline outranks the missing tool: only an admin brings it back, and the
 // user is told that, not to wait for an install.
 func TestOfflineHomeHostWithoutTheToolStaysHomeHostUnavailable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -279,6 +288,7 @@ func TestOfflineHomeHostWithoutTheToolStaysHomeHostUnavailable(t *testing.T) {
 // now. A refusal says so and writes nothing. Deleting the compatToolNotMounted calls fails the
 // refusals.
 func TestSwapIntoAMappedGameNeedsTheToolTheSessionMounted(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 8)
 	desktop := seedDesktop(t, f, true)
 	must(t, exec(t, f.pool, `UPDATE apps SET default_encode_slots=2 WHERE id=$1::uuid`, desktop))
@@ -336,6 +346,7 @@ func TestSwapIntoAMappedGameNeedsTheToolTheSessionMounted(t *testing.T) {
 // another game, which is the case a check on tool names alone admits. The swap is refused and the
 // game is launched on its own instead, where the launch reads the mapping and carries it.
 func TestSwapIntoAMappingAddedAfterTheSessionStartedIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 8)
 	desktop := seedDesktop(t, f, true)
 	must(t, exec(t, f.pool, `UPDATE apps SET default_encode_slots=2 WHERE id=$1::uuid`, desktop))
@@ -374,6 +385,7 @@ func TestSwapIntoAMappingAddedAfterTheSessionStartedIsRefused(t *testing.T) {
 // the session's created_at, and comparing the two admitted a mapping in no table the session
 // carries. The guard compares mapping revisions (commit order) instead, so the swap is refused.
 func TestAMappingCommittedAfterTheLaunchIsRefusedThoughItsTransactionStartedBefore(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 8)
 	f.disp.compat = true
 	steam := f.steam // the Steam parent: a launch of it reads and records compat tools

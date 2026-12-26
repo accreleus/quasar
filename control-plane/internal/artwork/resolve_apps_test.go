@@ -13,6 +13,7 @@ import (
 // Exactly the named apps are resolved — one provider call each — and an app
 // the caller did not name stays in the sweep's queue untouched.
 func TestResolveAppsResolvesExactlyTheNamedApps(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -48,6 +49,7 @@ func TestResolveAppsResolvesExactlyTheNamedApps(t *testing.T) {
 // The cache holds: an app that already has a row is never asked about again,
 // and an empty or unknown id list does nothing.
 func TestResolveAppsUsesTheCache(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -68,6 +70,7 @@ func TestResolveAppsUsesTheCache(t *testing.T) {
 
 // A manual (locked) choice is never overwritten.
 func TestResolveAppsNeverOverwritesAManualChoice(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -97,6 +100,7 @@ func TestResolveAppsNeverOverwritesAManualChoice(t *testing.T) {
 // A provider error (outage, rate limit) writes no row, so the regular sweep
 // still picks the app up — the sweep stays the backstop.
 func TestResolveAppsProviderErrorLeavesTheAppForTheSweep(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		artByExternal: map[string]Candidate{},
@@ -125,6 +129,7 @@ func TestResolveAppsProviderErrorLeavesTheAppForTheSweep(t *testing.T) {
 // for a desktop app either (Resolve's kind short-circuit would write one
 // without any provider call, so ResolveApps must check the provider first).
 func TestResolveAppsWithNoProviderChangesNothing(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	h := newHarness(t, pool, nil)
 

@@ -33,6 +33,7 @@ func (r *recordingTraceEvents) seen() []string {
 // blocked diagnostic queue (the state a slow store leaves it in) must not hold it back,
 // and an "off" must not replace the "on" that set `used`.
 func TestCodecSwitchedBypassesTheDiagnosticQueue(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	events := &recordingTraceEvents{}

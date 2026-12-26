@@ -116,6 +116,7 @@ func homeRowCount(t *testing.T, pool *pgxpool.Pool) int {
 // app is in the way, and without the id the client can only render a generic
 // failure that reads as a bug.
 func TestHomeRuleSite1LaunchGuardKeysOnTheParentHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8) // plenty of encode slots: capacity must not be the reason
@@ -177,6 +178,7 @@ func TestHomeRuleSite1LaunchGuardKeysOnTheParentHome(t *testing.T) {
 // UNRELATED managed-home apps still launch concurrently. A guard rewritten to
 // compare families must not start treating every managed-home app as one family.
 func TestHomeRuleSite1OrdinaryAppsAreUnaffected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -213,6 +215,7 @@ func TestHomeRuleSite1OrdinaryAppsAreUnaffected(t *testing.T) {
 // keyed on the target's own app id — would have compared two different ids and
 // passed. Same corruption, different door, which is why §2 lists it separately.
 func TestHomeRuleSite2SwapGuardKeysOnTheParentHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -268,6 +271,7 @@ func TestHomeRuleSite2SwapGuardKeysOnTheParentHome(t *testing.T) {
 // degraded outcome; for a tile it is a guaranteed failure — the tile provisions
 // nothing, so a host with no home for (user, parent) has nothing to mount.
 func TestHomeRuleSite4PlacementKeysOnTheParentHome(t *testing.T) {
+	t.Parallel()
 	t.Run("hard pin beats spread", func(t *testing.T) {
 		pool := testDB(t)
 		store := NewStore(pool) // DEFAULT policy = spread, deliberately
@@ -346,6 +350,7 @@ func TestHomeRuleSite4PlacementKeysOnTheParentHome(t *testing.T) {
 // MUTATION CHECK: replace RequireHome with EnsureHome at the derived branch in
 // home.go and this test must go RED on the row count.
 func TestHomeRuleSite5ResolveHomeSpecRefusesWithoutAHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -417,6 +422,7 @@ func TestHomeRuleSite5ResolveHomeSpecRefusesWithoutAHome(t *testing.T) {
 // A local derived launch checks its pinned host before reservation. It must not
 // leave a claim-only uncertainty for a home it was never allowed to provision.
 func TestConsoleDerivedLaunchRefusesBeforeClaimWithoutHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -456,6 +462,7 @@ func TestConsoleDerivedLaunchRefusesBeforeClaimWithoutHome(t *testing.T) {
 // Driven through LaunchConsoleSession because that is where it is reachable:
 // LaunchByProfile's §5 pin refuses a non-managed-home tile first.
 func TestDerivedTileKeepsItsFlagsWhenTheParentIsNotManagedHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -511,6 +518,7 @@ func TestDerivedTileKeepsItsFlagsWhenTheParentIsNotManagedHome(t *testing.T) {
 // launching that exact image against that exact home, with no UI surface warning
 // them, because the tiles are separate rows and still look enabled.
 func TestDisabledParentBlocksItsTiles(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -580,6 +588,7 @@ func TestDisabledParentBlocksItsTiles(t *testing.T) {
 // refusal must happen BEFORE placement, so no reservation is taken for a launch
 // that cannot work.
 func TestLaunchByProfileRefusesATileWithNoHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -623,6 +632,7 @@ func TestLaunchByProfileRefusesATileWithNoHome(t *testing.T) {
 // is a contract worth pinning at the launch level regardless of which guard
 // enforces it.
 func TestLaunchByProfileRefusesATileOntoATombstonedHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -654,6 +664,7 @@ func TestLaunchByProfileRefusesATileOntoATombstonedHome(t *testing.T) {
 // acceptance criterion: a hand-created tile launches the GAME, using the
 // parent's image and mounting the user's real library.
 func TestDerivedTileLaunchesWithParentRuntimeAndTileFlags(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -722,6 +733,7 @@ func TestDerivedTileLaunchesWithParentRuntimeAndTileFlags(t *testing.T) {
 // runtime-preset lesson): an image bump on the Steam app must reach every tile
 // with no tile edit and no re-sync.
 func TestEditingTheParentChangesTheTilesNextLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -756,6 +768,7 @@ func TestEditingTheParentChangesTheTilesNextLaunch(t *testing.T) {
 // merge branches to the resolution path; this is the assertion that says none of
 // them touch an ordinary app.
 func TestNonDerivedRuntimeSpecIsByteIdentical(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -847,6 +860,7 @@ func canonicalJSON(t *testing.T, raw string) string {
 // consequence: a host with fewer free slots than the parent needs must still refuse
 // the tile, even when it has room for the tile's own value.
 func TestDerivedTileAdmissionUsesTheParentsResources(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2) // exactly the parent's default_encode_slots
@@ -890,6 +904,7 @@ func TestDerivedTileAdmissionUsesTheParentsResources(t *testing.T) {
 // the admission test: §1.2's right-hand column, asserted directly, so a reviewer
 // can see which values come from where.
 func TestDerivedTileResolvesEveryBorrowedField(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seed(t, pool, 4)

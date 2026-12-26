@@ -42,6 +42,7 @@ func certSeedRow(hostID string, gpuIndex int, encoder, profileID, rungID string,
 }
 
 func TestUpsertAndQueryEncoderCert(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -81,6 +82,7 @@ func TestUpsertAndQueryEncoderCert(t *testing.T) {
 // widened encoder CHECK must admit encoder='vulkan'. Before 0019 this upsert
 // fails with a check_violation on host_encoder_certification_encoder_check.
 func TestEncoderCertVulkanAccepted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -105,6 +107,7 @@ func TestEncoderCertVulkanAccepted(t *testing.T) {
 }
 
 func TestEncoderCertUpsertReplaces(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -140,6 +143,7 @@ func TestEncoderCertUpsertReplaces(t *testing.T) {
 }
 
 func TestGetEncoderCertsFilter(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -205,6 +209,7 @@ func TestGetEncoderCertsFilter(t *testing.T) {
 // enforceable rather than aspirational: same rows, same question, same answer.
 // If it fails, one of the two moved.
 func TestCertForRungMatchesPickCert(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -279,6 +284,7 @@ func setGPUDriverIdentity(t *testing.T, pool *pgxpool.Pool, hostID string, gpuIn
 // unchanged one keeps it, re-certifying REPLACES rather than forks, expiry still wins,
 // and a row written before any of this existed stays usable.
 func TestCertDriverIdentityLifecycle(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -352,6 +358,7 @@ func TestCertDriverIdentityLifecycle(t *testing.T) {
 }
 
 func TestCertForRung(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -408,6 +415,7 @@ func TestCertForRung(t *testing.T) {
 // rung silently OVERWROTE the H.264 verdict, and whichever ran last became the
 // scheduler's opinion of both.
 func TestCertIsCodecScoped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -461,6 +469,7 @@ func TestCertIsCodecScoped(t *testing.T) {
 
 // TestResolveCertTarget covers the three ways a bench cell names what to certify.
 func TestResolveCertTarget(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	_ = seed(t, pool, 4)
@@ -520,6 +529,7 @@ func TestResolveCertTarget(t *testing.T) {
 }
 
 func TestCertStaleness(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -559,6 +569,7 @@ func TestCertStaleness(t *testing.T) {
 
 // TestEnsureBenchUser verifies the system bench user is created and idempotent.
 func TestEnsureBenchUser(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -587,6 +598,7 @@ func TestEnsureBenchUser(t *testing.T) {
 // Renoir VCN: p95 ~20ms @ 60fps budget 16.7ms → unsafe (p95 > budget).
 // RTX 5090:   p95 ~1ms  @ 60fps budget 16.7ms → ok (p95 ≤ 0.70×16.7=11.7).
 func TestMeasureToVerdictUpsert(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -663,6 +675,7 @@ func TestMeasureToVerdictUpsert(t *testing.T) {
 // TestPinHostID verifies the scheduler's PinHostID constraint routes to the
 // target host and rejects a pinned host that is full.
 func TestPinHostID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2) // 2 encode slots on s.hostID
@@ -702,6 +715,7 @@ func TestPinHostID(t *testing.T) {
 }
 
 func TestUpdateSessionStream(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

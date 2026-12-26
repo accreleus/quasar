@@ -92,6 +92,7 @@ func sessionForUser(t *testing.T, store *Store, s seedIDs, userID string) string
 }
 
 func TestPostStatsOwnerGate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -163,6 +164,7 @@ func TestPostStatsOwnerGate(t *testing.T) {
 // maps to session_metrics.source ('native'), the existing default ('browser') is
 // unaffected, and an unknown value is rejected outright (never coerced).
 func TestPostStatsNativeSource(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -257,6 +259,7 @@ func TestPostStatsNativeSource(t *testing.T) {
 }
 
 func TestPostStatsLimits(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -289,6 +292,7 @@ func TestPostStatsLimits(t *testing.T) {
 }
 
 func TestAdminMetricsReadGate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()

@@ -31,6 +31,7 @@ func (x *inventoryHarness) savedIdleTimeout(t *testing.T) {
 // #1875. The page is the agent's own shape (node-agent policy.rs inventory_page):
 // one high-water entry per group it ever accepted, idle_timeout_secs always present.
 func TestInventoryHighWaterAboveARestoredDatabaseAdvancesItsRevisions(t *testing.T) {
+	t.Parallel()
 	x := newInventoryHarness(t)
 	x.savedIdleTimeout(t)
 	ctx := context.Background()
@@ -58,6 +59,7 @@ func TestInventoryHighWaterAboveARestoredDatabaseAdvancesItsRevisions(t *testing
 // The database was restored below the mark and edited up to it before the agent
 // came back: the journal holds other choices at revision 1 (revision_conflict).
 func TestInventoryAtTheMarkWithOtherJournaledChoicesAdvancesTheRevision(t *testing.T) {
+	t.Parallel()
 	x := newInventoryHarness(t)
 	x.savedIdleTimeout(t)
 	ctx := context.Background()
@@ -77,6 +79,7 @@ func TestInventoryAtTheMarkWithOtherJournaledChoicesAdvancesTheRevision(t *testi
 
 // An ordinary reconnect: the journal's entry at the mark is the database's own candidate.
 func TestInventoryAtTheMarkWithTheSameJournaledChoicesChangesNothing(t *testing.T) {
+	t.Parallel()
 	x := newInventoryHarness(t)
 	x.savedIdleTimeout(t)
 	ctx := context.Background()
@@ -101,6 +104,7 @@ func TestInventoryAtTheMarkWithTheSameJournaledChoicesChangesNothing(t *testing.
 }
 
 func TestInventoryHighWaterNearTheEndOfBigintKeepsTheJournalGated(t *testing.T) {
+	t.Parallel()
 	for _, mark := range []string{"9223372036854775806", "18446744073709551615"} {
 		t.Run(mark, func(t *testing.T) {
 			x := newInventoryHarness(t)
@@ -130,6 +134,7 @@ func TestInventoryHighWaterNearTheEndOfBigintKeepsTheJournalGated(t *testing.T) 
 // agent whose journal took gop up to revision 7. The next edit must reach the
 // agent above that mark, and the agent's acceptance must be recorded.
 func TestRestoredHostTakesTheNextEditAboveTheAgentMark(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()

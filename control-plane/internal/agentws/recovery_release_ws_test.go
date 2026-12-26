@@ -17,6 +17,7 @@ import (
 // sendRecoveryReleases sends only to an agent that advertised recovery_release
 // (#656). The real connection order is TestAReleaseRequestedWhileDownIsSentWhenTheGateCompletes.
 func TestAReconciledConnectionResendsPendingRecoveryReleases(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -73,6 +74,7 @@ func TestAReconciledConnectionResendsPendingRecoveryReleases(t *testing.T) {
 // early), and the legacy-map acknowledgement in the next capacity completes the
 // gate (#656, lab step 7).
 func TestAReleaseRequestedWhileDownIsSentWhenTheGateCompletes(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()

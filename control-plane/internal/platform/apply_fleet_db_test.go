@@ -236,6 +236,7 @@ func decodeRun(t *testing.T, body []byte) ApplyRun {
 }
 
 func TestFleetApplyIsAdminOnlyAndRefusesASecondRun(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	body := FleetApplyRequest{ReleaseID: h.release.ID}
 
@@ -269,6 +270,7 @@ func TestFleetApplyIsAdminOnlyAndRefusesASecondRun(t *testing.T) {
 // image, which starts as a different uid and cannot write its own state. Nothing
 // moves before the control plane, so the run must not start at all.
 func TestFleetApplyRefusesASourceBuiltControlPlane(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, mode string }{
 		{"source-built", InstallSource},
 		{"install mode unknown", ""},
@@ -294,6 +296,7 @@ func TestFleetApplyRefusesASourceBuiltControlPlane(t *testing.T) {
 }
 
 func TestFleetRunsHistoryAndCancel(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	code, raw := h.do(t, http.MethodPost, "/v1/admin/platform/apply", h.admin,
 		FleetApplyRequest{ReleaseID: h.release.ID, Force: true})
@@ -361,6 +364,7 @@ func TestFleetRunsHistoryAndCancel(t *testing.T) {
 // The whole point of persisting the run: the control plane that boots on the
 // new image resumes at the next target.
 func TestFleetRunIsAdoptedAfterARestart(t *testing.T) {
+	t.Parallel()
 	// The identity of a control plane that has already booted on the release.
 	drivers := &succeedingDrivers{}
 	h := newFleetHarness(t, commitB, drivers)
@@ -418,6 +422,7 @@ func TestFleetRunIsAdoptedAfterARestart(t *testing.T) {
 // the pre-run scheduling state cannot live in its memory. A failed run left
 // both hosts `draining` with nothing left that knew to lift it.
 func TestFleetRestoresTheCordonAcrossARestart(t *testing.T) {
+	t.Parallel()
 	drivers := &succeedingDrivers{}
 	h := newFleetHarness(t, commitB, drivers)
 	drivers.store = h.store
@@ -477,6 +482,7 @@ func TestFleetRestoresTheCordonAcrossARestart(t *testing.T) {
 // finds every host draining and NO record. Inferring the operator's intent from
 // those statuses left the whole fleet out of scheduling at finish.
 func TestFleetAdoptedWithNoCordonRecordLeavesTheFleetOnline(t *testing.T) {
+	t.Parallel()
 	drivers := &succeedingDrivers{}
 	h := newFleetHarness(t, commitB, drivers)
 	drivers.store = h.store
@@ -523,6 +529,7 @@ func TestFleetAdoptedWithNoCordonRecordLeavesTheFleetOnline(t *testing.T) {
 // nothing flips the host back. Before the fix it ended `draining` with no
 // record of why and nothing that knew to lift it.
 func TestFleetHostOnlyRunLeavesNoStrandedCordon(t *testing.T) {
+	t.Parallel()
 	drivers := &runnerDrivers{}
 	// commitB: this control plane is already on the release, so the only target
 	// is the host.
@@ -584,6 +591,7 @@ func TestFleetHostOnlyRunLeavesNoStrandedCordon(t *testing.T) {
 }
 
 func TestFleetApplyRejectsOlderEdgeBeforeCreatingRun(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	h.channel = ChannelEdge
 	h.cpBuiltAt = str(h.release.BuiltAt.Add(time.Hour).Format(time.RFC3339))
@@ -628,6 +636,7 @@ func sessionStates(t *testing.T, pool *pgxpool.Pool) []string {
 // running sessions running, and reports no `sessions_remaining` it is not
 // waiting on.
 func TestFleetHoldsRunningSessionsWhenTheReleaseRunsNoMigration(t *testing.T) {
+	t.Parallel()
 	drivers := &succeedingDrivers{}
 	// commitA is BEHIND the release, so the run really takes the control-plane
 	// step; the harness seeds that release at this binary's own schema version,
@@ -673,6 +682,7 @@ func TestFleetHoldsRunningSessionsWhenTheReleaseRunsNoMigration(t *testing.T) {
 }
 
 func TestFleetCompletionReleasesOnlyItsOwnAdmissionRestriction(t *testing.T) {
+	t.Parallel()
 	drivers := &succeedingDrivers{}
 	h := newFleetHarness(t, commitA, drivers)
 	drivers.store = h.store
@@ -722,6 +732,7 @@ func TestFleetCompletionReleasesOnlyItsOwnAdmissionRestriction(t *testing.T) {
 // Historical was_cordoned is a snapshot, not authority to re-impose a manual
 // drain or clear one that an operator added while the run was active.
 func TestTerminalUnrestoredRunReleasesOnlyOwnedRows(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	ctx := context.Background()
 	holds := admission.NewStore(h.pool)
@@ -771,6 +782,7 @@ func TestTerminalUnrestoredRunReleasesOnlyOwnedRows(t *testing.T) {
 }
 
 func TestTerminalOwnedRestoreCommitsRowsStatusAndMarkerTogether(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	ctx := context.Background()
 	holds := admission.NewStore(h.pool)
@@ -844,6 +856,7 @@ func TestTerminalOwnedRestoreCommitsRowsStatusAndMarkerTogether(t *testing.T) {
 }
 
 func TestNewFleetRunOwnsRestrictionOnAlreadyDrainedHost(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	ctx := context.Background()
 	holds := admission.NewStore(h.pool)
@@ -886,6 +899,7 @@ func TestNewFleetRunOwnsRestrictionOnAlreadyDrainedHost(t *testing.T) {
 // The other half: a release carrying a migration still drains the whole fleet
 // first, and waits rather than stopping anything.
 func TestFleetStillDrainsWhenTheReleaseCarriesAMigration(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	migrating := seedRelease(t, h.store, commitC, buildinfo.Get().SchemaVersion+1)
 	seedSession(t, h.pool, h.hostID)
@@ -910,6 +924,7 @@ func TestFleetStillDrainsWhenTheReleaseCarriesAMigration(t *testing.T) {
 // force on a migrating release must END the sessions, not merely skip the wait:
 // since #128 the recreate no longer ends them, so nothing else would (#153).
 func TestFleetForceEndsSessionsBeforeAMigratingControlPlaneStep(t *testing.T) {
+	t.Parallel()
 	drivers := &succeedingDrivers{}
 	h := newFleetHarness(t, commitA, drivers)
 	drivers.store = h.store
@@ -945,6 +960,7 @@ func TestFleetForceEndsSessionsBeforeAMigratingControlPlaneStep(t *testing.T) {
 // A non-migrating step no longer drains, but an in-flight launch is still
 // reaped by the reconnecting agent — so the step waits for it to settle (#153).
 func TestFleetWaitsForAnInFlightLaunchOnANonMigratingStep(t *testing.T) {
+	t.Parallel()
 	drivers := &succeedingDrivers{}
 	// commitA is behind the release, and the harness seeds the release at this
 	// binary's own schema version: the release runs no migration.
@@ -1007,6 +1023,7 @@ func TestFleetWaitsForAnInFlightLaunchOnANonMigratingStep(t *testing.T) {
 // round-trip through the row, and a skip is recorded once per host however
 // many times a re-adopted run re-walks its list.
 func TestRunSkipsPartialStateAndRetryOfRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 
@@ -1079,6 +1096,7 @@ func TestRunSkipsPartialStateAndRetryOfRoundTrip(t *testing.T) {
 // A host whose agent disconnected during the run comes back offline, not
 // online, when the run's restore lifts its last hold (#656).
 func TestOwnedRestoreKeepsADisconnectedHostOffline(t *testing.T) {
+	t.Parallel()
 	h := newFleetHarness(t, commitA, parkedDrivers{})
 	ctx := context.Background()
 	holds := admission.NewStore(h.pool)

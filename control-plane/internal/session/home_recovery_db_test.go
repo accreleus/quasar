@@ -22,6 +22,7 @@ func (*homeRecoveryEpoch) SendWithAck(context.Context, string, any) (agentws.Ack
 }
 
 func TestHeldHomeRecoveryRetriesAfterSyntheticReapUntilQualifiedTerminal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)

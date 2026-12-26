@@ -121,6 +121,7 @@ func (r reapServer) want(t *testing.T, when, id string, state State, endReason, 
 }
 
 func TestNeverConnectedReapReadsStoppingThenFailed(t *testing.T) {
+	t.Parallel()
 	r := newReapServer(t, "reap@test.local", "reapuser")
 	app := seedManagedApp(t, r.pool, `{"image":"reap:1"}`)
 	provisionHome(t, r.pool, r.userID, app, r.s.hostID)
@@ -179,6 +180,7 @@ func TestNeverConnectedReapReadsStoppingThenFailed(t *testing.T) {
 
 // A stop first keeps the stop's outcome; a stop after the agent's `stopping` changes nothing.
 func TestDeleteAroundTheNeverConnectedReap(t *testing.T) {
+	t.Parallel()
 	r := newReapServer(t, "reapdelete@test.local", "reapdelete")
 
 	before := r.running(t, r.s.appID, false)
@@ -215,6 +217,7 @@ func TestDeleteAroundTheNeverConnectedReap(t *testing.T) {
 // Only the never-connected code keeps a failure on a stopping row; the stop that was
 // not the idle reap is the first arm of TestDeleteAroundTheNeverConnectedReap.
 func TestOnlyTheNeverConnectedCodeKeepsAFailureOnAStoppingRow(t *testing.T) {
+	t.Parallel()
 	r := newReapServer(t, "reapnarrow@test.local", "reapnarrow")
 	ctx := context.Background()
 	other := "app_crashed"
@@ -236,6 +239,7 @@ func TestOnlyTheNeverConnectedCodeKeepsAFailureOnAStoppingRow(t *testing.T) {
 // `stopped`, and the agent's later `failed` is dropped. Deliberate, see control-api.md
 // §Session lifecycle fields, "The agent's connection ends during the teardown".
 func TestNeverConnectedReapInterruptedByAReconnectEndsStopped(t *testing.T) {
+	t.Parallel()
 	for name, interrupt := range map[string]func(*Coordinator, context.Context, string){
 		"agent connection lost": (*Coordinator).HostDisconnected,
 		"agent registers again": (*Coordinator).AgentReconnected,
@@ -255,6 +259,7 @@ func TestNeverConnectedReapInterruptedByAReconnectEndsStopped(t *testing.T) {
 // A DELETE that read a live row and finds it ended under the row lock answers 200 with
 // the ended session, not 500.
 func TestDeleteRacingTheFailedReportAnswersTheEndedSession(t *testing.T) {
+	t.Parallel()
 	r := newReapServer(t, "reaprace@test.local", "reaprace")
 	ctx := context.Background()
 	sess := r.running(t, r.s.appID, false)

@@ -55,6 +55,7 @@ func newAuditedServer(t *testing.T, disp *fakeDispatcher) auditedFixture {
 }
 
 func TestSwapKeysStateOnCanonicalID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	disp := newFakeDispatcher(true)
@@ -86,6 +87,7 @@ func TestSwapKeysStateOnCanonicalID(t *testing.T) {
 }
 
 func TestStopUsesCanonicalIDAndKeepsGrace(t *testing.T) {
+	t.Parallel()
 	disp := newFakeDispatcher(true)
 	f := newAuditedServer(t, disp)
 	sid, coord := f.sid, f.coord
@@ -125,6 +127,7 @@ func stopRecord(c *Coordinator) map[string]time.Time {
 }
 
 func TestCaptureArmAndAuditUseCanonicalID(t *testing.T) {
+	t.Parallel()
 	disp := newFakeDispatcher(true)
 	f := newAuditedServer(t, disp)
 	sid := f.sid
@@ -150,6 +153,7 @@ func TestCaptureArmAndAuditUseCanonicalID(t *testing.T) {
 }
 
 func TestAdminStopAuditTargetsCanonicalID(t *testing.T) {
+	t.Parallel()
 	f := newAuditedServer(t, newFakeDispatcher(true))
 	sid := f.sid
 
@@ -177,6 +181,7 @@ func assertAuditTarget(t *testing.T, pool *pgxpool.Pool, action, want string) {
 // The ingest counters are one set per session: rejections posted under either
 // spelling are read back under either.
 func TestIngestCountersAreSharedAcrossSpellings(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, _, srvURL := adminBundleSession(t)
 	upper := upperOf(t, sid)
 	bad := map[string]any{"samples": []map[string]any{

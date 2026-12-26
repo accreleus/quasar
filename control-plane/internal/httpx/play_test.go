@@ -47,7 +47,7 @@ func served(root string, play bool, path string, headers ...string) *httptest.Re
 		req.Header.Set(headers[i], headers[i+1])
 	}
 	rr := httptest.NewRecorder()
-	httpx.SecurityHeaders(httpx.SPAHandler(root, play, testConnectSrc)).ServeHTTP(rr, req)
+	httpx.SecurityHeaders(httpx.SPAHandler(root, play, true, testConnectSrc)).ServeHTTP(rr, req)
 	return rr
 }
 
@@ -127,10 +127,6 @@ func TestNoPlayDocumentIsUnchanged(t *testing.T) {
 		}
 		assertPlayPolicy(t, path, rr, false)
 	}
-	rr := served(root, true, "/assets/main-abc123.js", "Accept-Encoding", "br")
-	if rr.Body.String() != "console.log(1)" || rr.Header().Get("Content-Encoding") != "" || rr.Header().Get("Vary") != "" {
-		t.Errorf("sibling used without play.html: %q %v", rr.Body.String(), rr.Header())
-	}
 }
 
 func TestPrecompressedSiblings(t *testing.T) {
@@ -162,17 +158,13 @@ func TestPrecompressedSiblings(t *testing.T) {
 }
 
 // A client that stalls past WriteTimeout still gets the whole file, through the
-// server's own wrappers. Without play.html the same download is cut, which also
-// shows the stall is long enough to prove anything.
+// server's own wrappers (both with and without play.html). A plain FileServer
+// control without prepareStatic is cut, showing the stall is long enough to
+// prove the deadline extension works.
 func TestSlowLargeAssetDownloadCompletes(t *testing.T) {
 	const size = 32 << 20 // well past what the socket buffers can swallow
-	download := func(withPlay, h2 bool) (int64, error) {
-		root := buildPlayRoot(t)
-		must(t, os.WriteFile(filepath.Join(root, "assets", "big.bin"), make([]byte, size), 0o644))
-		if !withPlay {
-			must(t, os.Remove(filepath.Join(root, "play.html")))
-		}
-		h := httpx.RequestLog(httpx.Compress(httpx.SecurityHeaders(httpx.SPAHandler(root, true, testConnectSrc))), discardLog(), httpx.AccessLogAll, nil)
+	download := func(handler http.Handler, h2 bool) (int64, error) {
+		h := httpx.RequestLog(httpx.Compress(httpx.SecurityHeaders(handler)), discardLog(), httpx.AccessLogAll, nil)
 		srv := httptest.NewUnstartedServer(h)
 		srv.Config.WriteTimeout = 200 * time.Millisecond
 		// HTTP/2 is what the TLS listener speaks, with a per-stream deadline.
@@ -194,11 +186,17 @@ func TestSlowLargeAssetDownloadCompletes(t *testing.T) {
 		return io.Copy(io.Discard, res.Body)
 	}
 	for _, h2 := range []bool{false, true} {
-		if n, err := download(true, h2); err != nil || n != size {
-			t.Errorf("h2=%v: got %d of %d bytes: %v", h2, n, size, err)
+		root := buildPlayRoot(t)
+		must(t, os.WriteFile(filepath.Join(root, "assets", "big.bin"), make([]byte, size), 0o644))
+		if n, err := download(httpx.SPAHandler(root, true, true, testConnectSrc), h2); err != nil || n != size {
+			t.Errorf("with play, h2=%v: got %d of %d bytes: %v", h2, n, size, err)
 		}
-		if n, err := download(false, h2); err == nil && n == size {
-			t.Errorf("h2=%v: control download was not cut: the stall proves nothing", h2)
+		must(t, os.Remove(filepath.Join(root, "play.html")))
+		if n, err := download(httpx.SPAHandler(root, true, true, testConnectSrc), h2); err != nil || n != size {
+			t.Errorf("without play, h2=%v: got %d of %d bytes: %v", h2, n, size, err)
+		}
+		if n, err := download(http.FileServer(http.Dir(root)), h2); err == nil && n == size {
+			t.Errorf("control FileServer, h2=%v: control download was not cut: the stall proves nothing", h2)
 		}
 	}
 }

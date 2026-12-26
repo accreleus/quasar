@@ -59,6 +59,7 @@ func decodeSessionResp(t *testing.T, resp *http.Response) sessionResp {
 // the agent callbacks to `running`, and DELETE with zero delay. Must be 202 +
 // stopping — never 404 — at any point after the row exists.
 func TestStopImmediatelyAfterRunning(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, coord := newStopServer(t, pool)
 	ctx := context.Background()

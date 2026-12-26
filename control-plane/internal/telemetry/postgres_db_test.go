@@ -4,14 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 // Integration tests for the Postgres adapter. Like the rest of the repo's DB
@@ -20,30 +18,7 @@ import (
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM session_trace_clock;
-		DELETE FROM session_trace_events;
-		DELETE FROM session_metrics;
-		DELETE FROM sessions;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 // seedSession inserts a session in the given state and returns its id. endedAt
@@ -274,6 +249,134 @@ func TestPostgresLatestPerSessionIsSourceScoped(t *testing.T) {
 	}
 	if agentMetrics.FramesDropped != 1 {
 		t.Fatalf("the newer browser sample overlaid the agent's: %s", l.Agent.Metrics)
+	}
+}
+
+// TestPostgresLatestPerSessionMatchesLegacyDistinctOn proves result equivalence
+// between the LATERAL index-probe query and the original DISTINCT ON query
+// (for agent and browser sources; unlike the unfiltered legacy query, sessions
+// with only 'native' rows no longer produce an empty Latest{} map entry,
+// matching Fake.LatestPerSession and toLatestMetrics) across multi-sample,
+// single-source, empty, duplicate-ID, native-only, and tie-timestamp cases.
+func TestPostgresLatestPerSessionMatchesLegacyDistinctOn(t *testing.T) {
+	pool := testDB(t)
+	s := Postgres(pool)
+	ctx := context.Background()
+
+	both := seedSession(t, pool, "running", time.Time{})
+	agentOnly := seedSession(t, pool, "running", time.Time{})
+	browserOnly := seedSession(t, pool, "running", time.Time{})
+	empty := seedSession(t, pool, "running", time.Time{})
+	nativeOnly := seedSession(t, pool, "running", time.Time{})
+	tied := seedSession(t, pool, "running", time.Time{})
+	unrequested := seedSession(t, pool, "running", time.Time{})
+
+	// Out-of-order timestamps per source on `both`.
+	for _, tc := range []struct {
+		sid string
+		src string
+		ts  int64
+		doc string
+	}{
+		{both, SourceAgent, 200, `{"fps":58}`},
+		{both, SourceAgent, 500, `{"fps":60}`},
+		{both, SourceAgent, 300, `{"fps":59}`},
+		{both, SourceBrowser, 100, `{"rtt_ms":12}`},
+		{both, SourceBrowser, 450, `{"rtt_ms":8}`},
+		{both, SourceBrowser, 250, `{"rtt_ms":10}`},
+		{both, SourceNative, 900, `{"fps":120}`},
+		{agentOnly, SourceAgent, 10, `{"fps":30}`},
+		{agentOnly, SourceAgent, 50, `{"fps":45}`},
+		{browserOnly, SourceBrowser, 77, `{"rtt_ms":4}`},
+		{nativeOnly, SourceNative, 999, `{"fps":90}`},
+		{tied, SourceAgent, 400, `{"fps":60}`},
+		{tied, SourceAgent, 400, `{"fps":60}`},
+		{tied, SourceBrowser, 400, `{"rtt_ms":7}`},
+		{unrequested, SourceAgent, 888, `{"fps":60}`},
+	} {
+		if err := s.Append(ctx, tc.sid, tc.src, SampleInput{TsUnixMs: tc.ts, Metrics: json.RawMessage(tc.doc)}); err != nil {
+			t.Fatalf("append (%s,%s,%d): %v", tc.sid, tc.src, tc.ts, err)
+		}
+	}
+
+	// Empty input slice must return empty map.
+	if gotEmpty, err := s.LatestPerSession(ctx, nil); err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("empty input: got (%+v, %v), want empty map", gotEmpty, err)
+	}
+
+	// Include duplicate session IDs in the request to verify deduplication.
+	ids := []string{both, agentOnly, browserOnly, empty, nativeOnly, tied, both}
+	gotNew, err := s.LatestPerSession(ctx, ids)
+	if err != nil {
+		t.Fatalf("new LatestPerSession: %v", err)
+	}
+
+	// Run the legacy DISTINCT ON query (filtered to agent/browser, matching Latest
+	// and Fake.LatestPerSession) over the exact same dataset.
+	legacyRows, err := pool.Query(ctx, `
+		SELECT DISTINCT ON (session_id, source)
+		       session_id::text, source, ts_unix_ms, metrics
+		FROM session_metrics
+		WHERE session_id = ANY($1::uuid[])
+		  AND source IN ('agent', 'browser')
+		ORDER BY session_id, source, ts_unix_ms DESC
+	`, ids)
+	if err != nil {
+		t.Fatalf("legacy query: %v", err)
+	}
+	defer legacyRows.Close()
+
+	wantLegacy := make(map[string]Latest)
+	for legacyRows.Next() {
+		var sid string
+		var m Sample
+		var raw []byte
+		if err := legacyRows.Scan(&sid, &m.Source, &m.TsUnixMs, &raw); err != nil {
+			t.Fatalf("scan legacy: %v", err)
+		}
+		m.Metrics = json.RawMessage(raw)
+		l := wantLegacy[sid]
+		cp := m
+		switch m.Source {
+		case SourceAgent:
+			l.Agent = &cp
+		case SourceBrowser:
+			l.Browser = &cp
+		}
+		wantLegacy[sid] = l
+	}
+	if err := legacyRows.Err(); err != nil {
+		t.Fatalf("iterate legacy: %v", err)
+	}
+
+	if len(gotNew) != len(wantLegacy) {
+		t.Fatalf("session count mismatch: new=%d legacy=%d", len(gotNew), len(wantLegacy))
+	}
+	for _, absent := range []string{empty, nativeOnly, unrequested} {
+		if _, ok := gotNew[absent]; ok {
+			t.Errorf("session %s must be absent from LatestPerSession", absent)
+		}
+	}
+	sameSample := func(label string, a, b *Sample) {
+		if (a == nil) != (b == nil) {
+			t.Errorf("%s: nil mismatch new=%v legacy=%v", label, a, b)
+			return
+		}
+		if a == nil {
+			return
+		}
+		if a.Source != b.Source || a.TsUnixMs != b.TsUnixMs || string(a.Metrics) != string(b.Metrics) {
+			t.Errorf("%s: new=%+v legacy=%+v", label, *a, *b)
+		}
+	}
+	for sid, want := range wantLegacy {
+		got, ok := gotNew[sid]
+		if !ok {
+			t.Errorf("missing session %s in new LatestPerSession", sid)
+			continue
+		}
+		sameSample(sid+"/agent", got.Agent, want.Agent)
+		sameSample(sid+"/browser", got.Browser, want.Browser)
 	}
 }
 

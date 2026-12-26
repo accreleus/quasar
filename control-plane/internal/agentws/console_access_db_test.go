@@ -91,6 +91,7 @@ func placementHoldPendingRaw(t *testing.T, pool *pgxpool.Pool, hostID string) bo
 // takes the ClearAccess path instead — connectors/etc from the last report
 // must survive that one untouched.
 func TestProcessCapacityWithoutConsoleCapabilitiesClearsAccessOnly(t *testing.T) {
+	t.Parallel()
 	h, pool, _ := consoleAccessHandler(t)
 	hostID := seedHost(t, pool)
 	ctx := context.Background()
@@ -134,6 +135,7 @@ func TestProcessCapacityWithoutConsoleCapabilitiesClearsAccessOnly(t *testing.T)
 // pushes config_update, and audits console.access.restored exactly once —
 // even if the agent resends the same settled report again.
 func TestProcessCapacityRestoredResetsAuditsAndSettlesHold(t *testing.T) {
+	t.Parallel()
 	h, pool, aud := consoleAccessHandler(t)
 	hostID := seedHost(t, pool)
 	ctx := context.Background()
@@ -190,6 +192,7 @@ func TestProcessCapacityRestoredResetsAuditsAndSettlesHold(t *testing.T) {
 // record has to land too (#624). Uses the real audit store, which is what
 // enforces the limit.
 func TestRestoredResetAuditSurvivesOversizedAgentText(t *testing.T) {
+	t.Parallel()
 	h, pool, _ := consoleAccessHandler(t)
 	h.auditor = audit.NewStore(pool)
 	hostID := seedHost(t, pool)
@@ -220,6 +223,7 @@ func TestRestoredResetAuditSurvivesOversizedAgentText(t *testing.T) {
 // made the insert fail AFTER the console reset had committed: access was
 // restored and nothing recorded it. The NUL is replaced and the row says so.
 func TestRestoredResetAuditReplacesNULInAgentText(t *testing.T) {
+	t.Parallel()
 	h, pool, _ := consoleAccessHandler(t)
 	h.auditor = audit.NewStore(pool)
 	hostID := seedHost(t, pool)

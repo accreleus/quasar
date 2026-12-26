@@ -39,22 +39,11 @@ func (r *Row) Dest() []any {
 
 // Host decodes the row. A malformed stored column reads as not reported, never an error.
 func (r *Row) Host() Host {
-	h := Host{Online: r.online != nil && *r.online}
-	if len(r.transports) > 0 {
-		rep := &Reported{Addresses: []string{}, Certificates: []Certificate{}}
-		if json.Unmarshal(r.transports, &rep.Transports) == nil {
-			if r.port != nil {
-				rep.Port = *r.port
-			}
-			_ = json.Unmarshal(r.addresses, &rep.Addresses)
-			_ = json.Unmarshal(r.certificates, &rep.Certificates)
-			h.Reported = rep
-		}
+	var publicCert string
+	if r.publicCert != nil {
+		publicCert = *r.publicCert
 	}
-	if r.publicURL != nil && r.publicCert != nil {
-		h.Override = &Override{PublicURL: *r.publicURL, Certificate: *r.publicCert}
-	}
-	return h
+	return DecodeHost(r.online != nil && *r.online, r.transports, r.port, r.addresses, r.certificates, r.publicURL, publicCert)
 }
 
 // Load reads one host's reported endpoint and override.
@@ -68,6 +57,35 @@ func Load(ctx context.Context, db DB, hostID string) (Host, error) {
 		return Host{}, fmt.Errorf("load host webtransport: %w", err)
 	}
 	return r.Host(), nil
+}
+
+// DecodeHost builds a Host from raw column scans of hosts. Shared by Load, Row.Host and
+// joined host-capability queries so column decoding has a single home. A malformed JSON
+// column reads as not reported, never an error.
+func DecodeHost(
+	online bool,
+	transports []byte,
+	port *int,
+	addresses, certificates []byte,
+	publicURL *string,
+	publicCert string,
+) Host {
+	h := Host{Online: online}
+	if len(transports) > 0 {
+		r := &Reported{Addresses: []string{}, Certificates: []Certificate{}}
+		if json.Unmarshal(transports, &r.Transports) == nil {
+			if port != nil {
+				r.Port = *port
+			}
+			_ = json.Unmarshal(addresses, &r.Addresses)
+			_ = json.Unmarshal(certificates, &r.Certificates)
+			h.Reported = r
+		}
+	}
+	if publicURL != nil {
+		h.Override = &Override{PublicURL: *publicURL, Certificate: publicCert}
+	}
+	return h
 }
 
 // Record stores the agent's capacity report wholesale: a report without WebTransport clears the

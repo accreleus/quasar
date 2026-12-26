@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { SegmentedControl } from "../../../components/SegmentedControl";
-import { Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
 import { KEYBOARDS } from "../../../lib/region/options";
 import "../../../styles/slider.css";
 import { SettingRow } from "./SettingRow";

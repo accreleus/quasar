@@ -14,6 +14,7 @@ import (
 // durable swapping detail must protect its home even after the coordinator's
 // in-memory pending target is lost on restart.
 func TestPendingManagedSwapProtectsTargetHomeAcrossRestart(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
@@ -66,6 +67,7 @@ func TestPendingManagedSwapProtectsTargetHomeAcrossRestart(t *testing.T) {
 }
 
 func TestCapableSwapTargetHoldOutlivesSyntheticTerminal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
@@ -98,6 +100,7 @@ func TestCapableSwapTargetHoldOutlivesSyntheticTerminal(t *testing.T) {
 }
 
 func TestUnqueuedSwapEpochRefreshUsesNewCapability(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
@@ -138,6 +141,7 @@ func TestUnqueuedSwapEpochRefreshUsesNewCapability(t *testing.T) {
 // hold; the swapper's unstarted-swap release frees what the guard took, and the
 // retry re-enters the guard, which runs it without the library.
 func TestSwapEpochDowngradeOfASharingSwapIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 8)
 	desktop := seedDesktop(t, f, true)
 	sess := f.startedLaunch(t, seedDesktop(t, f, false))
@@ -163,6 +167,7 @@ func TestSwapEpochDowngradeOfASharingSwapIsRefused(t *testing.T) {
 // is refused, so the retry re-enters the swap guard afresh. A swap guarded on
 // an unsupported epoch shares nothing, so its upgrade takes only its own hold.
 func TestSwapEpochUpgradeWithoutTheSharedHoldIsRejected(t *testing.T) {
+	t.Parallel()
 	t.Run("hold gone", func(t *testing.T) {
 		f := newWarmFixture(t, 8)
 		desktop := seedDesktop(t, f, true)
@@ -205,6 +210,7 @@ func TestSwapEpochUpgradeWithoutTheSharedHoldIsRejected(t *testing.T) {
 // still be mounted until teardown reaches a terminal state, even though the
 // session's app_id still names the old app.
 func TestStopDuringPendingManagedSwapKeepsTargetHomeProtected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
@@ -249,6 +255,7 @@ func TestStopDuringPendingManagedSwapKeepsTargetHomeProtected(t *testing.T) {
 }
 
 func TestUncertainManagedSwapAckRetainsHomeHold(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
@@ -284,6 +291,7 @@ func TestUncertainManagedSwapAckRetainsHomeHold(t *testing.T) {
 }
 
 func TestManagedSwapAndTombstoneSerializeBeforeTargetDispatch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	store := NewStore(pool)
