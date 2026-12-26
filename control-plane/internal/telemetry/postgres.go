@@ -240,18 +240,42 @@ func (s *postgres) Recent(ctx context.Context, sessionID string, limit int32, so
 	return out, next, nil
 }
 
-// latestPerSessionSQL probes session_metrics per (session, source) via LATERAL
-// LIMIT 1 instead of scanning and sorting every stored sample for the requested
-// sessions. Uses session_metrics_session_ts_idx on 0.6.9 (and will use the
-// composite (session_id, source, ts_unix_ms DESC) index once added on 0.6.10).
+// latestPerSessionSQL probes session_metrics per session via two chained
+// LATERAL LIMIT 1 lookups using session_metrics_session_ts_idx instead of
+// scanning and sorting every stored sample for the requested sessions.
+//
+// Probe 1 ("first") finds the single newest agent-or-browser row per session;
+// Probe 2 then looks up only the other source for sessions where Probe 1 found
+// a row. Sessions with no agent/browser rows (empty or native-only) stop after
+// a single scan instead of two, cutting native-only buffer reads in half.
+// Materializing `srcs` keeps Postgres on the Index Scan plan (avoiding a
+// Bitmap Heap Scan + JIT cliff on all-native tables) until 0.6.10 adds the
+// composite (session_id, source, ts_unix_ms DESC) index.
 const latestPerSessionSQL = `
-	SELECT m.session_id::text, m.source, m.ts_unix_ms, m.metrics
-	FROM (SELECT DISTINCT sid FROM unnest($1::uuid[]) AS sid) s
-	CROSS JOIN (VALUES ('agent'), ('browser')) AS src(source)
+	WITH srcs AS MATERIALIZED (
+		SELECT ARRAY['agent', 'browser']::text[] AS list
+	),
+	first AS MATERIALIZED (
+		SELECT s.sid, m.source, m.ts_unix_ms, m.metrics
+		FROM (SELECT DISTINCT sid FROM unnest($1::uuid[]) AS sid) s
+		CROSS JOIN srcs
+		CROSS JOIN LATERAL (
+			SELECT source, ts_unix_ms, metrics
+			FROM session_metrics
+			WHERE session_id = s.sid AND source = ANY(srcs.list)
+			ORDER BY ts_unix_ms DESC
+			LIMIT 1
+		) m
+	)
+	SELECT sid::text, source, ts_unix_ms, metrics FROM first
+	UNION ALL
+	SELECT f.sid::text, m.source, m.ts_unix_ms, m.metrics
+	FROM first f
 	CROSS JOIN LATERAL (
-		SELECT session_id, source, ts_unix_ms, metrics
+		SELECT source, ts_unix_ms, metrics
 		FROM session_metrics
-		WHERE session_id = s.sid AND source = src.source
+		WHERE session_id = f.sid
+		  AND source = CASE WHEN f.source = 'agent' THEN 'browser' ELSE 'agent' END
 		ORDER BY ts_unix_ms DESC
 		LIMIT 1
 	) m

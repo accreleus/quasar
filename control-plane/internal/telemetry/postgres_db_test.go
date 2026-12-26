@@ -291,6 +291,7 @@ func TestPostgresLatestPerSessionMatchesLegacyDistinctOn(t *testing.T) {
 		{nativeOnly, SourceNative, 999, `{"fps":90}`},
 		{tied, SourceAgent, 400, `{"fps":60}`},
 		{tied, SourceAgent, 400, `{"fps":60}`},
+		{tied, SourceBrowser, 400, `{"rtt_ms":7}`},
 		{unrequested, SourceAgent, 888, `{"fps":60}`},
 	} {
 		if err := s.Append(ctx, tc.sid, tc.src, SampleInput{TsUnixMs: tc.ts, Metrics: json.RawMessage(tc.doc)}); err != nil {

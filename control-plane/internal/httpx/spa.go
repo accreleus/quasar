@@ -28,13 +28,14 @@ const (
 // play/assets/). play=false answers /play with the app instead. Without play.html
 // none of the /play routing applies.
 //
-// Any static file (SPA assets and /play assets alike) may have precompressed
-// .br/.gz siblings; prepareStatic serves them when the client accepts the
-// encoding and the request is not a bandwidth probe.
+// When compress is true, any static file (SPA assets and /play assets alike)
+// may have precompressed .br/.gz siblings; prepareStatic serves them when the
+// client accepts the encoding and the request is not a bandwidth probe. When
+// compress is false, only the uncompressed original is served.
 //
 // connectSrc gives a document's connect-src value (ConnectSrc). Its other files keep
 // 'self': hashed ones are cached for a year, and so is the policy a worker script carries.
-func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string) http.Handler {
+func SPAHandler(webRoot string, play bool, compress bool, connectSrc func(*http.Request) string) http.Handler {
 	fs := http.FileServer(http.Dir(webRoot))
 	index := filepath.Join(webRoot, "index.html")
 	playIndex := filepath.Join(webRoot, "play.html")
@@ -52,7 +53,7 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 		hasPlay := isRegularFile(playIndex)
 		candidate := filepath.Join(webRoot, cleanPath)
 		serveStatic := func() {
-			if prepareStatic(w, r, candidate) {
+			if prepareStatic(w, r, candidate, compress) {
 				return
 			}
 			fs.ServeHTTP(w, r)
@@ -89,7 +90,7 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 				w.Header().Set("Cache-Control", cacheNoCache)
 			}
 			// Not fs: it would redirect a play/index.html to its directory.
-			if !prepareStatic(w, r, candidate) {
+			if !prepareStatic(w, r, candidate, compress) {
 				serveFile(w, r, candidate)
 			}
 			return
@@ -149,39 +150,41 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string) {
 	http.ServeContent(w, r, filepath.Base(name), fi.ModTime(), f)
 }
 
-// prepareStatic gives a static file's download time to finish and, when the
-// client accepts it, serves a precompressed sibling. false: the caller serves the
-// file as it is.
-func prepareStatic(w http.ResponseWriter, r *http.Request, name string) bool {
+// prepareStatic gives a static file's download time to finish and, when
+// compress is true and the client accepts it, serves a precompressed sibling.
+// false: the caller serves the file as it is.
+func prepareStatic(w http.ResponseWriter, r *http.Request, name string, compress bool) bool {
 	fi, err := os.Stat(name)
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
-	h := w.Header()
-	if !slices.Contains(h.Values("Vary"), "Accept-Encoding") {
-		h.Add("Vary", "Accept-Encoding")
-	}
-	// The bandwidth probe must stay identity: see isBandwidthProbe.
-	if !isBandwidthProbe(r) {
-		for _, enc := range [...]struct{ name, ext string }{{"br", ".br"}, {"gzip", ".gz"}} {
-			sib, err := os.Stat(name + enc.ext)
-			if !acceptsEncoding(r, enc.name) || err != nil || !sib.Mode().IsRegular() {
-				continue
+	if compress {
+		h := w.Header()
+		if !slices.Contains(h.Values("Vary"), "Accept-Encoding") {
+			h.Add("Vary", "Accept-Encoding")
+		}
+		// The bandwidth probe must stay identity: see isBandwidthProbe.
+		if !isBandwidthProbe(r) {
+			for _, enc := range [...]struct{ name, ext string }{{"br", ".br"}, {"gzip", ".gz"}} {
+				sib, err := os.Stat(name + enc.ext)
+				if !acceptsEncoding(r, enc.name) || err != nil || !sib.Mode().IsRegular() {
+					continue
+				}
+				// From the original name, or ServeContent sniffs the compressed bytes.
+				ct := mime.TypeByExtension(filepath.Ext(name))
+				if ct == "" {
+					ct = "application/octet-stream"
+				}
+				h.Set("Content-Type", ct)
+				h.Set("Content-Encoding", enc.name)
+				// ServeContent omits the length once Content-Encoding is set, and a
+				// range would be over the encoded bytes: always send the whole file.
+				h.Set("Content-Length", strconv.FormatInt(sib.Size(), 10))
+				r.Header.Del("Range")
+				extendWriteDeadline(w, sib.Size())
+				serveFile(w, r, name+enc.ext)
+				return true
 			}
-			// From the original name, or ServeContent sniffs the compressed bytes.
-			ct := mime.TypeByExtension(filepath.Ext(name))
-			if ct == "" {
-				ct = "application/octet-stream"
-			}
-			h.Set("Content-Type", ct)
-			h.Set("Content-Encoding", enc.name)
-			// ServeContent omits the length once Content-Encoding is set, and a
-			// range would be over the encoded bytes: always send the whole file.
-			h.Set("Content-Length", strconv.FormatInt(sib.Size(), 10))
-			r.Header.Del("Range")
-			extendWriteDeadline(w, sib.Size())
-			serveFile(w, r, name+enc.ext)
-			return true
 		}
 	}
 	extendWriteDeadline(w, fi.Size())

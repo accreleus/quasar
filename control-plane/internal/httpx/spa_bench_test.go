@@ -88,7 +88,7 @@ func buildBenchAssetRoot(b *testing.B) (string, int, int, int) {
 
 func benchmarkSPAHandlerAsset(b *testing.B, acceptEncoding string) {
 	root, _, _, _ := buildBenchAssetRoot(b)
-	h := httpx.Compress(httpx.SPAHandler(root, true, testConnectSrc))
+	h := httpx.Compress(httpx.SPAHandler(root, true, true, testConnectSrc))
 	req := httptest.NewRequest(http.MethodGet, "/assets/index-bench.js", nil)
 	req.Header.Set("Accept-Encoding", acceptEncoding)
 

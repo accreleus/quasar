@@ -147,7 +147,7 @@ its last `.`).
 | `LISTEN_ADDR` | `:8080` | HTTP listener. |
 | `CONTROL_PORT` | `8080` | Compose. Host port for HTTP. |
 | `QUASAR_TLS_PORT` | `8443` | Compose. Host port for HTTPS. |
-| `QUASAR_COMPRESSION` | `true` | Live gzip compression of text responses (prebuilt `.br`/`.gz` static siblings are always negotiated). Set `false` only behind a compressing reverse proxy. |
+| `QUASAR_COMPRESSION` | `true` | Response compression (prebuilt `.br`/`.gz` static siblings and live gzip of text responses). Set `false` to serve uncompressed responses only, e.g. behind a compressing reverse proxy. |
 | `QUASAR_ACCESS_LOG` | `errors` | `off`, `errors` or `all`: which requests get one log line. `true`/`false` map to `all`/`off`. |
 | `CONTROL_PLANE_FINGERPRINT` | unset | Agent side. Manual certificate pin (SHA-256), overriding the one in `QUASAR_ENROLLMENT`. |
 | `QUASAR_ALLOW_PLAINTEXT_AGENT` | off | Agent side. `1` allows a `ws://` control-plane URL to a non-localhost address. |

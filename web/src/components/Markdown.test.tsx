@@ -105,6 +105,143 @@ describe("Markdown", () => {
       expect(safeHref("/\\evil.example/x")).toBeNull();
       expect(safeHref("\\/evil.example/x")).toBeNull();
       expect(safeHref("http:evil.example")).toBeNull();
+      expect(safeHref("ftp://example.com/file")).toBeNull();
+      expect(safeHref("tel:+1234567890")).toBeNull();
+      expect(safeHref("file:///etc/passwd")).toBeNull();
+      expect(safeHref("blob:https://example.com/1")).toBeNull();
+      expect(safeHref("custom+scheme:payload")).toBeNull();
+    });
+
+    it("limits link and image targets to http, https, mailto, and relative paths and renders disallowed targets as plain text", () => {
+      const allowedLinks: Array<[string, string]> = [
+        ["https", "[a](https://example.com/path?q=1#h)"],
+        ["http", "[a](http://example.com/path)"],
+        ["mailto", "[a](mailto:ops@example.com)"],
+        ["relative", "[a](docs/upgrading.md#step-1)"],
+      ];
+      for (const [_kind, md] of allowedLinks) {
+        const { container, unmount } = render(<Markdown>{md}</Markdown>);
+        const a = container.querySelector("a");
+        expect(a).not.toBeNull();
+        expect(a?.getAttribute("target")).toBe("_blank");
+        expect(a?.getAttribute("rel")).toContain("noopener");
+        expect(a?.getAttribute("rel")).toContain("noreferrer");
+        unmount();
+      }
+
+      const disallowedLinks: Array<[string, string]> = [
+        ["javascript", "[click](javascript:alert(1))"],
+        ["vbscript", "[click](vbscript:msgbox(1))"],
+        ["data", "[click](data:text/html,<script>alert(1)</script>)"],
+        ["blob", "[click](blob:https://example.com/abc)"],
+        ["file", "[click](file:///etc/passwd)"],
+        ["ftp", "[click](ftp://files.example.com/a)"],
+        ["tel", "[click](tel:+15551234567)"],
+        ["protocol-relative //", "[click](//evil.example/phish)"],
+        ["protocol-relative \\\\", "[click](<\\\\evil.example/phish>)"],
+        ["protocol-relative /\\", "[click](</\\evil.example/phish>)"],
+        ["protocol-relative \\/", "[click](<\\/evil.example/phish>)"],
+        ["autolink javascript", "<javascript:alert(1)>"],
+        ["autolink data", "<data:text/html,hi>"],
+      ];
+      for (const [_kind, md] of disallowedLinks) {
+        const { container, unmount } = render(<Markdown>{md}</Markdown>);
+        expect(container.querySelector("a")).toBeNull();
+        expect(container.querySelector("img")).toBeNull();
+        expect(container.textContent).toBeTruthy();
+        unmount();
+      }
+
+      // Entity-obfuscated javascript: stays literal (entities are never decoded into a scheme).
+      const { container: entBox, unmount: unmountEnt } = render(
+        <Markdown>{`[ent](javascript&#58;alert(1))`}</Markdown>,
+      );
+      for (const a of Array.from(entBox.querySelectorAll("a"))) {
+        expect(a.getAttribute("href") ?? "").not.toMatch(/^\s*javascript:/i);
+      }
+      unmountEnt();
+
+      // Markdown images never emit <img> or <a> for any scheme (allowed or disallowed):
+      // they always degrade to inert plain alt text, preventing tracking fetches and XSS.
+      const imageCases = [
+        "![ok](https://example.com/pic.png)",
+        "![ok](http://example.com/pic.png)",
+        "![ok](mailto:ops@example.com)",
+        "![ok](docs/pic.png)",
+        "![bad](javascript:alert(1))",
+        "![bad](data:image/svg+xml,<svg onload=alert(1)>)",
+        "![bad](vbscript:msgbox(1))",
+        "![bad](file:///etc/passwd)",
+        "![bad](ftp://example.com/pic.png)",
+        "![bad](//evil.example/pic.png)",
+        "![<img src=x onerror=alert(1)>](javascript:alert(1))",
+      ];
+      for (const md of imageCases) {
+        const { container, unmount } = render(<Markdown>{md}</Markdown>);
+        expect(container.querySelector("img")).toBeNull();
+        expect(container.querySelector("a")).toBeNull();
+        expect(container.querySelector("svg, script")).toBeNull();
+        unmount();
+      }
+    });
+
+    it("escapes raw HTML, attributes, and entities in every position (links, headings, code, tables, nested lists, blockquotes)", () => {
+      const positions: Array<[string, string, string]> = [
+        [
+          "inside links (label and title)",
+          `[<b>bold</b> <img src=x onerror=alert(1)> &lt;script&gt; &#x3c;svg&#x3e;](https://example.com "t\\" onmouseover=\\"alert(1)")`,
+          "&lt;b&gt;bold&lt;/b&gt;",
+        ],
+        [
+          "inside headings",
+          `### <script>alert(1)</script> <img src=x onerror=1> &amp; &#60;b&#62;`,
+          "&lt;script&gt;alert(1)&lt;/script&gt;",
+        ],
+        [
+          "inside inline code",
+          "Run `<script>alert(1)</script> <img onerror=1> &lt;svg&gt;` now.",
+          "&lt;script&gt;alert(1)&lt;/script&gt;",
+        ],
+        [
+          "inside fenced code",
+          "```html\n<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n&lt;svg onload=1&gt; &#x3c;iframe&#x3e;\n```",
+          "&lt;script&gt;alert(1)&lt;/script&gt;",
+        ],
+        [
+          "inside tables",
+          "| <script>alert(1)</script> | <img src=x onerror=1> |\n| --- | --- |\n| [bad](javascript:alert(1)) | &lt;svg onload=1&gt; &#60;a&#62; |",
+          "&lt;script&gt;alert(1)&lt;/script&gt;",
+        ],
+        [
+          "inside nested lists",
+          "- outer <script>x</script> &lt;b&gt;\n  - nested <img src=x onerror=1> [bad](javascript:alert(1)) &#x3c;iframe&#x3e;\n    1. deep <svg onload=1> ![<img onerror=1>](javascript:alert(1))",
+          "&lt;script&gt;x&lt;/script&gt;",
+        ],
+        [
+          "inside blockquotes",
+          `> <script>alert(1)</script> <a href="javascript:alert(1)" onclick="alert(2)">x</a> &lt;style&gt;`,
+          "&lt;script&gt;alert(1)&lt;/script&gt;",
+        ],
+      ];
+
+      for (const [pos, md, expectedEscaped] of positions) {
+        const { container, unmount } = render(<Markdown>{md}</Markdown>);
+        // No forbidden or raw-HTML elements may ever be constructed.
+        expect(
+          container.querySelector("script, img, svg, iframe, style, object, embed, b, table"),
+          `${pos}: unexpected raw HTML element`,
+        ).toBeNull();
+        // No element may carry an inline event handler attribute (on*).
+        for (const el of Array.from(container.querySelectorAll("*"))) {
+          for (const attr of Array.from(el.attributes)) {
+            expect(attr.name.toLowerCase(), `${pos}: event handler attribute`).not.toMatch(/^on/);
+          }
+        }
+        // Raw HTML and entities must remain escaped in the serialized DOM.
+        expect(container.innerHTML, `${pos}: escaped HTML`).toContain(expectedEscaped);
+        expect(container.innerHTML, `${pos}: no raw script tag`).not.toContain("<script>");
+        unmount();
+      }
     });
 
     it("handles 64 KiB adversarial delimiter, bracket, blank-line, heading, and quote inputs in linear time", () => {

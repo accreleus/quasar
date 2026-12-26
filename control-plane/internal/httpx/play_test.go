@@ -47,7 +47,7 @@ func served(root string, play bool, path string, headers ...string) *httptest.Re
 		req.Header.Set(headers[i], headers[i+1])
 	}
 	rr := httptest.NewRecorder()
-	httpx.SecurityHeaders(httpx.SPAHandler(root, play, testConnectSrc)).ServeHTTP(rr, req)
+	httpx.SecurityHeaders(httpx.SPAHandler(root, play, true, testConnectSrc)).ServeHTTP(rr, req)
 	return rr
 }
 
@@ -188,11 +188,11 @@ func TestSlowLargeAssetDownloadCompletes(t *testing.T) {
 	for _, h2 := range []bool{false, true} {
 		root := buildPlayRoot(t)
 		must(t, os.WriteFile(filepath.Join(root, "assets", "big.bin"), make([]byte, size), 0o644))
-		if n, err := download(httpx.SPAHandler(root, true, testConnectSrc), h2); err != nil || n != size {
+		if n, err := download(httpx.SPAHandler(root, true, true, testConnectSrc), h2); err != nil || n != size {
 			t.Errorf("with play, h2=%v: got %d of %d bytes: %v", h2, n, size, err)
 		}
 		must(t, os.Remove(filepath.Join(root, "play.html")))
-		if n, err := download(httpx.SPAHandler(root, true, testConnectSrc), h2); err != nil || n != size {
+		if n, err := download(httpx.SPAHandler(root, true, true, testConnectSrc), h2); err != nil || n != size {
 			t.Errorf("without play, h2=%v: got %d of %d bytes: %v", h2, n, size, err)
 		}
 		if n, err := download(http.FileServer(http.Dir(root)), h2); err == nil && n == size {
