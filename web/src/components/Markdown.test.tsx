@@ -73,9 +73,9 @@ describe("Markdown", () => {
       expect((window as unknown as { __pwned?: boolean }).__pwned).toBeUndefined();
     });
 
-    it("never emits nested <a> elements inside links or badge links", () => {
+    it("never emits nested <a> elements inside links, badge links, or autolinks", () => {
       const { container } = render(
-        <Markdown>{`[a [b](https://b.example) c](https://a.example)\n\n[![badge](https://img.example/b.svg)](https://a.example)`}</Markdown>,
+        <Markdown>{`[a [b](https://b.example) c](https://a.example)\n\n[![badge](https://img.example/b.svg)](https://a.example)\n\n[a <https://b.example> c](https://a.example)`}</Markdown>,
       );
       expect(container.querySelector("a a")).toBeNull();
       expect(container.querySelector("img")).toBeNull();
@@ -83,9 +83,11 @@ describe("Markdown", () => {
       expect(links.map((a) => a.getAttribute("href"))).toEqual([
         "https://a.example",
         "https://a.example",
+        "https://a.example",
       ]);
       expect(links[0].textContent).toBe("a b c");
       expect(links[1].textContent).toBe("badge");
+      expect(links[2].textContent).toBe("a https://b.example c");
     });
 
     it("safeHref allowlists only http(s), mailto, and safe relative paths", () => {
@@ -104,6 +106,12 @@ describe("Markdown", () => {
       expect(safeHref("\\\\evil.example/x")).toBeNull();
       expect(safeHref("/\\evil.example/x")).toBeNull();
       expect(safeHref("\\/evil.example/x")).toBeNull();
+      expect(safeHref("/\t/evil.example")).toBeNull();
+      expect(safeHref("/\n/evil.example")).toBeNull();
+      expect(safeHref("javascript&#58;alert(1)")).toBeNull();
+      expect(safeHref("javascript&#x3a;alert(1)")).toBeNull();
+      expect(safeHref("javascript&colon;alert(1)")).toBeNull();
+      expect(safeHref("#upgrading")).toBe("#upgrading");
       expect(safeHref("http:evil.example")).toBeNull();
       expect(safeHref("ftp://example.com/file")).toBeNull();
       expect(safeHref("tel:+1234567890")).toBeNull();
@@ -141,6 +149,9 @@ describe("Markdown", () => {
         ["protocol-relative \\\\", "[click](<\\\\evil.example/phish>)"],
         ["protocol-relative /\\", "[click](</\\evil.example/phish>)"],
         ["protocol-relative \\/", "[click](<\\/evil.example/phish>)"],
+        ["tab-split protocol-relative /\\t/", "[click](</\t/evil.example/phish>)"],
+        ["newline-split protocol-relative /\\n/", "[click](</\n/evil.example/phish>)"],
+        ["entity-obfuscated javascript scheme", "[click](javascript&#58;alert(1))"],
         ["autolink javascript", "<javascript:alert(1)>"],
         ["autolink data", "<data:text/html,hi>"],
       ];
@@ -151,15 +162,6 @@ describe("Markdown", () => {
         expect(container.textContent).toBeTruthy();
         unmount();
       }
-
-      // Entity-obfuscated javascript: stays literal (entities are never decoded into a scheme).
-      const { container: entBox, unmount: unmountEnt } = render(
-        <Markdown>{`[ent](javascript&#58;alert(1))`}</Markdown>,
-      );
-      for (const a of Array.from(entBox.querySelectorAll("a"))) {
-        expect(a.getAttribute("href") ?? "").not.toMatch(/^\s*javascript:/i);
-      }
-      unmountEnt();
 
       // Markdown images never emit <img> or <a> for any scheme (allowed or disallowed):
       // they always degrade to inert plain alt text, preventing tracking fetches and XSS.
@@ -186,12 +188,29 @@ describe("Markdown", () => {
     });
 
     it("escapes raw HTML, attributes, and entities in every position (links, headings, code, tables, nested lists, blockquotes)", () => {
+      // Pin the link label + title position explicitly so a broken link parse cannot make it vacuous.
+      const hostileTitle = 't" onmouseover="alert(1) <img>';
+      {
+        const { container, unmount } = render(
+          <Markdown>{`[<b>bold</b> <img src=x onerror=alert(1)> &lt;script&gt; &#x3c;svg&#x3e;](https://example.com '${hostileTitle}')`}</Markdown>,
+        );
+        const a = container.querySelector("a");
+        expect(a).not.toBeNull();
+        expect(a?.getAttribute("href")).toBe("https://example.com");
+        expect(a?.getAttribute("title")).toBe(hostileTitle);
+        expect(Array.from(a!.attributes).map((attr) => attr.name).sort()).toEqual([
+          "href",
+          "rel",
+          "target",
+          "title",
+        ]);
+        expect(container.querySelector("script, img, svg, b")).toBeNull();
+        expect(container.innerHTML).toContain("&lt;b&gt;bold&lt;/b&gt;");
+        expect(container.innerHTML).toContain("&amp;lt;script&amp;gt;");
+        unmount();
+      }
+
       const positions: Array<[string, string, string]> = [
-        [
-          "inside links (label and title)",
-          `[<b>bold</b> <img src=x onerror=alert(1)> &lt;script&gt; &#x3c;svg&#x3e;](https://example.com "t\\" onmouseover=\\"alert(1)")`,
-          "&lt;b&gt;bold&lt;/b&gt;",
-        ],
         [
           "inside headings",
           `### <script>alert(1)</script> <img src=x onerror=1> &amp; &#60;b&#62;`,
@@ -220,6 +239,11 @@ describe("Markdown", () => {
         [
           "inside blockquotes",
           `> <script>alert(1)</script> <a href="javascript:alert(1)" onclick="alert(2)">x</a> &lt;style&gt;`,
+          "&lt;script&gt;alert(1)&lt;/script&gt;",
+        ],
+        [
+          "past block nesting depth cap",
+          "> ".repeat(35) + "<script>alert(1)</script>",
           "&lt;script&gt;alert(1)&lt;/script&gt;",
         ],
       ];

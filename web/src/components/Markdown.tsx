@@ -15,9 +15,10 @@
  *   emphasis closers are memoized per delimiter so 64 KiB hostile inputs
  *   finish in milliseconds (no quadratic rescan or ReDoS). Block nesting is
  *   depth-capped so deeply nested blockquotes/lists cannot overflow the stack.
- * - Intentionally literal (not needed by release notes): HTML entities, hard
- *   line breaks, setext headings, reference links, `<mailto:...>`, indented
- *   code blocks, lazy blockquote continuations, and asymmetric `***a** b*`.
+ * - Intentionally literal (not needed by release notes): HTML entities
+ *   (including inside link URLs), pipe tables, hard line breaks, setext
+ *   headings, reference links, `<mailto:...>`, indented code blocks, lazy
+ *   blockquote continuations, and asymmetric `***a** b*`.
  *
  * Guarded by Markdown.test.tsx (XSS/hostile-input, 64 KiB DoS, and formatting tests).
  */
@@ -42,9 +43,18 @@ export function safeHref(raw: string): string | null {
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
   // Reject protocol-relative URLs including backslash forms (//, \\, /\, \/).
   if (/^[\\/]{2}/.test(trimmed)) return null;
+  const firstPathSep = trimmed.search(/[/?\\]/);
+  const entityHead = firstPathSep === -1 ? trimmed : trimmed.slice(0, firstPathSep);
+  // Reject entity-obfuscated pseudo-schemes (e.g. `javascript&#58;alert(1)`,
+  // `javascript&#x3a;`, `javascript&colon;`) before the first path/query
+  // separator (not `#`, since numeric entities contain `#`) so they render as
+  // plain text. Pure same-page `#fragment` links are allowed.
+  if (!trimmed.startsWith("#") && /&(?:#\d+|#x[0-9a-f]+|[a-z]+);/i.test(entityHead)) {
+    return null;
+  }
+  const firstSep = trimmed.search(/[/?#\\]/);
   const colon = trimmed.indexOf(":");
   if (colon !== -1) {
-    const firstSep = trimmed.search(/[/?#\\]/);
     if (firstSep === -1 || colon < firstSep) {
       const scheme = trimmed.slice(0, colon).toLowerCase();
       if (scheme !== "http" && scheme !== "https" && scheme !== "mailto") {
