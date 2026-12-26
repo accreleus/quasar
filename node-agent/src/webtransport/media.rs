@@ -1258,7 +1258,7 @@ impl Media {
             && h264_discardable(&data);
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut unit = Unit {
-            data: Bytes::copy_from_slice(&data),
+            data: unit_bytes(data),
             keyframe,
             config_id: config.config_id,
             frame_seq: 0,
@@ -1544,11 +1544,20 @@ fn video_config(caps: &gst::CapsRef) -> Option<VideoConfig> {
     })
 }
 
+/// Convert `wire_unit`'s payload into `Bytes` for `Unit`.
+pub(super) fn unit_bytes(data: Cow<'_, [u8]>) -> Bytes {
+    Bytes::copy_from_slice(&data)
+}
+
 /// The `0x01` payload for one parser buffer and whether it is a keyframe. A unit is a
 /// keyframe only if the parser said so and the bitstream agrees: a decoder started on
 /// anything else fails ("a key frame is required"). H.264 trusts the parser. `None`: not a
 /// unit the contract can carry.
-fn wire_unit<'a>(codec: &str, data: &'a [u8], flagged: bool) -> Option<(Cow<'a, [u8]>, bool)> {
+pub(super) fn wire_unit<'a>(
+    codec: &str,
+    data: &'a [u8],
+    flagged: bool,
+) -> Option<(Cow<'a, [u8]>, bool)> {
     match codec {
         // IRAP NAL types, BLA_W_LP through RSV_IRAP_VCL23.
         "h265" => Some((

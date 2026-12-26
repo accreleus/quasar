@@ -4,6 +4,8 @@
 //! then gets the session's video as datagrams.
 
 mod audio;
+#[doc(hidden)]
+pub mod bench_api;
 mod cert;
 mod congestion;
 mod fec;
