@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/origins"
 	"github.com/accreleus/quasar/control-plane/internal/session"
 )
@@ -778,8 +779,10 @@ func TestSocketRegisteredAfterTheSessionEndedGetsTheBufferedByeBeforeIts4404(t *
 // the session ended, and the previous socket is already displaced. The handler's own pool is
 // closed once the second socket's token is consumed, so only that read fails.
 func TestSocketIsKeptWhenTheSessionReadAfterRegisteringFails(t *testing.T) {
-	pool := testDB(t)
-	handlerPool := testDB(t)
+	// Two pools over ONE database: the handler's pool is closed mid-test to make its
+	// session read fail, while the test's own pool keeps the row readable and mintable.
+	pool, url := dbtest.OpenURL(t)
+	handlerPool := secondPool(t, url)
 	srv, relay, _, sess, first, unpark := stalledAddressedWrite(t, handlerPool, 50*time.Millisecond)
 
 	second := dialNext(t, srv, pool, sess)
@@ -788,4 +791,21 @@ func TestSocketIsKeptWhenTheSessionReadAfterRegisteringFails(t *testing.T) {
 	unpark()
 
 	awaitRegistered(t, relay, sess, second) // reads a frame: registered, open and flushing
+}
+
+// secondPool opens an independent pool to a database already cloned by dbtest.OpenURL,
+// for the one test that needs two pools over one database.
+func secondPool(t *testing.T, url string) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatalf("parse clone url: %v", err)
+	}
+	cfg.MaxConns = 4
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open second pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
