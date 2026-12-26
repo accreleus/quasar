@@ -2,37 +2,17 @@ package invites
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `TRUNCATE invites, users CASCADE`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 func seedAdmin(t *testing.T, pool *pgxpool.Pool) string {

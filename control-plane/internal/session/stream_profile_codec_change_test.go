@@ -77,6 +77,7 @@ func hasStreamWarning(b streamProfileBody, code string) bool {
 // chain with zero launchable h264 rungs, and the terminal-rung floor then
 // dispatches a codec the host may not have.
 func TestRungCodecChangeRefusedWhenItLeavesAChainWithNoH264(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	seedChain(t, pool, "solo-chain", []chainRung{
@@ -117,6 +118,7 @@ func TestRungCodecChangeRefusedWhenItLeavesAChainWithNoH264(t *testing.T) {
 // TestRungCodecChangeAllowedWhenAnotherH264RungSurvives — the guard rejects a
 // BROKEN FLOOR, not a codec change. A chain that still has an h264 rung is fine.
 func TestRungCodecChangeAllowedWhenAnotherH264RungSurvives(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	seedChain(t, pool, "two-h264", []chainRung{
@@ -145,6 +147,7 @@ func TestRungCodecChangeAllowedWhenAnotherH264RungSurvives(t *testing.T) {
 // migrated chain whose stored codec order puts h264 first permanently uneditable),
 // so a change that leaves h264 present but not last is ACCEPTED and warned about.
 func TestRungCodecChangeWarnsWhenH264IsNoLongerLast(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	seedChain(t, pool, "warn-chain", []chainRung{
@@ -183,6 +186,7 @@ func TestRungCodecChangeWarnsWhenH264IsNoLongerLast(t *testing.T) {
 // is a 409: if the guard were keyed on "is this rung load-bearing" rather than "is
 // the codec changing", this edit would wrongly 409 too.
 func TestNonCodecRungEditSkipsTheChainGuard(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	seedChain(t, pool, "noncodec-chain", []chainRung{
@@ -216,6 +220,7 @@ func TestNonCodecRungEditSkipsTheChainGuard(t *testing.T) {
 // list exactly the chains the change breaks, and not the ones it leaves healthy;
 // naming a healthy chain sends the operator to fix the wrong thing.
 func TestRungCodecChangeNamesOnlyTheBrokenChain(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	// The shared rung is the ONLY rung of `fragile-chain`, and one of two in
@@ -247,6 +252,7 @@ func TestRungCodecChangeNamesOnlyTheBrokenChain(t *testing.T) {
 // `1440p60`, whose sole rung is `1440p60-h264`, with that rung's codec flipped
 // h264→hevc. This is the write that bricked gpu-test; it must now be refused.
 func TestRegression1440p60RungFlippedToHEVC(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	store := NewStore(pool)

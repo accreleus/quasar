@@ -34,6 +34,7 @@ func limiterRoutes() []limiterRoute {
 // share one bucket across them. Each case drains the burst with the lower-case
 // id, then expects the upper-case spelling to be limited too.
 func TestSessionLimitersIgnoreIDCasing(t *testing.T) {
+	t.Parallel()
 	for _, tc := range limiterRoutes() {
 		t.Run(tc.name, func(t *testing.T) {
 			sid, ownerTok, _, _, srvURL, _ := verdictSession(t)
@@ -65,6 +66,7 @@ func TestSessionLimitersIgnoreIDCasing(t *testing.T) {
 // not on the spelling the caller used, or a repeat stop under another casing
 // would restart the grace and the heartbeat re-send would miss the record.
 func TestStopRecordsCanonicalSessionID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -87,6 +89,7 @@ func TestStopRecordsCanonicalSessionID(t *testing.T) {
 // A spelling the store refuses (no hyphens) is a 404 that touches no bucket: the
 // canonical spelling is still unlimited afterwards.
 func TestSessionLimitersLeaveBucketAloneOnRefusedSpelling(t *testing.T) {
+	t.Parallel()
 	for _, tc := range limiterRoutes() {
 		t.Run(tc.name, func(t *testing.T) {
 			sid, ownerTok, _, _, srvURL, _ := verdictSession(t)

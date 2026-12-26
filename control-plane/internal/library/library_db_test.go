@@ -25,40 +25,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/storage"
-	"github.com/accreleus/quasar/control-plane/migrations"
 )
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM library_scans; DELETE FROM library_observations;
-		DELETE FROM library_appid_rules;
-		DELETE FROM session_metrics; DELETE FROM user_homes;
-		DELETE FROM sessions; DELETE FROM gpus; DELETE FROM hosts;
-		DELETE FROM entitlements; DELETE FROM apps;
-		DELETE FROM auth_tokens; DELETE FROM users;
-		UPDATE instance_settings SET library_discovery_enabled = false, storage_provider = 'auto';
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 func must(t *testing.T, err error) {

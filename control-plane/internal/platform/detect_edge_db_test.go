@@ -47,6 +47,7 @@ func channelIs(channel *string) ChannelFunc {
 }
 
 func TestDetectEdgeUpsertsOneRowAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -117,6 +118,7 @@ func TestDetectEdgeUpsertsOneRowAndIsIdempotent(t *testing.T) {
 }
 
 func TestDetectChannelSwitchChangesWhatIsServed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -152,6 +154,7 @@ func TestDetectChannelSwitchChangesWhatIsServed(t *testing.T) {
 }
 
 func TestDetectEdgeDisagreementFailsTheRun(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -176,6 +179,7 @@ func TestDetectEdgeDisagreementFailsTheRun(t *testing.T) {
 }
 
 func TestDetectEdgeSkipsAnUnorderableBuild(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)

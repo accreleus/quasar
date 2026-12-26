@@ -19,6 +19,7 @@ import (
 // library.Store.ClaimPending computes the exact same home_container_path as
 // session.Store.GetLaunchApp across preset and no-preset combinations.
 func TestClaimPendingHomeContainerPathMatchesLaunchMerge(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	sessStore := NewStore(pool)
@@ -96,6 +97,7 @@ func TestClaimPendingHomeContainerPathMatchesLaunchMerge(t *testing.T) {
 //   - revoking the provider app from U hides the tile and refuses launch although
 //     the tile's granted_by='provider' entitlement row remains.
 func TestMountFoundTileEntitlementBoundaries(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 

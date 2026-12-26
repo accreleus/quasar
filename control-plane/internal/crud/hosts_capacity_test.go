@@ -56,6 +56,7 @@ func seedCapacityHost(t *testing.T, pool *pgxpool.Pool) (hostID string) {
 }
 
 func TestHostCapacityRollsUpEveryGPU(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()
@@ -101,6 +102,7 @@ func TestHostCapacityRollsUpEveryGPU(t *testing.T) {
 // TestHostCapacityIsNullWithoutGPUs: a host that has never reported hardware has
 // nothing to sum, and the field must say so rather than report a fleet of zeros.
 func TestHostCapacityIsNullWithoutGPUs(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()
@@ -140,6 +142,7 @@ func TestHostCapacityIsNullWithoutGPUs(t *testing.T) {
 // and a host whose capacity detection failed are both absent there, so both must
 // be absent here — otherwise the summary claims capacity the detail view denies.
 func TestHostCapacityExcludesUnschedulableGPUs(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()

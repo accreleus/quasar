@@ -10,6 +10,7 @@ import (
 // A selected app is authoritative at reservation, including after a new host
 // enrolls. Cached image state cannot widen a fixed selection.
 func TestAppPlacementControlsNewReservations(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 8)
 	setQuota(t, pool, s.userID, 20)
@@ -66,6 +67,7 @@ func TestAppPlacementControlsNewReservations(t *testing.T) {
 }
 
 func TestAppPlacementExplainsExistingHomeOutsideSelection(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	host2, _ := addHost(t, pool, "placement-other-host", 2)
@@ -86,6 +88,7 @@ func TestAppPlacementExplainsExistingHomeOutsideSelection(t *testing.T) {
 }
 
 func TestSwapRespectsTargetPlacementOnCurrentHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	other, _ := addHost(t, pool, "placement-swap-other", 2)
@@ -110,6 +113,7 @@ func TestSwapRespectsTargetPlacementOnCurrentHost(t *testing.T) {
 }
 
 func TestPlacementRemovalRacingLaunchExcludesNewReservation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	ctx := context.Background()

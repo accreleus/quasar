@@ -52,6 +52,7 @@ func expireClaimLease(t *testing.T, pool *pgxpool.Pool, releaseID string) {
 // TestClaimIsGrantedOnceThenTerminalOnDelivery — the second pass over a
 // delivered release sends nothing, which is the whole point of the table.
 func TestClaimIsGrantedOnceThenTerminalOnDelivery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := testDB(t)
 	store := NewStore(pool)
@@ -87,6 +88,7 @@ func TestClaimIsGrantedOnceThenTerminalOnDelivery(t *testing.T) {
 // TestAFailedDeliveryIsRetriedUntilTheCap — and then left alone, so a
 // permanently-broken URL costs a bounded amount of noise.
 func TestAFailedDeliveryIsRetriedUntilTheCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := testDB(t)
 	store := NewStore(pool)
@@ -127,6 +129,7 @@ func TestAFailedDeliveryIsRetriedUntilTheCap(t *testing.T) {
 // TestAFailedReleaseCanStillBeDeliveredLater — a receiver that comes back is
 // the normal case, and it must close the record out as terminal.
 func TestAFailedReleaseCanStillBeDeliveredLater(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := testDB(t)
 	store := NewStore(pool)
@@ -162,6 +165,7 @@ func TestAFailedReleaseCanStillBeDeliveredLater(t *testing.T) {
 // so without the lease an overlapping pass would read that as "retry me", claim
 // it too, and the release would be POSTed twice.
 func TestASecondClaimInsideTheLeaseIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := testDB(t)
 	store := NewStore(pool)
@@ -194,6 +198,7 @@ func TestASecondClaimInsideTheLeaseIsRefused(t *testing.T) {
 // TestLastDeliveryReportsTheNewestAttempt — what the console's notification
 // card reads.
 func TestLastDeliveryReportsTheNewestAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := testDB(t)
 	store := NewStore(pool)
@@ -238,6 +243,7 @@ func TestLastDeliveryReportsTheNewestAttempt(t *testing.T) {
 // TestDeletingAReleaseDropsItsNotificationRecord — the release cache is a
 // cache; a record for a release nobody has suppresses nothing.
 func TestDeletingAReleaseDropsItsNotificationRecord(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := testDB(t)
 	store := NewStore(pool)

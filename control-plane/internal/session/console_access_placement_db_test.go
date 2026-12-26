@@ -12,6 +12,7 @@ import (
 // report; a host with no console_capabilities row (no access reported at
 // all) is unaffected, exactly as before this amendment.
 func TestConsoleAccessPlacementHold(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 1)
 	ctx := context.Background()

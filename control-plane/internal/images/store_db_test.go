@@ -8,45 +8,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `TRUNCATE image_catalog, instance_settings, users CASCADE`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(func() {
-		defer pool.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		// Another package's tests on this database insert catalog rows of the same ids.
-		if _, err := pool.Exec(ctx, `DELETE FROM image_catalog`); err != nil {
-			t.Errorf("clear image_catalog: %v", err)
-		}
-	})
-	return pool
+	return dbtest.Open(t)
 }
 
 // fixtureFetcher serves the real manifest fixture, so the DB tests exercise
@@ -67,6 +38,7 @@ func (f failingFetcher) Fetch(_ context.Context, _ string) ([]byte, error) {
 // TestCatalogRefDefaultsStableWhenUnseeded — the column default an unseeded
 // instance must read (migration 0054).
 func TestCatalogRefDefaultsStableWhenUnseeded(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := NewStore(pool)
 	ref, err := s.CatalogRef(context.Background())
@@ -83,6 +55,7 @@ func TestCatalogRefDefaultsStableWhenUnseeded(t *testing.T) {
 // with kind/version/registry_ref intact and hosts=[] (P1 has no host_images
 // source yet).
 func TestSyncFromFixturePopulatesCatalog(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	data := readFixture(t)
@@ -138,6 +111,7 @@ func TestSyncFromFixturePopulatesCatalog(t *testing.T) {
 // not 500 — asserted at the store level here (the handler layer just wraps
 // this in WriteJSON 200 unconditionally when err == nil).
 func TestSyncWithFailingFetcherServesCachedCatalog(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -176,6 +150,7 @@ func TestSyncWithFailingFetcherServesCachedCatalog(t *testing.T) {
 // manifest would upsert "other-image" into the catalog, which the assertion
 // below checks for and fails on.
 func TestSyncWithInvalidManifestServesCachedCatalog(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -219,6 +194,7 @@ func TestSyncWithInvalidManifestServesCachedCatalog(t *testing.T) {
 // remove a catalog row whose id the manifest no longer lists ("cached
 // upstream offer" — not "everything ever seen").
 func TestSyncReconcilesWithdrawnImages(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -267,6 +243,7 @@ func TestSyncReconcilesWithdrawnImages(t *testing.T) {
 // Sync's early-return paths never reach — this pins that at the
 // integration level, on top of the unit-level "same transaction" comment.
 func TestFailedSyncNeverDeletes(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -310,6 +287,7 @@ func TestFailedSyncNeverDeletes(t *testing.T) {
 // fixture carries) must survive a sync round-trip into image_catalog.raw
 // verbatim, matching migration 0054's documented purpose for the column.
 func TestSyncPreservesUnknownFieldsInRaw(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	s := NewStoreWithFetcher(pool, fixtureFetcher{data: readFixture(t)})
@@ -339,6 +317,7 @@ func TestSyncPreservesUnknownFieldsInRaw(t *testing.T) {
 // duplicate rows (ON CONFLICT (id) DO UPDATE), and the second sync clears
 // any previously-recorded sync_error.
 func TestSyncUpsertIsIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	s := NewStoreWithFetcher(pool, fixtureFetcher{data: readFixture(t)})

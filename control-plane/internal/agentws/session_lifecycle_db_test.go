@@ -26,6 +26,7 @@ func (r *lifecycleRecorder) AgentState(_ context.Context, _ string, m SessionSta
 // session_lifecycle_v1 is echoed in registered, and only a connection that
 // advertised it has its session_lifecycle snapshots and swap_id stamps read (#1760).
 func TestSessionLifecycleCapability(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	rec := &lifecycleRecorder{got: make(chan SessionLifecycleMsg, 4), state: make(chan SessionStateMsg, 4)}

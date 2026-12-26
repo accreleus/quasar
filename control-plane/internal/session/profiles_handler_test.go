@@ -146,6 +146,7 @@ func getProfiles(t *testing.T, url, bearer string) (*http.Response, profilesBody
 
 // TestProfilesEndpointRequiresAuth: no bearer token → 401.
 func TestProfilesEndpointRequiresAuth(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, _, _ := newMetricsServer(t, pool)
 
@@ -160,6 +161,7 @@ func TestProfilesEndpointRequiresAuth(t *testing.T) {
 // conservative default (1080p60), low confidence, a probe_missing note, and one
 // verdict per user-facing profile (7), none of them the debug 720p30.
 func TestProfilesEndpointNoProbe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -250,6 +252,7 @@ func TestProfilesEndpointNoProbe(t *testing.T) {
 // launch-path tests use, to rebuild 1440p60 as av1 > hevc > h264, cloning the
 // existing 1440p60-h264 rung's geometry so only the codec varies.
 func TestProfilesEndpointCodecAwareH264Only(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -330,6 +333,7 @@ func TestProfilesEndpointCodecAwareH264Only(t *testing.T) {
 // TestProfilesEndpointH264Refused (#605): a fresh h264:false probe makes the h264
 // rung codec_not_supported and leaves the av1 rung it decodes eligible.
 func TestProfilesEndpointH264Refused(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 
@@ -360,6 +364,7 @@ func TestProfilesEndpointH264Refused(t *testing.T) {
 // recommendation, exactly as it would have before Probe.Codecs was ever fed
 // by handleListProfiles (Workstream A, 2026-08-01 library-hero-band spec).
 func TestProfilesEndpointCodecAwareHevcAv1Supported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -417,6 +422,7 @@ func TestProfilesEndpointCodecAwareHevcAv1Supported(t *testing.T) {
 // is covered by TestProfilesEndpointCodecAware*, which build a real
 // multi-codec chain via enableChainCodecs before asserting on it.
 func TestProfilesEndpointWithProbe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -464,6 +470,7 @@ func TestProfilesEndpointWithProbe(t *testing.T) {
 // TestProfilesEndpointPoorNetwork: a poor probe makes every profile ineligible
 // with bandwidth_too_low; the recommendation falls back to 720p60, low confidence.
 func TestProfilesEndpointPoorNetwork(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -495,6 +502,7 @@ func TestProfilesEndpointPoorNetwork(t *testing.T) {
 }
 
 func TestProfilesEndpointUsesReportedHostCodecs(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	srv, authSvc, _ := newMetricsServer(t, pool)

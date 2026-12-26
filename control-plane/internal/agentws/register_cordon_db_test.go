@@ -24,6 +24,7 @@ func hostStatus(t *testing.T, pool *pgxpool.Pool, hostID string) string {
 }
 
 func TestReconnectPreservesOwnedRestrictionAfterOfflineProjection(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHostWithSecret(t, pool, "owned-reconnect-host", "secret-rh05")
@@ -63,6 +64,7 @@ func setHostStatus(t *testing.T, pool *pgxpool.Pool, hostID, status string) {
 // offline → online, never draining → online. UncordonHost is what lifts a
 // cordon, and it already handles a connected draining host.
 func TestReconnectHostKeepsADrainingHostDraining(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHostWithSecret(t, pool, "cordoned-reconnect-host", "secret-140")
@@ -106,6 +108,7 @@ func setDrainCreatedAt(t *testing.T, pool *pgxpool.Pool, hostID string, ago stri
 // held. Adding the host back onto its row (a new enrollment) lifts that drain, and only
 // that one: an operator's own drain, older than the removal, stays.
 func TestReEnrollmentAfterAConsoleRemovalLiftsOnlyTheRemovalsDrain(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	holds := admission.NewStore(pool)
@@ -185,6 +188,7 @@ func TestReEnrollmentAfterAConsoleRemovalLiftsOnlyTheRemovalsDrain(t *testing.T)
 // TestEnrollHostKeepsADrainingHostDraining is the same rule on the enrol/upsert
 // path: re-enrolling a known node_name is not an uncordon either.
 func TestEnrollHostKeepsADrainingHostDraining(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 

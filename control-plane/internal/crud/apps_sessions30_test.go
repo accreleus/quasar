@@ -13,6 +13,7 @@ import (
 )
 
 func TestAdminAppsSessions30d(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()

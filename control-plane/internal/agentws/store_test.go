@@ -6,57 +6,29 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
+
+func agentwsInitSQL() string {
+	sum := sha256.Sum256([]byte(testEnrollmentToken))
+	return fmt.Sprintf(`
+		INSERT INTO host_enrollments (token_hash, created_by, node_name, max_uses, expires_at, note)
+		VALUES ('%s', NULL, NULL, 1000000, NULL, 'test fixture')
+		ON CONFLICT (token_hash) DO UPDATE SET used_count = 0, revoked_at = NULL, expires_at = NULL,
+		    node_name = NULL, max_uses = 1000000;
+		INSERT INTO rh05_control_boot(id,incarnation,started_at)
+		VALUES(true,gen_random_uuid(),now()) ON CONFLICT(id) DO NOTHING;
+	`, hex.EncodeToString(sum[:]))
+}
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	// The canonical DB verifier runs packages serially (-p 1); this package's
-	// legacy fixtures use fixed host names and therefore reset their shared tables.
-	if _, err := pool.Exec(ctx, `DELETE FROM sessions; DELETE FROM gpus; DELETE FROM hosts;
-		DELETE FROM apps WHERE name='capacity-history'; DELETE FROM users WHERE email='capacity@test';`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	// The static ENROLLMENT_TOKEN is retired: every enrollment redeems a minted token,
-	// so the fixtures share one unbound, practically unlimited one.
-	sum := sha256.Sum256([]byte(testEnrollmentToken))
-	if _, err := pool.Exec(ctx, `INSERT INTO host_enrollments (token_hash, created_by, node_name, max_uses, expires_at, note)
-		VALUES ($1, NULL, NULL, 1000000, NULL, 'test fixture')
-		ON CONFLICT (token_hash) DO UPDATE SET used_count = 0, revoked_at = NULL, expires_at = NULL,
-		    node_name = NULL, max_uses = 1000000`, hex.EncodeToString(sum[:])); err != nil {
-		pool.Close()
-		t.Fatalf("seed the test enrollment token: %v", err)
-	}
-	// Production writes the boot row (StartRH05Boot) before admission; a fresh database has none
-	// until a test elsewhere happens to, and typed-agent registration fails without it.
-	if _, err := pool.Exec(ctx, `INSERT INTO rh05_control_boot(id,incarnation,started_at)
-		VALUES(true,gen_random_uuid(),now()) ON CONFLICT(id) DO NOTHING`); err != nil {
-		pool.Close()
-		t.Fatalf("seed the rh05 boot row: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.OpenWithInit(t, agentwsInitSQL())
 }
 
 // testEnrollmentToken is the minted token testPool seeds. It is unbound, so it only
@@ -731,7 +703,8 @@ func readRestartFields(t *testing.T, pool *pgxpool.Pool, hostID string) restartF
 
 // withRestartGap overrides agentRestartMinGap for the duration of one test,
 // restoring the original on cleanup — tests must never leak this override
-// into others (package var, no t.Parallel() in this file).
+// into others (unsynchronized package var: EVERY caller, in this file or any
+// other file in package agentws, must stay serial and never call t.Parallel()).
 func withRestartGap(t *testing.T, gap time.Duration) {
 	t.Helper()
 	orig := agentRestartMinGap

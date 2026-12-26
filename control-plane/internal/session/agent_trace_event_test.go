@@ -15,6 +15,7 @@ import (
 // TestAgentTraceEventHappyPath: a trace event from the owning host is persisted
 // as a source='agent' row in session_trace_events.
 func TestAgentTraceEventHappyPath(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -58,6 +59,7 @@ func TestAgentTraceEventHappyPath(t *testing.T) {
 // TestAgentTraceEventCrossHostRejected: an agent event whose host does not own
 // the session is silently dropped — no row is stored.
 func TestAgentTraceEventCrossHostRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -89,6 +91,7 @@ func TestAgentTraceEventCrossHostRejected(t *testing.T) {
 // or empty event type is discarded before any DB call (defensive guard in
 // AgentTraceEvent).
 func TestAgentTraceEventEmptyFieldsDropped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

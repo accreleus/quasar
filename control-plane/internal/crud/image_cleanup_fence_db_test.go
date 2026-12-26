@@ -11,6 +11,7 @@ import (
 // behind its fence transition. This drives the actual authenticated app PATCH
 // route against fresh Postgres, not a helper that merely mimics its SQL.
 func TestRH05AppPatchWaitsForCleanupFenceTransaction(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -95,6 +96,7 @@ func TestRH05AppPatchWaitsForCleanupFenceTransaction(t *testing.T) {
 // advisory locks and the union of fence rows in a stable order, so concurrent
 // swaps cannot invert one another's lock order.
 func TestRH05ConcurrentImageReferenceSwapsDoNotDeadlock(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -160,6 +162,7 @@ func TestRH05ConcurrentImageReferenceSwapsDoNotDeadlock(t *testing.T) {
 // Entitlements before the image lock, as a launch: waiting on an entitlement, the PATCH does
 // not hold the image ref.
 func TestAppPatchTakesEntitlementsBeforeTheImageLock(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	setLibraryDiscovery(t, pool, true)

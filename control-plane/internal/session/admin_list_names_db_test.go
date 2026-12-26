@@ -47,6 +47,7 @@ func mustName(t *testing.T, p *string, what string) string {
 // TestAdminListResolvesDisplayNames is the happy path: every referent exists, so
 // every name resolves, and it resolves to the right row.
 func TestAdminListResolvesDisplayNames(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4) // user 'u', app 'app', host 'host-1'
@@ -90,6 +91,7 @@ func TestAdminListResolvesDisplayNames(t *testing.T) {
 // a session that has not been placed yet has host_id NULL, so host_name must be
 // nil while the other two still resolve. This is the common case, not an edge.
 func TestAdminListUnassignedSessionHasNoHostName(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -131,6 +133,7 @@ func TestAdminListUnassignedSessionHasNoHostName(t *testing.T) {
 // never to "session silently absent". So the test drops the constraint for its
 // duration to build exactly the row an inner join would have swallowed.
 func TestAdminListSessionWithDeletedAppStillLists(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -192,6 +195,7 @@ func TestAdminListSessionWithDeletedAppStillLists(t *testing.T) {
 // limit+1 lookahead that produces next_cursor must still count session rows (the
 // joins are all many-to-one, so they must not multiply rows).
 func TestAdminListOrderAndPaginationSurviveTheJoin(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

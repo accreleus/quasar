@@ -25,6 +25,7 @@ import (
 // #1214 round 2 (must 6): amendment 108 end_reason on held-stop writes and
 // claimed parks. Asserts the stored DB column AND the served GET + SSE envelopes.
 func TestEndReasonHeldStopAndClaimedPark(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
@@ -268,6 +269,7 @@ func (d *realRegistryRaceDispatcher) CurrentHomeCommandEpoch(hostID string) (age
 // full failStart cleanup (failed row + adopter-stop record + session_stop on
 // the replacement connection).
 func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -465,6 +467,7 @@ func (d *hookedWarmDispatcher) Send(hostID string, v any) error {
 //   - the register fallback (ReconcilePendingHomesAtRegister) DOES stop k1 once;
 //   - k1's retried proof clears adopt_session_id and reparking p1 uses p1's size.
 func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -569,6 +572,7 @@ func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testin
 // unappliedProofs set guards endHeldPlay from reparking at k1's size even if
 // p1 exits held before k1's retried proof arrives, with no DB stop_reason marker.
 func TestLiveProcessUnappliedProofGuardsReparkWithoutStopReasonMarker(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -622,6 +626,7 @@ func TestLiveProcessUnappliedProofGuardsReparkWithoutStopReasonMarker(t *testing
 // size instead of k1's. Reverting the immediate stop leaves adopt_session_id
 // pointing at k1 and makes p1 repark at k1's size (failing this test).
 func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -698,6 +703,7 @@ func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.
 //     healthy adopter, while still stopping Branch 1 (unadopted terminal holds) (S1);
 //   - register (ReconcilePendingHomesAtRegister) sends session_stop{k1} at most once.
 func TestHealthyAdopterNoPeriodicStopAndMovedHoldSentOnce(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -818,6 +824,7 @@ func TestHealthyAdopterNoPeriodicStopAndMovedHoldSentOnce(t *testing.T) {
 //     the agent answers with k1's proof, clearing adopt_session_id.
 //  5. p1 exits held -> endHeldPlay reparks at p1's size, not k1's.
 func TestNoManagedHomeDeclinedAdoptionImmediateStopAcrossRestart(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -958,6 +965,7 @@ func TestNoManagedHomeDeclinedAdoptionImmediateStopAcrossRestart(t *testing.T) {
 // agentws.Handler session_state callback (holding Registry.withCurrent) without
 // deadlocking and delivers session_stop{k1} on the reporting connection.
 func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	clearHoldsAtEnd(t, pool)
 	ctx := context.Background()
@@ -1068,6 +1076,7 @@ func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
 // whatever the size: one live session on the home, the home held at every step, every report
 // stored, and the row equal to what the agent built once its own compare has declined the park.
 func TestQueuedHeldStopAheadOfTheDeclineProofParksOnceAndKeepsTheHold(t *testing.T) {
+	t.Parallel()
 	for name, runningAtRestart := range map[string]bool{
 		"the stop is sent at the adopter's first report": false,
 		"the stop is sent by the register scan":          true,

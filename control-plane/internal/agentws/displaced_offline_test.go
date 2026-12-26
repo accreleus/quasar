@@ -15,6 +15,7 @@ import (
 // A reconnect displaces the old socket; that socket's teardown, arriving after the
 // new registration, must not project the live host offline.
 func TestDisplacedConnectionTeardownKeepsTheReconnectedHostOnline(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewHandler(pool, log, NewRegistry(log), nil, nil, nil, nil)

@@ -20,6 +20,7 @@ import (
 // agent with the home-cleanup ledger reports `stopped` for the id it never got;
 // one without it reports nothing, so the control plane ends the row (#940).
 func TestStopRacingDispatchIsNotAFailure(t *testing.T) {
+	t.Parallel()
 	stops := []struct {
 		name string
 		stop func(t *testing.T, coord *Coordinator, id string)
@@ -128,6 +129,7 @@ func stopRacingDispatch(t *testing.T, capable bool, site string, stop func(*test
 // late start for a row the control plane already ended does not revive it, and
 // the agent is told to stop the runtime it lists.
 func TestUnsentStopOnALedgerlessAgentAndALateStart(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -192,6 +194,7 @@ func TestUnsentStopOnALedgerlessAgentAndALateStart(t *testing.T) {
 // Only a row a stop or reap owns is dropped quietly; a row in any other
 // non-assigned state is a bug and still fails the session.
 func TestDispatchOfAnUnexpectedStateStillFailsLoudly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -234,6 +237,7 @@ func TestDispatchOfAnUnexpectedStateStillFailsLoudly(t *testing.T) {
 // row `stopped` with no failure audit, on an agent with and without the ledger.
 // Each kind dispatches past prepareAndDispatch's state check, so only the bind stops it.
 func TestStopBeforeAssignEndsEveryLaunchKind(t *testing.T) {
+	t.Parallel()
 	kinds := []struct {
 		name     string
 		managed  bool

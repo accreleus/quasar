@@ -16,6 +16,7 @@ import (
 // readiness failure, not a launch. The agentws auto-start gate refuses first;
 // this is the backstop behind it.
 func TestConsoleLaunchRefusesAppThatCannotRunDirect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -86,6 +87,7 @@ func (d *ackSilentDispatcher) SendWithAck(ctx context.Context, _, _ string, _ an
 // #477: console teardown runs on the agent's read loop, so it must not wait for
 // the session_stop ack that loop would have to read.
 func TestConsoleStopDoesNotWaitForTheAck(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)

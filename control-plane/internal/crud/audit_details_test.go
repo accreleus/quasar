@@ -89,6 +89,7 @@ func keyList(t *testing.T, details map[string]any, action string) []string {
 // non-empty payload, the update records CHANGED FIELD NAMES only, and no VALUE
 // from the request body reaches the log.
 func TestAuditDetails_RuntimePresetLifecycle(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newAuditedTestServer(t, pool)
 	ctx := context.Background()
@@ -143,6 +144,7 @@ func TestAuditDetails_RuntimePresetLifecycle(t *testing.T) {
 // EMPTY key list rather than every field name. A key list that claims fields
 // changed which the request never carried is worse than no detail at all.
 func TestAuditDetails_UnchangedPatchRecordsNoKeys(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newAuditedTestServer(t, pool)
 	ctx := context.Background()
@@ -170,6 +172,7 @@ func TestAuditDetails_UnchangedPatchRecordsNoKeys(t *testing.T) {
 // After the delete the uuid in target_id points at nothing, so the name is the
 // only part of the row that still means anything.
 func TestAuditDetails_AppAndHostDelete(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newAuditedTestServer(t, pool)
 	ctx := context.Background()
@@ -220,6 +223,7 @@ func TestAuditDetails_AppAndHostDelete(t *testing.T) {
 // row was dropped — a host deleted with no record of which one. The row is
 // written cut down and flagged instead.
 func TestAuditDetails_HostDeleteSurvivesAPathologicalNodeName(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newAuditedTestServer(t, pool)
 	ctx := context.Background()

@@ -84,6 +84,7 @@ func (w *warmServer) do(t *testing.T, method, path, token string, body any) (*ht
 }
 
 func TestSteamWarmRouteAlways204(t *testing.T) {
+	t.Parallel()
 	w := newWarmServer(t)
 	resp, body := w.do(t, http.MethodPut, "/v1/me/steam-warm", w.token, map[string]any{"ignored": true})
 	if resp.StatusCode != http.StatusNoContent || body != nil {
@@ -103,6 +104,7 @@ func TestSteamWarmRouteAlways204(t *testing.T) {
 }
 
 func TestParkedSessionRoutesAre404ExceptAdminReadAndStop(t *testing.T) {
+	t.Parallel()
 	w := newWarmServer(t)
 	k := w.park(t)
 	base := "/v1/sessions/" + k
@@ -146,6 +148,7 @@ func TestParkedSessionRoutesAre404ExceptAdminReadAndStop(t *testing.T) {
 }
 
 func TestRefusedClaimAnswersCapacityWithRetryAfter2(t *testing.T) {
+	t.Parallel()
 	w := newWarmServer(t)
 	k := w.park(t)
 	must(t, exec(t, w.pool, `UPDATE sessions SET fps = 30 WHERE id = $1::uuid`, k))
@@ -194,6 +197,7 @@ func TestRefusedClaimAnswersCapacityWithRetryAfter2(t *testing.T) {
 }
 
 func TestProfilePreferencesSteamDialogs(t *testing.T) {
+	t.Parallel()
 	w := newWarmServer(t)
 	_, body := w.do(t, http.MethodGet, "/v1/me/profile-preferences", w.token, nil)
 	if body["steam_dialogs"] != "show" {
@@ -230,6 +234,7 @@ func TestProfilePreferencesSteamDialogs(t *testing.T) {
 // a parked session still starting (left running), and a released held runtime
 // whose cleanup proof is owed (then admitted once it arrives).
 func TestWarmSteamWaitsAnswer503WithRetryAfter2(t *testing.T) {
+	t.Parallel()
 	launch := func(w *warmServer) (*http.Response, map[string]any) {
 		return w.do(t, http.MethodPost, "/v1/sessions", w.token, map[string]any{"app_id": w.steam, "mic": true})
 	}

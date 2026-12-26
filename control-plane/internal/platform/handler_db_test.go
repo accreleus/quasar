@@ -78,6 +78,7 @@ func get(t *testing.T, url, token string) (int, []byte) {
 // under a `beta` channel would violate the platform_releases CHECK, so this is
 // the read that proves the lens works end to end.
 func TestReleaseViewOnBetaServesPrereleasesFromTheStableRows(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -134,6 +135,7 @@ func TestReleaseViewOnBetaServesPrereleasesFromTheStableRows(t *testing.T) {
 }
 
 func TestReleaseViewIsAdminOnlyAndServesThePlan(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)

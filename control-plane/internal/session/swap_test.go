@@ -61,6 +61,7 @@ func inFlightSession(t *testing.T, store *Store, s seedIDs) Session {
 // TestSwapRejectedNotRunning: a swap on a non-running session is rejected
 // ErrSessionNotSwappable and the session is left untouched.
 func TestSwapRejectedNotRunning(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -87,6 +88,7 @@ func TestSwapRejectedNotRunning(t *testing.T) {
 // TestSwapExceedsReservation: a swap to an app that needs more than the session's
 // held reservation is rejected ErrSwapExceedsReservation; no swap dispatched.
 func TestSwapExceedsReservation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -113,6 +115,7 @@ func TestSwapExceedsReservation(t *testing.T) {
 
 // TestSwapUnknownApp: a swap to a missing/disabled app is rejected ErrNotFound.
 func TestSwapUnknownApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -128,6 +131,7 @@ func TestSwapUnknownApp(t *testing.T) {
 // TestSwapAcceptedAndCommitted: a valid swap is dispatched, marked swapping, and
 // the agent's swap-complete callback commits the new app_id.
 func TestSwapAcceptedAndCommitted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -171,6 +175,7 @@ func TestSwapAcceptedAndCommitted(t *testing.T) {
 // TestSwapRolledBack: when the agent reports a rolled-back swap, app_id is
 // unchanged and the session keeps running.
 func TestSwapRolledBack(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -199,6 +204,7 @@ func TestSwapRolledBack(t *testing.T) {
 // TestSwapRejectedByAgent: an agent ack{ok:false} leaves the session running the
 // previous app (a rejected swap never fails the session) and reverts the detail.
 func TestSwapRejectedByAgent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

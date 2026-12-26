@@ -127,6 +127,7 @@ func hashOf(secret string) string {
 // A re-enrollment that rotates the node secret between a reconnect's secret check and its
 // write must refuse the reconnect: the retired secret may not replace the new agent (#618).
 func TestReconnectWithASecretRotatedSinceItsLookupIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	beforeWrite := newStmtGate("WITH old AS")
@@ -179,6 +180,7 @@ func TestReconnectWithASecretRotatedSinceItsLookupIsRefused(t *testing.T) {
 // stamp the row afterwards, or a re-enrollment rotates the secret before the reconnect's
 // socket is registered, and that socket then replaces the re-enrolled agent (#618).
 func TestAClosingConnectionDoesNotReopenAHostAReconnectClaimed(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	inTx := newStmtGate("vram_sample_agent_ms = NULL")          // holding the row lock
@@ -247,6 +249,7 @@ func TestAClosingConnectionDoesNotReopenAHostAReconnectClaimed(t *testing.T) {
 // The same race with the reconnect's write already waiting on the enrollment's row lock:
 // it must re-read the rotated row once the enrollment commits, not write over it.
 func TestReconnectWaitingOnARotatingEnrollmentIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := storeWithMintedTokens(pool, func(string) bool { return false })

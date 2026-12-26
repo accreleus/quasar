@@ -42,6 +42,7 @@ func newProfileAdminServer(t *testing.T, pool *pgxpool.Pool) (url, adminTok, use
 // TestProfileAdminRoutesRejectNonAdmin covers EVERY route UI-P4 adds or gains,
 // in both directions: 401 without a token, 403 with a valid non-admin one.
 func TestProfileAdminRoutesRejectNonAdmin(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, userTok := newProfileAdminServer(t, pool)
 
@@ -128,6 +129,7 @@ func decodeLaunchProfile(t *testing.T, resp *http.Response) launchProfileBody {
 //     today's default order — permanently uneditable, and would add no safety,
 //     because the real guarantee is the resolver's unconditional floor.
 func TestLaunchProfileH264FloorRule(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	seedChain(t, pool, "src", []chainRung{
@@ -198,6 +200,7 @@ func TestLaunchProfileH264FloorRule(t *testing.T) {
 
 // TestLaunchProfileWriteValidation covers the remaining write-time rules.
 func TestLaunchProfileWriteValidation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 
@@ -236,6 +239,7 @@ func TestLaunchProfileWriteValidation(t *testing.T) {
 // `codecs[]` list and its launchable|future|unsupported status enum are gone, so
 // a create without a codec is incoherent, not a "use the default".
 func TestStreamProfileWriteRequiresACodec(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 
@@ -280,6 +284,7 @@ func TestStreamProfileWriteRequiresACodec(t *testing.T) {
 // TestAdminDeleteRefusesInUse — both 409s over HTTP. The disabled Delete button
 // in the admin UI is the client half; THIS is the enforcement.
 func TestAdminDeleteRefusesInUse(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	ctx := context.Background()
@@ -341,6 +346,7 @@ func TestAdminDeleteRefusesInUse(t *testing.T) {
 // because they are two different serialization paths through the same DTO and a
 // half-wired field passes one of them.
 func TestSessionResponseCarriesStreamProfileID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _ := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -428,6 +434,7 @@ func hasWarning(b launchProfileBody, code string) bool {
 // TestLaunchProfileTransport: the profile's transport defaults to webrtc, round-trips through
 // create, patch (absent leaves it) and the read, and any other value is a 400 on both writes.
 func TestLaunchProfileTransport(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 
@@ -496,6 +503,7 @@ func TestLaunchProfileTransport(t *testing.T) {
 // round-trip, a null kbps clears the cap, a null or unknown mode and an out-of-range kbps are
 // 400, and allow on a webrtc profile draws pyrowave_needs_webtransport (amendment 58).
 func TestLaunchProfilePyroWave(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, userTok := newProfileAdminServer(t, pool)
 

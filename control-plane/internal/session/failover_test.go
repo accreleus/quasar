@@ -12,6 +12,7 @@ import (
 
 // TestHostLostStampedOnReap: a reaped session gets state=failed, state_detail=host_lost.
 func TestHostLostStampedOnReap(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -49,6 +50,7 @@ func TestHostLostStampedOnReap(t *testing.T) {
 // TestMultiHostCorrectnessOnReap: reaped host's sessions fail with host_lost;
 // the other host's sessions are completely untouched (multi-host correctness).
 func TestMultiHostCorrectnessOnReap(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -114,6 +116,7 @@ func TestMultiHostCorrectnessOnReap(t *testing.T) {
 // TestReservationsFreedAfterReap: reaped sessions release their reservations so a
 // new launch can succeed (the derived-availability model: failed = terminal).
 func TestReservationsFreedAfterReap(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 1) // exactly 1 encode slot → only 1 concurrent session
@@ -143,6 +146,7 @@ func TestReservationsFreedAfterReap(t *testing.T) {
 // TestRelaunachSkipsOfflineHost: after a host is reaped and flipped offline, a
 // new launch goes to the surviving online host, never the dead one.
 func TestRelaunachSkipsOfflineHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

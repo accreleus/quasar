@@ -99,6 +99,7 @@ func launchStatus(t *testing.T, base, tok, appID string) (int, string) {
 // fleet with capacity to spare — refused with 403 because the caller holds no
 // entitlement.
 func TestLaunchRejectsUnentitledApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 
@@ -128,6 +129,7 @@ func TestLaunchRejectsUnentitledApp(t *testing.T) {
 //
 // This is the code path the spec says nobody tests. It is tested here.
 func TestLaunchHasNoAdminBypass(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)
@@ -154,6 +156,7 @@ func TestLaunchHasNoAdminBypass(t *testing.T) {
 // app (403), not that they have too many sessions (409) — the latter is both
 // wrong and sends them to fix the wrong thing.
 func TestLaunchEntitlementPrecedesQuota(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)
@@ -179,6 +182,7 @@ func TestLaunchEntitlementPrecedesQuota(t *testing.T) {
 // either (the FOR SHARE lookup takes the first match; two matches are not an
 // error).
 func TestLaunchAcceptsEitherEntitlementShape(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)
@@ -204,6 +208,7 @@ func TestLaunchAcceptsEitherEntitlementShape(t *testing.T) {
 //
 // Not named in §6.3's list — see Store.IsEntitled for why it is here anyway.
 func TestSwapRejectsUnentitledApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)
@@ -265,6 +270,7 @@ func TestSwapRejectsUnentitledApp(t *testing.T) {
 // The assertion is deliberately the same 403 for every profile_id shape, so the
 // endpoint returns no information at all about an app the caller cannot see.
 func TestUnentitledLaunchIs403BeforeAnyProfileGate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 
@@ -317,6 +323,7 @@ func TestUnentitledLaunchIs403BeforeAnyProfileGate(t *testing.T) {
 // IS a per-user game tile, so "does this UUID resolve" becomes "does another
 // user own this game".
 func TestProfilesMenuIs404ForAnUnentitledApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	f := newEntLaunchFixture(t, pool)
 	allowLaunchProfiles(t, pool, f.appID, "720p60")
@@ -383,6 +390,7 @@ func TestProfilesMenuIs404ForAnUnentitledApp(t *testing.T) {
 // from a test without injecting a pause inside the transaction; what is testable
 // is that there is no cached or stale read on the launch path.)
 func TestRevokeBlocksTheNextLaunchImmediately(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)

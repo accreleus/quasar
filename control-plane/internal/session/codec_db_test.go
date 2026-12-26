@@ -107,6 +107,7 @@ func boolJSON(b bool) string {
 // TestSessionCodecDefaultsToH264: a plain launch defaults sessions.codec to
 // 'h264', round-trips through a fresh read, and omits codec on the wire.
 func TestSessionCodecDefaultsToH264(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -143,6 +144,7 @@ func TestSessionCodecDefaultsToH264(t *testing.T) {
 // TestSessionCodecResolvesHEVC: HEVC-enabled profile + h265-capable host +
 // hevc-capable device ⇒ h265 resolved, persisted, and sent on the wire.
 func TestSessionCodecResolvesHEVC(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -179,6 +181,7 @@ func TestSessionCodecResolvesHEVC(t *testing.T) {
 // TestSessionCodecHostClamp: profile+device want HEVC but the host cannot encode
 // h265 (no codecs reported ⇒ h264-only) ⇒ resolves to the h264 floor.
 func TestSessionCodecHostClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -200,6 +203,7 @@ func TestSessionCodecHostClamp(t *testing.T) {
 // TestSessionCodecDeviceClamp: profile+host support HEVC but the device probe
 // does not advertise hevc decode ⇒ resolves to the h264 floor (black-stream guard).
 func TestSessionCodecDeviceClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -221,6 +225,7 @@ func TestSessionCodecDeviceClamp(t *testing.T) {
 // TestSessionCodecH264RefusedMovesToAV1 (#605): a fresh h264:false probe on a
 // chain that lists h264 first launches the av1 rung the device decodes.
 func TestSessionCodecH264RefusedMovesToAV1(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -243,6 +248,7 @@ func TestSessionCodecH264RefusedMovesToAV1(t *testing.T) {
 // degrades to the h264 floor even though profile, host, and probe all say HEVC.
 // An explicit override still forces h265 (the re-test path).
 func TestSessionCodecHistoryClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -290,6 +296,7 @@ func TestSessionCodecHistoryClamp(t *testing.T) {
 // TestSessionCodecOverride: an admin stream.codec override forces the codec even
 // against the ship-dark default profile/host.
 func TestSessionCodecOverride(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -317,6 +324,7 @@ func TestSessionCodecOverride(t *testing.T) {
 // encode is refused at placement (#304), no_host_available naming the codec,
 // rather than reserved and then failed with the old 409.
 func TestSessionCodecOverrideHostUnsupported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -347,6 +355,7 @@ func TestSessionCodecOverrideHostUnsupported(t *testing.T) {
 // rolled-back binary reads — materialising a merged default over a NULL would
 // silently change what it sees.
 func TestRungCodecRoundTrip(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -387,6 +396,7 @@ func TestRungCodecRoundTrip(t *testing.T) {
 // the launch path reads them, but a rolled-back binary does, so the merge must
 // still behave.
 func TestLegacyCodecsColumnStillMergesToTheInCodeDefault(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -404,6 +414,7 @@ func TestLegacyCodecsColumnStillMergesToTheInCodeDefault(t *testing.T) {
 
 // TestHostCodecsDefault: a host with NULL codecs reads back as h264-only.
 func TestHostCodecsDefault(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, _, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -431,6 +442,7 @@ func TestHostCodecsDefault(t *testing.T) {
 // stored object projects down to codec→Mpix/s, and every "we do not know" shape
 // comes back nil — which is what makes clamp 6 fail open.
 func TestHostCodecPixelRates(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, _, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -507,6 +519,7 @@ func assertCodecs(t *testing.T, got []profile.CodecPref, label string, want ...s
 // malformed/JSON-null, missing-GPU, nil-GPU, missing-host, invalid-UUID,
 // query-error, and capEligible()==false cases.
 func TestHostStreamCapabilities(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()

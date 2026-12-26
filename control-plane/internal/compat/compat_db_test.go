@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -22,43 +21,13 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/jobs"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
 )
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		UPDATE instance_settings SET compat_tool_default_id = NULL, compat_tools_max_enabled = 8;
-		DELETE FROM sessions WHERE app_id IN (SELECT id FROM apps WHERE name = 'compat-app');
-		DELETE FROM apps WHERE name = 'compat-app';
-		DELETE FROM job_runs WHERE job_id = 'compat_tools.converge';
-		DELETE FROM host_compat_tools; DELETE FROM hosts WHERE node_name LIKE 'compat-%';
-		DELETE FROM compat_tool_mappings; DELETE FROM compat_tools;
-		DELETE FROM admin_activity; DELETE FROM auth_tokens; DELETE FROM users`); err != nil {
-		pool.Close()
-		t.Fatalf("reset: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `UPDATE instance_settings SET compat_tool_default_id = NULL;
-			DELETE FROM compat_tool_mappings`)
-	})
-	return pool
+	return dbtest.OpenWithInit(t, `INSERT INTO instance_settings (id) VALUES (true) ON CONFLICT (id) DO NOTHING`)
 }
 
 func TestReconcileIsIdempotentAndKeepsAdminState(t *testing.T) {

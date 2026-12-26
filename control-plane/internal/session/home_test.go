@@ -105,6 +105,7 @@ func mountsOf(t *testing.T, raw json.RawMessage) []string {
 }
 
 func TestHomeMountInjectedOnAssign(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -149,6 +150,7 @@ func TestHomeMountInjectedOnAssign(t *testing.T) {
 }
 
 func TestNonManagedSpecUntouched(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -199,6 +201,7 @@ func TestNonManagedSpecUntouched(t *testing.T) {
 }
 
 func TestHomeMountInjectedOnSwap(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -228,6 +231,7 @@ func TestHomeMountInjectedOnSwap(t *testing.T) {
 // TestReportBytesUsedOnAgentMetrics verifies that a pre-terminal session_metrics
 // sample carrying bytes_used updates user_homes.bytes_used (P5-03).
 func TestReportBytesUsedOnAgentMetrics(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -272,6 +276,7 @@ func TestReportBytesUsedOnAgentMetrics(t *testing.T) {
 }
 
 func TestManagedHomeWithoutProviderFailsLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

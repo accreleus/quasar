@@ -87,6 +87,7 @@ func mustT(t *testing.T, err error) {
 // populates the catalog through the real HTTP + admin-gate path, and GET
 // /v1/admin/images reads the same picture back. Both must answer 200.
 func TestHandlerSyncPopulatesAndGetReadsBack(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	get, sync := newImagesHarness(t, pool, fixtureFetcher{data: readFixture(t)})
 
@@ -115,6 +116,7 @@ func TestHandlerSyncPopulatesAndGetReadsBack(t *testing.T) {
 // is the "launches unaffected" posture asserted at the wire level, on top of
 // TestSyncWithFailingFetcherServesCachedCatalog's store-level assertion.
 func TestHandlerSyncFailureStays200(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	get, sync := newImagesHarness(t, pool, failingFetcher{err: errAlwaysFails})
 

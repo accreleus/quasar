@@ -10,6 +10,7 @@ import (
 // images by default.
 
 func TestEnrollImagesOfAFormat2Manifest(t *testing.T) {
+	t.Parallel()
 	m, err := ParseManifest([]byte(v2Fixture(t)))
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +31,7 @@ func TestEnrollImagesOfAFormat2Manifest(t *testing.T) {
 }
 
 func TestInstalledEnrollImagesReadsTheReleaseTheControlPlaneRuns(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)

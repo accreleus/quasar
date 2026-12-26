@@ -119,6 +119,7 @@ func waitState(t *testing.T, rec *recordingImageEvents) ImageStateMsg {
 // TestImageStateDispatchedToImageEvents — a well-formed image_state reaches the
 // image-events surface with every field intact.
 func TestImageStateDispatchedToImageEvents(t *testing.T) {
+	t.Parallel()
 	conn, rec := imageWSAgent(t, "img-state-node", nil)
 
 	if err := conn.WriteJSON(map[string]any{
@@ -138,6 +139,7 @@ func TestImageStateDispatchedToImageEvents(t *testing.T) {
 // rule. An image report is not session authority; dropping the connection over
 // one would reap the host's live sessions (schema.md invariant #3).
 func TestMalformedImageStateDoesNotDropConnection(t *testing.T) {
+	t.Parallel()
 	conn, rec := imageWSAgent(t, "img-bad-node", nil)
 
 	// A type-correct discriminator with a garbage body: peekType succeeds, the
@@ -165,6 +167,7 @@ func TestMalformedImageStateDoesNotDropConnection(t *testing.T) {
 // report. The two mean opposite things: absent keeps the stored rows, empty
 // flips them off ready.
 func TestRegisterImagesReportedAndAbsent(t *testing.T) {
+	t.Parallel()
 	t.Run("reported", func(t *testing.T) {
 		_, rec := imageWSAgent(t, "img-reg-node", map[string]any{
 			"images": []map[string]any{{"image_id": "steam", "version": "2026.08.07", "state": "ready"}},
@@ -213,6 +216,7 @@ func TestRegisterImagesReportedAndAbsent(t *testing.T) {
 // outside the documented bound drops the WHOLE message (there is nothing safe
 // to store), without dropping the connection or affecting the next message.
 func TestImageStateValidationDropsOversizedIDOrVersion(t *testing.T) {
+	t.Parallel()
 	conn, rec := imageWSAgent(t, "img-oversized-node", nil)
 
 	oversizedID := strings.Repeat("x", maxImageIDLen+1)
@@ -248,6 +252,7 @@ func TestImageStateValidationDropsOversizedIDOrVersion(t *testing.T) {
 // progress_pct and bytes are clamped into their documented range rather than
 // rejecting the whole report.
 func TestImageStateValidationClampsErrorAndProgress(t *testing.T) {
+	t.Parallel()
 	conn, rec := imageWSAgent(t, "img-clamp-node", nil)
 
 	longErr := strings.Repeat("e", maxImageErrLen+50)
@@ -277,6 +282,7 @@ func TestImageStateValidationClampsErrorAndProgress(t *testing.T) {
 // connection over a noisy image_state stream would reap the host's live
 // sessions (schema.md invariant #3).
 func TestImageStateRateLimitDropsExcessNotConnection(t *testing.T) {
+	t.Parallel()
 	conn, rec := imageWSAgent(t, "img-rl-node", nil)
 
 	// Drain continuously so the recorder's small buffered channel never stalls

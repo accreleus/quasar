@@ -80,6 +80,7 @@ func gateOf(t *testing.T, s *store, hostID string) (ReadinessGate, json.RawMessa
 }
 
 func TestHostBodyServesTheReadinessGate(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 
@@ -147,6 +148,7 @@ func TestHostBodyServesTheReadinessGate(t *testing.T) {
 // TestHostListServesTheReadinessGate: the Hosts index badges a blocked host
 // without a per-host fetch, so the list path must fill it too.
 func TestHostListServesTheReadinessGate(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	hostID := seedGateHost(t, pool, "gate-list", gateReport, 5)
@@ -170,6 +172,7 @@ func TestHostListServesTheReadinessGate(t *testing.T) {
 // TestReadinessGateStateUsesTheConfiguredWindow: the served state must be the
 // one admission reaches, so the window is the same value, from the same config.
 func TestReadinessGateStateUsesTheConfiguredWindow(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	hostID := seedGateHost(t, pool, "gate-window", gateReport, 90)
 

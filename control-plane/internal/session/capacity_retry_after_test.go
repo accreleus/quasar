@@ -54,6 +54,7 @@ func newCapacityTestServer(t *testing.T, pool *pgxpool.Pool) (*httptest.Server, 
 // gets 503 capacity_exhausted with a Retry-After header a client can honour,
 // instead of a bare error the client has no timing information for.
 func TestLaunchCapacityExhausted503CarriesRetryAfter(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newCapacityTestServer(t, pool)
 	ctx := context.Background()
@@ -93,6 +94,7 @@ func TestLaunchCapacityExhausted503CarriesRetryAfter(t *testing.T) {
 // #494 is about, and a client should not be told a specific wait for a
 // condition that is not on any teardown timer.
 func TestLaunchNoHostAvailable503OmitsRetryAfter(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newCapacityTestServer(t, pool)
 	ctx := context.Background()

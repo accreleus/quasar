@@ -65,6 +65,7 @@ func lifecycleFixture(t *testing.T) (*Store, *Coordinator, *Handler, *fakeDispat
 // Container swap from a legacy agent ends with ready_to_reveal true, on a new
 // generation that names the committed swap.
 func TestLifecycleContainerSwapEndsRevealed(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -101,6 +102,7 @@ func TestLifecycleContainerSwapEndsRevealed(t *testing.T) {
 
 // An in-place swap never serves the new generation revealed before its app presents.
 func TestLifecycleInPlaceSwapWaitsForPresent(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -128,6 +130,7 @@ func TestLifecycleInPlaceSwapWaitsForPresent(t *testing.T) {
 // Rollback after `app presented` keeps the old generation revealed; a new swap
 // after it gets its own swap_id.
 func TestLifecycleRollbackThenNewSwap(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -177,6 +180,7 @@ func TestLifecycleRollbackThenNewSwap(t *testing.T) {
 // A v1 agent's snapshot is accepted only from the host's current connection with
 // the committed swap_id, and served only while that connection lasts.
 func TestLifecycleSnapshotFence(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -242,6 +246,7 @@ func TestLifecycleSnapshotFence(t *testing.T) {
 // Agent connect and disconnect change `reconnectable` with no row column of their
 // own; each must still be a new revision.
 func TestLifecycleAgentDisconnectIsANewRevision(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -259,6 +264,7 @@ func TestLifecycleAgentDisconnectIsANewRevision(t *testing.T) {
 
 // The reveal deadline opens a generation nobody else opened, as its own revision.
 func TestLifecycleRevealDeadline(t *testing.T) {
+	t.Parallel()
 	store, _, h, _, s := lifecycleFixture(t)
 	sess := runningSession(t, store, s)
 	before := served(t, h, sess.ID)
@@ -274,6 +280,7 @@ func TestLifecycleRevealDeadline(t *testing.T) {
 
 // end_reason: the first writer of `stopping` wins; stop_reason is still served.
 func TestLifecycleEndReasonFirstWriterWins(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -297,6 +304,7 @@ func TestLifecycleEndReasonFirstWriterWins(t *testing.T) {
 // A resolution an agent replays after reconnecting is idempotent: once its swap is
 // resolved it changes nothing.
 func TestLifecycleReplayedSwapResolutionIsIgnored(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -323,6 +331,7 @@ func TestLifecycleReplayedSwapResolutionIsIgnored(t *testing.T) {
 // A session that ends mid-swap ends the swap with it; the ending report still
 // drives state even when it does not carry the swap's stamp.
 func TestLifecycleEndingReportMidSwap(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -354,6 +363,7 @@ func TestLifecycleEndingReportMidSwap(t *testing.T) {
 // The host-loss reaper writes host_lost only on a row it fails; a stopping row
 // it ends keeps its own reason, or other.
 func TestLifecycleHostLostOnlyOnFailedRows(t *testing.T) {
+	t.Parallel()
 	store, _, _, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	live := runningSession(t, store, s)
@@ -372,6 +382,7 @@ func TestLifecycleHostLostOnlyOnFailedRows(t *testing.T) {
 // PATCH /v1/sessions/{id}/display must return the post-bump revision and an
 // envelope byte-identical to a subsequent GET at that same revision.
 func TestDisplayPatchMatchesGetAtSameRevision(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _ := newDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -416,6 +427,7 @@ func TestDisplayPatchMatchesGetAtSameRevision(t *testing.T) {
 // A terminal session's envelope is pure-row: byte-identical before terminal
 // cleanup forgets process-local maps, after cleanup, and after host disconnect.
 func TestTerminalEnvelopePureRowAcrossCleanupAndHostDisconnect(t *testing.T) {
+	t.Parallel()
 	for _, termState := range []State{StateStopped, StateFailed} {
 		t.Run(string(termState), func(t *testing.T) {
 			store, coord, h, _, s := lifecycleFixture(t)
@@ -482,6 +494,7 @@ func TestTerminalEnvelopePureRowAcrossCleanupAndHostDisconnect(t *testing.T) {
 // roll back a new swap, even before dispatchSwap runs or when unstamped; and
 // once dispatchSwap sends a stamped frame, pendingStamped is sticky-true.
 func TestLifecycleSwapFencingReplayBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -578,6 +591,7 @@ func (d *capabilityDropDispatcher) SendWithAck(ctx context.Context, hostID, cmdI
 // legacy agent's unstamped "swap complete" must still commit the swap.
 // Replayed reports carrying a different swap_id are still dropped in that window.
 func TestLifecycleSwapCapabilityLostBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	store, coord, h, baseDisp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -651,6 +665,7 @@ func TestLifecycleSwapCapabilityLostBeforeDispatch(t *testing.T) {
 // reveal_deadline_at starts only when a play session reaches running, never at
 // INSERT or for parked sessions.
 func TestRevealDeadlineStartsOnRunningNotInsert(t *testing.T) {
+	t.Parallel()
 	store, _, _, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 
@@ -704,6 +719,7 @@ func TestRevealDeadlineStartsOnRunningNotInsert(t *testing.T) {
 // When the generation's agent_lifecycle snapshot already revealed the session,
 // passing reveal_deadline_at must not write reveal_reason='deadline' or bump revision.
 func TestRevealDeadlineSkipsAlreadyRevealedSnapshot(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -736,6 +752,7 @@ func TestRevealDeadlineSkipsAlreadyRevealedSnapshot(t *testing.T) {
 
 // BumpRevisions only rewrites non-terminal sessions; terminal envelopes are pure-row.
 func TestBumpRevisionsSkipsTerminalRows(t *testing.T) {
+	t.Parallel()
 	store, coord, _, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 
@@ -785,6 +802,7 @@ func TestBumpRevisionsSkipsTerminalRows(t *testing.T) {
 // A slow write on session A never blocks a read on session B (even on the same
 // host), and a slow host write on host 1 never blocks a read on host 2.
 func TestLifecycleLockPerSessionAndPerHostIsolation(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s1Seed := lifecycleFixture(t)
 	ctx := context.Background()
 
@@ -860,6 +878,7 @@ func TestLifecycleLockPerSessionAndPerHostIsolation(t *testing.T) {
 // Under concurrent writers (display, app_launch_state, host up/down, agent
 // lifecycle) and readers, one revision never serves two different envelopes.
 func TestLifecycleLockRevisionInvariantUnderConcurrency(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -948,6 +967,7 @@ func TestLifecycleLockRevisionInvariantUnderConcurrency(t *testing.T) {
 // Terminal cleanup must serialize against readers caching sessHost under the
 // per-session lock, and terminal reads must never populate sessHost.
 func TestLifecycleSetCachedHostDoesNotLeakAfterTerminalCleanup(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)

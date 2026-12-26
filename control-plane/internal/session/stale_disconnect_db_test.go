@@ -17,6 +17,7 @@ import (
 // old connection's teardown records the disconnect afterwards: that markOffline carries
 // the old registration, so it must not stamp the row (#626, #644).
 func TestAStaleConnectionsDisconnectLeavesTheReconnectedHostPlaceable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	log := testLogger()

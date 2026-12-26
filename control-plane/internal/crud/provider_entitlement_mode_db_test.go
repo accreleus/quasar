@@ -19,6 +19,7 @@ import (
 // state replaces the personal grant with the everyone row (REPLACE semantics,
 // the load-bearing behaviour this endpoint promises in its doc comment).
 func TestSetProviderEntitlementModeAll(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -89,6 +90,7 @@ func TestSetProviderEntitlementModeAll(t *testing.T) {
 // specifically, replacing whatever was there (here: the create-time 'all'
 // row EnsureProviderApp would have written).
 func TestSetProviderEntitlementModeUser(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -149,6 +151,7 @@ func TestSetProviderEntitlementModeUser(t *testing.T) {
 // entitlement rows: present but invisible to everyone until an admin grants
 // access, mirroring POST /v1/apps {"entitle":"none"}.
 func TestSetProviderEntitlementModeNone(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -200,6 +203,7 @@ func TestSetProviderEntitlementModeNone(t *testing.T) {
 // TestSetProviderEntitlementModeUnknownProviderIs404 — no app and no catalog
 // image claims the provider: a clean 404, and nothing stored.
 func TestSetProviderEntitlementModeUnknownProviderIs404(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -246,6 +250,7 @@ func seedProviderCatalogImage(t *testing.T, ctx context.Context, pool *pgxpool.P
 // before the provider app exists the mode is stored (202) for EnsureProviderApp
 // rather than lost to a 404; a second request replaces it, and both are audited.
 func TestSetProviderEntitlementModeStoredBeforeTheAppExists(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newAuditedTestServer(t, pool)
 	ctx := context.Background()
@@ -295,6 +300,7 @@ func TestSetProviderEntitlementModeStoredBeforeTheAppExists(t *testing.T) {
 // exists the route applies immediately (200), and a stored request it
 // supersedes is dropped so it can never be applied later.
 func TestSetProviderEntitlementModeOnAnExistingAppClearsAStoredMode(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -327,6 +333,7 @@ func TestSetProviderEntitlementModeOnAnExistingAppClearsAStoredMode(t *testing.T
 // TestSetProviderEntitlementModeInvalidModeIs400 — an unrecognised mode value
 // must be rejected, not silently coerced.
 func TestSetProviderEntitlementModeInvalidModeIs400(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -359,6 +366,7 @@ func TestSetProviderEntitlementModeInvalidModeIs400(t *testing.T) {
 // CLAUDE.md invariant #6: a non-admin bearer token is refused regardless of
 // what the client believes about its own role.
 func TestSetProviderEntitlementModeRequiresAdmin(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -389,6 +397,7 @@ func TestSetProviderEntitlementModeRequiresAdmin(t *testing.T) {
 // "steam" must still be found when EnsureProviderApp runs for a catalog row
 // saying "Steam": same lock key, same DELETE key, so no fall-back to 'all'.
 func TestStoredModeSurvivesAMixedCaseCatalogProvider(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -452,6 +461,7 @@ func TestStoredModeSurvivesAMixedCaseCatalogProvider(t *testing.T) {
 // That write must consume the stored mode like EnsureProviderApp does; an
 // explicit entitle on POST wins and drops it.
 func TestStoredModeAppliesToAProviderAppMadeByHand(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, stored string
 		write        func(t *testing.T, srv, tok string, pool *pgxpool.Pool) string
@@ -571,6 +581,7 @@ func seedInstalledProviderImage(t *testing.T, ctx context.Context, pool *pgxpool
 // is the provider's (including a duplicate made before the rule) stays
 // editable.
 func TestOneProviderAppPerProvider(t *testing.T) {
+	t.Parallel()
 	const imageID = "one-provider-app"
 	for _, tc := range []struct {
 		name     string
@@ -626,6 +637,7 @@ func TestOneProviderAppPerProvider(t *testing.T) {
 // that fails late must not have used up the restriction EnsureProviderApp
 // would otherwise apply.
 func TestFailedAllowListWriteKeepsTheStoredMode(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
@@ -681,6 +693,7 @@ func countSteamApps(t *testing.T, ctx context.Context, pool *pgxpool.Pool) int {
 // to everyone, so it is 409 provider_enabled; with discovery off, or another
 // app still claiming the provider, the clear goes through.
 func TestClearingTheProviderAppWhileDiscoveryIsOn(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		discovery  bool
@@ -725,6 +738,7 @@ func TestClearingTheProviderAppWhileDiscoveryIsOn(t *testing.T) {
 // the lock must not depend on it, or "Steam" and "steam" would not exclude
 // each other.
 func TestLockProviderAppNormalizesTheProvider(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
@@ -755,6 +769,7 @@ func TestLockProviderAppNormalizesTheProvider(t *testing.T) {
 // then see the app as the provider's only app (409), not read the old empty
 // provider, skip the guard and clear it after A commits.
 func TestClearRacingADesignationIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -821,6 +836,7 @@ func TestClearRacingADesignationIsRefused(t *testing.T) {
 // TestRefusedPatchLeavesTheAllowList — the allow-list commits with the rest of
 // the patch, so a clear refused with 409 must not have widened the app's menu.
 func TestRefusedPatchLeavesTheAllowList(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -852,6 +868,7 @@ func TestRefusedPatchLeavesTheAllowList(t *testing.T) {
 // scan granted from GET /v1/apps, GET /v1/apps/{id} and favourites; restoring
 // access brings them back with nothing re-granted on the tile.
 func TestRestrictingTheProviderWithdrawsItsTiles(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -934,6 +951,7 @@ func TestRestrictingTheProviderWithdrawsItsTiles(t *testing.T) {
 // clear; with discovery off, or another app still claiming the provider, the
 // delete goes through.
 func TestDeletingTheOnlyProviderAppWhileDiscoveryIsOn(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		discovery  bool

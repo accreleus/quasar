@@ -35,6 +35,7 @@ func asStrings(t *testing.T, v any) []string {
 }
 
 func TestAppLaunchableProfilesWriteRoundTrip(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -98,6 +99,7 @@ func TestAppLaunchableProfilesWriteRoundTrip(t *testing.T) {
 }
 
 func TestAppLaunchableProfilesValidation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -162,6 +164,7 @@ func TestAppLaunchableProfilesValidation(t *testing.T) {
 // one when an app is switched to `force`, so nothing can silently reactivate the
 // day the operator switches back to `prefer`.
 func TestAppLaunchableProfilesForceMirror(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -223,6 +226,7 @@ func TestAppLaunchableProfilesForceMirror(t *testing.T) {
 // field cannot be written through a non-admin bearer on the routes it DOES use —
 // the gate is the middleware, and the 403 precedes any resource lookup.
 func TestAppLaunchableProfilesAdminGated(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
