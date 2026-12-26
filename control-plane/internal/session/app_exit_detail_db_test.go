@@ -13,6 +13,7 @@ import (
 // died with the `--rm` container. The agent's classification AND its captured
 // log tail must both reach the session row on the ordinary failed callback.
 func TestAgentStateStoresTheAppExitFailureDetail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -59,6 +60,7 @@ func TestAgentStateStoresTheAppExitFailureDetail(t *testing.T) {
 // A reader must never see the terminal row without its failure_code (#1761): the
 // code commits in the same transaction as the `failed` transition.
 func TestFailedTransitionCarriesFailureCode(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -83,6 +85,7 @@ func TestFailedTransitionCarriesFailureCode(t *testing.T) {
 // leaves both columns NULL rather than acquiring an empty-string code that the
 // UI would render as an unknown failure kind.
 func TestAgentStateLeavesFailureDetailNullWhenNotReported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -111,6 +114,7 @@ func TestAgentStateLeavesFailureDetailNullWhenNotReported(t *testing.T) {
 // predicate — the shape used by the live-session updaters — would match nothing
 // and silently discard every log tail.
 func TestSetFailureDetailWritesToAnAlreadyFailedRow(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -159,6 +163,7 @@ func TestSetFailureDetailWritesToAnAlreadyFailedRow(t *testing.T) {
 // lines of app log to a cleanly stopped session, which renders in the admin UI
 // as an app crash the operator did not cause.
 func TestAppExitDetailIsNotAttachedWhenAStopRaceCoercesToStopped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

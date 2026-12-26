@@ -11,6 +11,7 @@ import (
 )
 
 func TestParseHomeLayout(t *testing.T) {
+	t.Parallel()
 	ok := map[string]string{
 		"builtin order":       `{"sections":[{"id":"highlights","kind":"highlights","title":"Highlights","enabled":true},{"id":"fav","kind":"favourites","title":"Mine","enabled":false,"params":{}}]}`,
 		"empty list":          `{"sections":[]}`,
@@ -72,6 +73,7 @@ func homeReq(t *testing.T, method, url, body, bearer string) (int, homeLayout) {
 // TestHomeLayoutLayers: built-in, then the admin default for a fresh user, then
 // the user's override, and clearing each falls back one layer.
 func TestHomeLayoutLayers(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newAuditedTestServer(t, pool)
 	ctx := context.Background()

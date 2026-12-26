@@ -23,6 +23,7 @@ func preferring(s seedIDs, pref []string) CreateParams {
 // and the session gets av1. Once GPU 0 is full the launch lands on GPU 1 and
 // resolves h265 there (#303).
 func TestAutoPrefersTheAV1GPUWhileItHasASlot(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -79,6 +80,7 @@ func TestAutoPrefersTheAV1GPUWhileItHasASlot(t *testing.T) {
 // TestAutoWithNoProbeIsSpread: without a device probe only h264 survives the
 // client clamps, so there is no preference and spread decides.
 func TestAutoWithNoProbeIsSpread(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -108,6 +110,7 @@ func TestAutoWithNoProbeIsSpread(t *testing.T) {
 // TestCodecPreferenceNeverExcludes: the preference is a sort key. A launch
 // whose preferred GPU is unavailable, or that no GPU matches at all, still lands.
 func TestCodecPreferenceNeverExcludes(t *testing.T) {
+	t.Parallel()
 	t.Run("the preferred GPU is readiness-blocked", func(t *testing.T) {
 		pool := testDB(t)
 		store := NewStore(pool)
@@ -160,6 +163,7 @@ func TestCodecPreferenceNeverExcludes(t *testing.T) {
 
 // TestEmptyCodecPreferenceIsSpread: nil and empty both leave the order to spread.
 func TestEmptyCodecPreferenceIsSpread(t *testing.T) {
+	t.Parallel()
 	for _, pref := range [][]string{nil, {}} {
 		pool := testDB(t)
 		store := NewStore(pool)
@@ -178,6 +182,7 @@ func TestEmptyCodecPreferenceIsSpread(t *testing.T) {
 // TestLocalityBeatsCodecPreference: a home on another host is a different
 // install, so the locality key ranks ahead of the preference.
 func TestLocalityBeatsCodecPreference(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)

@@ -31,6 +31,7 @@ const restoreSuspended = `UPDATE apps SET enabled = true, library_discovery_susp
 // explicitly through the admin API, and turning discovery back on must NOT
 // resurrect it.
 func TestOperatorDisableClearsSuspensionMarker(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -92,6 +93,7 @@ func TestOperatorDisableClearsSuspensionMarker(t *testing.T) {
 // clearing the marker in the same statement would fail with a constraint
 // violation rather than a 200.
 func TestAdminEnableOfASuspendedAppSucceeds(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -135,6 +137,7 @@ func TestAdminEnableOfASuspendedAppSucceeds(t *testing.T) {
 // TestSuspendedImpliesDisabledCheck — the durable guard behind both of the
 // above: the database itself refuses an enabled+suspended row.
 func TestSuspendedImpliesDisabledCheck(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	if _, err := pool.Exec(context.Background(), `
 		INSERT INTO apps (name, enabled, library_discovery_suspended)
@@ -150,6 +153,7 @@ func TestSuspendedImpliesDisabledCheck(t *testing.T) {
 // the guard this create answered 201 with `enabled: true` for a row the
 // reconciler disabled seconds later, after which every read was a bare 404.
 func TestCreateProviderAppWhileDiscoveryOffIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)
@@ -184,6 +188,7 @@ func TestCreateProviderAppWhileDiscoveryOffIsRefused(t *testing.T) {
 // the refusal is keyed on the SETTING, and turning it on restores the ordinary
 // create. Without this, "refuse provider apps" would pass just as well.
 func TestCreateProviderAppWhileDiscoveryOnSucceeds(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)
@@ -203,6 +208,7 @@ func TestCreateProviderAppWhileDiscoveryOnSucceeds(t *testing.T) {
 // same trap: an ordinary enabled app promoted to a provider is suspended by the
 // next reconcile pass exactly as a freshly created one would be.
 func TestSettingLibraryProviderWhileDiscoveryOffIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)
@@ -228,6 +234,7 @@ func TestSettingLibraryProviderWhileDiscoveryOffIsRefused(t *testing.T) {
 // succeed and then be undone by the next reconcile trigger (a settings write, a
 // catalog sync, or a restart), which is the same disappearance one step removed.
 func TestEnablingASuspendedProviderAppWhileDiscoveryOffIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)
@@ -264,6 +271,7 @@ func TestEnablingASuspendedProviderAppWhileDiscoveryOffIsRefused(t *testing.T) {
 // reads, rather than leaving the operator to infer it from a log line they have
 // no reason to look for.
 func TestAdminReadsSurfaceLibraryDiscoverySuspended(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)
@@ -314,6 +322,7 @@ func TestAdminReadsSurfaceLibraryDiscoverySuspended(t *testing.T) {
 // TestNonProviderAppReadsSuspendedFalse pins the additive field's default so the
 // flag cannot start meaning something for ordinary apps.
 func TestNonProviderAppReadsSuspendedFalse(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)

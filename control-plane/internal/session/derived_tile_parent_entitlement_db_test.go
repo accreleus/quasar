@@ -14,6 +14,7 @@ import (
 // ScheduleAndCreate (the FOR SHARE boundary), which a caller can reach without
 // the pre-check, and on GET /v1/me/profiles (AppProfileRestrictionByID).
 func TestDerivedTileLaunchNeedsTheParentsEntitlement(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)

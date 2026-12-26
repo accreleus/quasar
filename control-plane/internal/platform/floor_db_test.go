@@ -28,6 +28,7 @@ func notEligibleReason(t *testing.T, body []byte) string {
 }
 
 func TestReleaseViewServesBelowFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -75,6 +76,7 @@ func TestReleaseViewServesBelowFloor(t *testing.T) {
 }
 
 func TestRevertOfAHostBelowTheFloorIsRefused(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	seedSucceeded(t, h, KindApply, digestNew, digestOld, &h.release.ID)
 	mustExec(t, h.pool, `UPDATE hosts SET agent_version = $1 WHERE id = $2::uuid`, belowFloorVersion, h.hostID)
@@ -91,6 +93,7 @@ func TestRevertOfAHostBelowTheFloorIsRefused(t *testing.T) {
 // The digest the revert would restore belongs to a release this instance knows whose
 // version is below the floor.
 func TestRevertOntoAReleaseBelowTheFloorIsRefused(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	schema := buildinfo.Get().SchemaVersion
 	old := Release{
@@ -118,6 +121,7 @@ func TestRevertOntoAReleaseBelowTheFloorIsRefused(t *testing.T) {
 
 // A developer apply whose images are a known release below the floor is refused.
 func TestDeveloperApplyOfAReleaseBelowTheFloorIsRefused(t *testing.T) {
+	t.Parallel()
 	h := newDevHarness(t)
 	h.images.commit = commitC
 	seedRelease(t, h.store, commitC, buildinfo.Get().SchemaVersion, withVersion(belowFloorVersion),

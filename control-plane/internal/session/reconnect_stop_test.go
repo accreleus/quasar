@@ -13,6 +13,7 @@ import (
 )
 
 func TestReconnectStopBeforeFirstEmptyHeartbeatStopsCleanly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 1)
@@ -105,6 +106,7 @@ func TestReconnectStopBeforeFirstEmptyHeartbeatStopsCleanly(t *testing.T) {
 // prove it was a workload the replacement agent lost, so reconnect/disconnect
 // reaping remains responsible for this case.
 func TestEmptyHeartbeatDoesNotTerminalizePreRunningStop(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 4)
@@ -128,6 +130,7 @@ func TestEmptyHeartbeatDoesNotTerminalizePreRunningStop(t *testing.T) {
 }
 
 func TestStoppingManagedHomeBlocksLaunchUntilTerminal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 4)
@@ -153,6 +156,7 @@ func TestStoppingManagedHomeBlocksLaunchUntilTerminal(t *testing.T) {
 }
 
 func TestStoppingManagedHomeBlocksSwapUntilTerminal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 4)
@@ -182,6 +186,7 @@ func TestStoppingManagedHomeBlocksSwapUntilTerminal(t *testing.T) {
 }
 
 func TestHeartbeatMissingRespectsHostAndReportsFailureOnce(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 4)
@@ -220,6 +225,7 @@ func TestHeartbeatMissingRespectsHostAndReportsFailureOnce(t *testing.T) {
 }
 
 func TestHeartbeatMissingPreservesConcurrentTerminalEvidence(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 4)
@@ -255,6 +261,7 @@ func TestHeartbeatMissingPreservesConcurrentTerminalEvidence(t *testing.T) {
 }
 
 func TestStoppingManagedHomeProtectsDerivedFamily(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	seeded := seed(t, pool, 8)

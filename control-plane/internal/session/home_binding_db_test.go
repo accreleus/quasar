@@ -11,6 +11,7 @@ import (
 )
 
 func TestManagedHomeDispatchBindingMaterializesOnlyFirstVerifiedRunning(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -46,6 +47,7 @@ func TestManagedHomeDispatchBindingMaterializesOnlyFirstVerifiedRunning(t *testi
 }
 
 func TestCapableHomeDispatchHoldSurvivesTerminalUntilQualifiedCleanup(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -87,6 +89,7 @@ func TestCapableHomeDispatchHoldSurvivesTerminalUntilQualifiedCleanup(t *testing
 }
 
 func TestQualifiedHomeCleanupRequiresOwnerAndSurvivesSessionDeletion(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	otherHost, _ := seedSecondHost(t, pool, 16384, 2)
@@ -131,6 +134,7 @@ func TestQualifiedHomeCleanupRequiresOwnerAndSurvivesSessionDeletion(t *testing.
 }
 
 func TestManagedHomeBindingRejectsChangedPayloadAndUnboundRunning(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -176,6 +180,7 @@ func TestManagedHomeBindingRejectsChangedPayloadAndUnboundRunning(t *testing.T) 
 }
 
 func TestManagedHomeDispatchRejectsPolicyToggleAfterResolvedMount(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -205,6 +210,7 @@ func TestManagedHomeDispatchRejectsPolicyToggleAfterResolvedMount(t *testing.T) 
 }
 
 func TestManagedHomeDigestCanonicalObject(t *testing.T) {
+	t.Parallel()
 	digest, mount, err := managedHomeDigest("local", "/a<\u2028", "/home/quasar")
 	must(t, err)
 	canonical := []byte("{\"mode\":\"rw\",\"provider\":\"local\",\"ref\":\"/a<\u2028\",\"target\":\"/home/quasar\"}")
@@ -215,6 +221,7 @@ func TestManagedHomeDigestCanonicalObject(t *testing.T) {
 }
 
 func TestManagedHomeBindingUsesEffectivePresetTarget(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)

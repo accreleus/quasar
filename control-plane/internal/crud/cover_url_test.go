@@ -23,6 +23,7 @@ import (
 // must not change the stored value — even when bundled with other, otherwise
 // valid, field changes in the same request.
 func TestUpdateAppCoverURLRefusedOnceArtworkExists(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -86,6 +87,7 @@ func TestUpdateAppCoverURLRefusedOnceArtworkExists(t *testing.T) {
 // fix must NOT regress: an app with no app_artwork record still honours a
 // direct cover_url write.
 func TestUpdateAppCoverURLAllowedWithoutArtwork(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -126,6 +128,7 @@ func TestUpdateAppCoverURLAllowedWithoutArtwork(t *testing.T) {
 // guard: it must keep working exactly as before, both to set AND to clear
 // cover_url, regardless of any prior direct write.
 func TestArtworkServiceCoverURLWriteUnaffectedByGuard(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -189,6 +192,7 @@ func TestArtworkServiceCoverURLWriteUnaffectedByGuard(t *testing.T) {
 // an <img src> for every user browsing the library (UI-P7's "never hotlink"
 // goal — control-api.md §"The app write shape and cover_url").
 func TestDirectCoverURLSchemeValidation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()

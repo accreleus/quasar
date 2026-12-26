@@ -294,29 +294,6 @@ func (s *Store) CertForRung(ctx context.Context, hostID string, gpuIndex int, id
 	return &cert, nil
 }
 
-// GPUDriverIdentity is the driver identity a host's GPU reports RIGHT NOW, which the
-// launch path matches certification rows against. Empty means unknown (no such GPU row,
-// or an agent that reports none), and unknown filters nothing.
-func (s *Store) GPUDriverIdentity(ctx context.Context, hostID string, gpuIndex int) (string, error) {
-	if !isValidUUID(hostID) {
-		return "", nil
-	}
-	var identity *string
-	err := s.pool.QueryRow(ctx,
-		`SELECT driver_identity FROM gpus WHERE host_id = $1::uuid AND index = $2`,
-		hostID, gpuIndex).Scan(&identity)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("gpu driver identity: %w", err)
-	}
-	if identity == nil {
-		return "", nil
-	}
-	return *identity, nil
-}
-
 // CertsForRungs returns every fresh cert row this host+GPU holds for any of
 // rungIDs — the batch form of CertForRung, used by the launch path.
 //

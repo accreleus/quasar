@@ -106,6 +106,7 @@ func errCode(t *testing.T, body []byte) (code, message string) {
 }
 
 func TestReadinessOverridePutAndDelete(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, adminID, _ := overrideServer(t, pool)
 	hostID := blockedHost(t, pool)
@@ -180,6 +181,7 @@ func TestReadinessOverridePutAndDelete(t *testing.T) {
 }
 
 func TestReadinessOverrideRefusals(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	hostID := blockedHost(t, pool)
@@ -243,6 +245,7 @@ func TestReadinessOverrideRefusals(t *testing.T) {
 // TestReadinessOverrideIsAdminOnlyBeforeAnyLookup: authorization is decided at
 // route registration, so a non-admin learns nothing about hosts or checks.
 func TestReadinessOverrideIsAdminOnlyBeforeAnyLookup(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, _, _, userTok := overrideServer(t, pool)
 	hostID := blockedHost(t, pool)

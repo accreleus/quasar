@@ -37,6 +37,7 @@ var reapPaths = []struct {
 // On every reap path a `stopping` row ends as its stop would, never host_lost;
 // a session nobody stopped is still host_lost.
 func TestReapNeverReportsAStoppingSessionAsHostLost(t *testing.T) {
+	t.Parallel()
 	for _, path := range reapPaths {
 		t.Run(path.name, func(t *testing.T) {
 			pool := testDB(t)
@@ -101,6 +102,7 @@ func TestReapNeverReportsAStoppingSessionAsHostLost(t *testing.T) {
 // One row Go cannot decode (created_at = infinity) must not keep its siblings,
 // and their reservations, from being reaped.
 func TestUnreadableRowDoesNotBlockTheReap(t *testing.T) {
+	t.Parallel()
 	for _, path := range reapPaths {
 		t.Run(path.name, func(t *testing.T) {
 			pool := testDB(t)
@@ -136,6 +138,7 @@ func TestUnreadableRowDoesNotBlockTheReap(t *testing.T) {
 // runs, and a DELETE may have committed `stopping` without its stop grace yet.
 // Whichever of the two gets the row, the stop is not a failure.
 func TestStopRacingADisconnectIsNeverAFailure(t *testing.T) {
+	t.Parallel()
 	for _, order := range []string{"reap first", "waiter first"} {
 		t.Run(order, func(t *testing.T) {
 			pool := testDB(t)

@@ -8,7 +8,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRef } from "react";
-import { Hud, RELEASE_HINT_MS, type HudHandle } from "./Hud";
+import { Hud, RELEASE_HINT_MS, StatsPaneBoundary, type HudHandle } from "./Hud";
 import { EMPTY_SNAPSHOT, type TelemetrySnapshot } from "../../../webrtc/telemetry";
 import { AuthContext, type AuthContextValue } from "../../../auth/context";
 import {
@@ -307,7 +307,7 @@ describe("Hud capture", () => {
     expect(btn().getAttribute("title")).toBe("Release input (Ctrl Alt ⇧ Z)");
   });
 
-  it("flips the pane CTA, the Esc row and the input-locked cell", () => {
+  it("flips the pane CTA, the Esc row and the input-locked cell", async () => {
     const { push, rerender, register } = renderHud();
     fireEvent.click(tabBtn(/^Controller and input$/));
     expect(document.querySelector(".capture-cta")?.textContent).toBe("Capture input");
@@ -326,7 +326,7 @@ describe("Hud capture", () => {
     expect(screen.getByText("Releases capture")).toBeTruthy();
 
     fireEvent.click(tabBtn(/^Performance stats$/));
-    fireEvent.click(screen.getByRole("tab", { name: "Detailed" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Detailed" }));
     act(() =>
       push({
         ...EMPTY_SNAPSHOT,
@@ -467,10 +467,10 @@ describe("Hud keyboard", () => {
     expect(screen.queryByTestId("games-pane")).toBeNull();
   });
 
-  it("jumps to Performance stats on Shift+S", () => {
+  it("jumps to Performance stats on Shift+S", async () => {
     renderHud();
     fireEvent.keyDown(document, { key: "S", code: "KeyS", shiftKey: true });
-    expect(screen.getByText("Performance stats")).toBeTruthy();
+    expect(await screen.findByText("Performance stats")).toBeTruthy();
   });
 
   // Shift+S is an ordinary in-game binding; opening a menu on it mid-play would
@@ -657,5 +657,50 @@ describe("Hud release hint (#647)", () => {
   it("shows nothing when no hint is given (the setting is off)", () => {
     renderHud({ releaseHint: null, inputCaptured: true });
     expect(document.querySelector(".hud-hint")).toBeNull();
+  });
+});
+
+describe("Hud lazy StatsPane containment", () => {
+  it("contains a StatsPane failure inside the pane without unmounting siblings", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    function Boom(): never {
+      throw new Error("chunk load failed");
+    }
+    try {
+      render(
+        <div>
+          <span data-testid="live-bar">HUD bar alive</span>
+          <StatsPaneBoundary>
+            <Boom />
+          </StatsPaneBoundary>
+        </div>,
+      );
+      expect(screen.getByTestId("live-bar")).toBeTruthy();
+      expect(screen.getByRole("status").textContent).toMatch(/reload the page/i);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("does not schedule an idle StatsPane preload in preview mode", () => {
+    const ric = vi.fn<typeof window.requestIdleCallback>(() => 1);
+    const cic = vi.fn<typeof window.cancelIdleCallback>();
+    const prevRic = window.requestIdleCallback;
+    const prevCic = window.cancelIdleCallback;
+    window.requestIdleCallback = ric;
+    window.cancelIdleCallback = cic;
+    try {
+      const { unmount } = renderHud({ preview: true, appPresented: true });
+      expect(ric).not.toHaveBeenCalled();
+      unmount();
+
+      const live = renderHud({ preview: false, appPresented: true });
+      expect(ric).toHaveBeenCalledTimes(1);
+      live.unmount();
+      expect(cic).toHaveBeenCalledWith(1);
+    } finally {
+      window.requestIdleCallback = prevRic;
+      window.cancelIdleCallback = prevCic;
+    }
   });
 });

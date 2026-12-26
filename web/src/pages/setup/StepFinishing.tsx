@@ -28,7 +28,7 @@ import { useAuth } from "../../auth/context";
 import { ARTWORK_API_KEY_SECRET, type InstanceSettings, type SecretsResponse } from "../../api/types";
 import { Button } from "../../components/Button";
 import { SecretField } from "../../components/SecretField";
-import { Switch } from "../../components/TextField";
+import { Switch } from "../../components/Switch";
 import { reportBestEffortFailure } from "../../lib/reportBestEffortFailure";
 import { useResource } from "../../lib/resource/react";
 

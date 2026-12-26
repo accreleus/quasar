@@ -13,6 +13,7 @@ import (
 // carries no managed home and no preset of its own, and takes both from its
 // parent.
 func TestAdminAppEffectiveManagedHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	tok := adminToken(t, pool, authSvc)

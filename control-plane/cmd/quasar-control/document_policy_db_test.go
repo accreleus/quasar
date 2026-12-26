@@ -52,3 +52,56 @@ func TestDocumentPolicyNamesNoHost(t *testing.T) {
 		}
 	}
 }
+
+// QUASAR_COMPRESSION=false must wire through RegisterRoutes to SPAHandler so
+// precompressed .br/.gz siblings are disabled alongside live gzip middleware.
+func TestCompressionConfigDisablesPrecompressedSPA(t *testing.T) {
+	t.Setenv("QUASAR_JOBS", "0")
+	pool := jobsTestDB(t)
+	cfg := jobsTestConfig(t)
+	cfg.WebRoot, cfg.PlayDocument, cfg.Compression = t.TempDir(), true, false
+
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(cfg.WebRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("index.html", "<!doctype html>")
+	mustWrite("play.html", "<!doctype html>")
+	mustWrite("assets/app-123.js", "console.log('raw')")
+	mustWrite("assets/app-123.js.br", "fake-br")
+	mustWrite("assets/app-123.js.gz", "fake-gz")
+	mustWrite("play/assets/app.wasm", "raw-wasm")
+	mustWrite("play/assets/app.wasm.br", "fake-wasm-br")
+
+	svc, err := NewServices(cfg, pool, discardSlogLogger(), nil)
+	if err != nil {
+		t.Fatalf("NewServices: %v", err)
+	}
+	defer svc.Stop()
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	for _, tc := range []struct{ path, want string }{
+		{"/assets/app-123.js", "console.log('raw')"},
+		{"/play/assets/app.wasm", "raw-wasm"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Header.Set("Accept-Encoding", "br, gzip")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("%s: got %d %q, want 200 %q", tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+		if enc := rec.Header().Get("Content-Encoding"); enc != "" {
+			t.Errorf("%s: Content-Encoding = %q, want empty", tc.path, enc)
+		}
+		if vary := rec.Header().Get("Vary"); vary != "" {
+			t.Errorf("%s: Vary = %q, want empty", tc.path, vary)
+		}
+	}
+}

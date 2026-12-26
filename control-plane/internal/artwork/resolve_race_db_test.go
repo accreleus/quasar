@@ -17,6 +17,7 @@ import (
 // (Search → Art): an admin Upload landing inside provider.Art must stand, and
 // the resolve's result must be discarded without changing anything.
 func TestFirstTimeResolveLosesToAConcurrentAdminWrite(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results: map[string][]Candidate{"Portal 2": {{Ref: "1234", Name: "Portal 2"}}},
@@ -90,6 +91,7 @@ func TestFirstTimeResolveLosesToAConcurrentAdminWrite(t *testing.T) {
 // (ArtByExternalRef — Search is never called for a steam-tagged app), whose save
 // is the same first-time path and must hold the same promise.
 func TestResolveByExternalRefLosesToAConcurrentAdminWrite(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)

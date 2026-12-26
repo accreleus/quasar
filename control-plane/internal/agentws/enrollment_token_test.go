@@ -39,6 +39,7 @@ func storeWithMintedTokens(pool *pgxpool.Pool, connected func(string) bool) *age
 // A minted token enrolls a host, and is single-use: the replay that would let a second
 // machine (or an attacker who saw the token) claim a host must fail.
 func TestMintedEnrollmentTokenIsSingleUse(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	admin := seedAdmin(t, pool)
 	ctx := context.Background()
@@ -66,6 +67,7 @@ func TestMintedEnrollmentTokenIsSingleUse(t *testing.T) {
 // Expired, revoked, and bound-to-another-node tokens are all refused, and all with the
 // same error — a caller probing /agent/ws must not learn which.
 func TestMintedEnrollmentTokenRefusals(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	admin := seedAdmin(t, pool)
 	ctx := context.Background()
@@ -108,6 +110,7 @@ func TestMintedEnrollmentTokenRefusals(t *testing.T) {
 // The static ENROLLMENT_TOKEN is retired: a value that was never minted enrolls
 // nothing, whatever the control plane's environment still holds.
 func TestAStaticEnrollmentTokenNoLongerEnrolls(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := storeWithMintedTokens(pool, func(string) bool { return false })
@@ -122,6 +125,7 @@ func TestAStaticEnrollmentTokenNoLongerEnrolls(t *testing.T) {
 // would keep placing work on the row the caller now authenticates as. Refuse it while the
 // agent is connected; allow it once that host is genuinely gone.
 func TestEnrollmentCannotTakeOverAConnectedHost(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 
@@ -178,6 +182,7 @@ func usedCount(t *testing.T, pool *pgxpool.Pool, id string) int {
 // credential does: a bad token gets the same plain refusal whether the node_name is live,
 // dead, or unknown. Otherwise the distinct ErrHostAgentConnected is an existence oracle.
 func TestBadCredentialNeverRevealsALiveHost(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	connected := false
@@ -200,6 +205,7 @@ func TestBadCredentialNeverRevealsALiveHost(t *testing.T) {
 // first — so the refusal has to give the use back, or an operator's single-use token is
 // destroyed by an attempt that was refused for a reason they can fix.
 func TestRefusedTakeoverDoesNotBurnAMintedToken(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	admin := seedAdmin(t, pool)
 	ctx := context.Background()
@@ -239,6 +245,7 @@ func TestRefusedTakeoverDoesNotBurnAMintedToken(t *testing.T) {
 // The registry only sees connections on THIS process, so a host connected to a sibling
 // replica is live in the database and invisible in memory. It must still refuse a takeover.
 func TestEnrollmentRefusesAHostOnlyTheDatabaseCallsLive(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := storeWithMintedTokens(pool, func(string) bool { return false }) // nothing local
@@ -264,6 +271,7 @@ func TestEnrollmentRefusesAHostOnlyTheDatabaseCallsLive(t *testing.T) {
 // #487: an unbound token enrolls new node names only. Re-enrolling an existing (offline)
 // host takes a token bound to its name, or any holder of a shared token could become it.
 func TestUnboundTokenCannotBecomeAnExistingHost(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	admin := seedAdmin(t, pool)
 	ctx := context.Background()
@@ -311,6 +319,7 @@ func TestUnboundTokenCannotBecomeAnExistingHost(t *testing.T) {
 // A database outage during redemption is not "your token is bad". Reporting it as
 // auth_failed sends the operator to rotate a credential that was fine.
 func TestRedemptionOutageIsNotAnAuthFailure(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	outage := errors.New("server closed the connection unexpectedly")
@@ -332,6 +341,7 @@ func TestRedemptionOutageIsNotAnAuthFailure(t *testing.T) {
 // A store built without a redeemer must refuse every token rather than panic on
 // the pre-auth path.
 func TestEnrollmentWithoutMintedTokenSupport(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := &agentStore{pool: pool}
@@ -346,6 +356,7 @@ func TestEnrollmentWithoutMintedTokenSupport(t *testing.T) {
 // A combined machine's own agent enrolls with its local token (control-api.md
 // amendment 14 §"Enrollment").
 func TestLocalEnrollmentTokenEnrollsItsOwnNodeOnly(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := storeWithMintedTokens(pool, func(string) bool { return false })

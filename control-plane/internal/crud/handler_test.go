@@ -7,54 +7,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/auth"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-
-	// Truncate all tables (order matters for FK dependencies). user_app_favourites
-	// (UI-P1) references both users and apps, so it must go before either.
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM sessions;
-		DELETE FROM user_app_favourites;
-		DELETE FROM gpus;
-		DELETE FROM hosts;
-		DELETE FROM apps;
-		DELETE FROM runtime_presets;
-		DELETE FROM pending_provider_entitlement_modes;
-		DELETE FROM auth_tokens;
-		DELETE FROM users;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 func newTestServer(t *testing.T, pool *pgxpool.Pool, evidence ...func(string, string) (bool, bool, bool)) (*httptest.Server, *auth.Service) {
@@ -162,6 +126,7 @@ func getRawReq(t *testing.T, url, bearer string) (*http.Response, []byte) {
 }
 
 func TestAppsCRUD(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 
@@ -295,6 +260,7 @@ func TestAppsCRUD(t *testing.T) {
 }
 
 func TestAppsCRUDPermissions(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 
@@ -327,6 +293,7 @@ const uuidZero = "00000000-0000-0000-0000-000000000000"
 // endpoint returns 403 for a valid non-admin token and succeeds for an admin
 // token. Enforcement is the server-side RequireAdmin middleware, not the client.
 func TestAdminEndpointsEnforceRole(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -393,6 +360,7 @@ func TestAdminEndpointsEnforceRole(t *testing.T) {
 }
 
 func TestHostsCRUD(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 
@@ -534,6 +502,7 @@ func TestHostsCRUD(t *testing.T) {
 // took plain int32s, so an omitted `default_encode_slots` decoded to 0 and the app was
 // admitted onto a GPU with no free encode slots — admission control silently bypassed.
 func TestCreateAppResourceDefaults(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -610,6 +579,7 @@ func TestCreateAppResourceDefaults(t *testing.T) {
 // so a future "fix" cannot resolve the drift by deleting the fields
 // everywhere and quietly breaking the admin app-catalogue UI.
 func TestPublicAppReadOmitsResourceDefaults(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 
@@ -709,6 +679,7 @@ func TestPublicAppReadOmitsResourceDefaults(t *testing.T) {
 // page — a strict client that treats "" as "keep paging" re-requests the
 // same page forever.
 func TestNextCursorIsNullOnLastPage(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()

@@ -23,6 +23,7 @@ import (
 // to have its telemetry deleted on the spot, which meant `make session-verdict`
 // on a session that had just failed returned nothing. It must now survive.
 func TestTerminalTransitionKeepsTelemetryForThePostMortem(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -72,6 +73,7 @@ func TestTerminalTransitionKeepsTelemetryForThePostMortem(t *testing.T) {
 // rule it enforces is narrow and durable: NOTHING in internal/session deletes
 // telemetry. The janitor in internal/telemetry is the only deleter.
 func TestIngestPathsDoNotPrune(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatalf("glob: %v", err)
@@ -104,6 +106,7 @@ func TestIngestPathsDoNotPrune(t *testing.T) {
 // telemetry sweep uses. They are in different packages by design, so this is the
 // only thing holding them in step.
 func TestTerminalStatesMatchSessionPackage(t *testing.T) {
+	t.Parallel()
 	all := []State{StatePending, StateAssigned, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed}
 	var terminal []string
 	for _, s := range all {

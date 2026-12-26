@@ -3,43 +3,18 @@ package console
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
-// testPool is this package's DB-test bootstrap (mirrors agentws/store_test.go
-// and internal/session/lifecycle_test.go): skipped without TEST_DATABASE_URL.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `DELETE FROM console_capabilities; DELETE FROM console_config;
-		DELETE FROM hosts WHERE node_name LIKE 'console-test-%';
-		DELETE FROM users WHERE email LIKE 'console-test-%';
-		DELETE FROM apps WHERE name LIKE 'console-test-%'`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 func seedTestHost(t *testing.T, pool *pgxpool.Pool, name string) string {

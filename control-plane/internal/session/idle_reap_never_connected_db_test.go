@@ -11,6 +11,7 @@ import (
 // #1795: pins what the agent's two idle-reap report orders (node-agent/src/session/runner.rs)
 // are stored as. semantics: control-api.md §Session lifecycle fields
 func TestIdleReapReportsAreStoredFailedWithTheCodeOrStopped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

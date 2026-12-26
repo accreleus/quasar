@@ -9,7 +9,7 @@
 // guard and revert-to-last-acked all still live in useDisplayPatch.
 
 import { Chip } from "../../../../components/Chip";
-import { Switch } from "../../../../components/TextField";
+import { Switch } from "../../../../components/Switch";
 import { RenderResolutionControl, renderResolutionNote } from "../../RenderResolutionControl";
 import {
   StreamResolutionControl,

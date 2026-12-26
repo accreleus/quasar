@@ -29,6 +29,7 @@ func bp(v bool) *bool { return &v }
 // coordinator-level concern (see TestDisplayRenderIndependentOfExternal),
 // validateDisplayUpdate itself never sees it.
 func TestValidateDisplayUpdateStream(t *testing.T) {
+	t.Parallel()
 	sess := Session{Width: 1920, Height: 1080}
 
 	cases := []struct {
@@ -94,6 +95,7 @@ func TestValidateDisplayUpdateStream(t *testing.T) {
 // TestValidateDisplayUpdateStreamNamesTheRungs: the 400 has to be actionable —
 // a client that guessed wrong must be told what the legal values are.
 func TestValidateDisplayUpdateStreamNamesTheRungs(t *testing.T) {
+	t.Parallel()
 	sess := Session{Width: 1920, Height: 1080}
 	err := validateDisplayUpdate(DisplayUpdate{StreamWidth: i32(1366), StreamHeight: i32(768)}, sess)
 	if err == nil {
@@ -111,6 +113,7 @@ func TestValidateDisplayUpdateStreamNamesTheRungs(t *testing.T) {
 // sample means "back at launch"; a sample from an agent that knows nothing about
 // external resize changes nothing; forget clears everything.
 func TestDisplayStateCache(t *testing.T) {
+	t.Parallel()
 	d := newDisplayState()
 
 	if _, ok := d.get("s1"); ok {
@@ -189,6 +192,7 @@ func TestDisplayStateCache(t *testing.T) {
 // resource omits them until something knows them, including when the known value
 // IS the launch size/1.0.
 func TestDisplayStateRenderSize(t *testing.T) {
+	t.Parallel()
 	d := newDisplayState()
 
 	// Before anything knows them the resource omits all three: absence means
@@ -259,6 +263,7 @@ func TestDisplayStateRenderSize(t *testing.T) {
 // resource reports the launch size as the external size — a value no ack or
 // sample ever reported. A display-aware sample then makes it known at launch.
 func TestDisplayStateRenderOnlyPatchSizeUnknown(t *testing.T) {
+	t.Parallel()
 	d := newDisplayState()
 
 	d.setRender("s1", i32(1280), i32(720), nil)
@@ -294,6 +299,7 @@ func TestDisplayStateRenderOnlyPatchSizeUnknown(t *testing.T) {
 // independently of the external size, a sample without one leaves it alone, a later
 // one replaces it, and forget clears it with the rest.
 func TestDisplayStateConsoleMode(t *testing.T) {
+	t.Parallel()
 	d := newDisplayState()
 
 	d.observeConsoleMode("s1", nil)
@@ -335,6 +341,7 @@ func TestDisplayStateConsoleMode(t *testing.T) {
 // to the next metrics sample. Before the fix, pinning after a ladder-owned
 // step left `Owner="auto"` visible on a GET until the next sample landed.
 func TestDisplayStateCacheSetSizeOwnership(t *testing.T) {
+	t.Parallel()
 	d := newDisplayState()
 
 	// The ladder had already stepped this session down and reported it.
@@ -364,6 +371,7 @@ func TestDisplayStateCacheSetSizeOwnership(t *testing.T) {
 // TestBuildAgentMetricsStreamPassthrough: the three new keys reach the metrics
 // JSONB verbatim, and are omitted (not zeroed) when the agent does not send them.
 func TestBuildAgentMetricsStreamPassthrough(t *testing.T) {
+	t.Parallel()
 	raw := buildAgentMetrics(agentws.SessionMetricsMsg{
 		SessionID:               "s1",
 		StreamWidth:             i32(1280),
@@ -467,6 +475,7 @@ func hostOf(t *testing.T, store *Store, sid string) string {
 // field names, answered 202, and persists nothing — the row keeps the LAUNCH
 // size, which is what the ladder is derived from.
 func TestDisplayUpdateStreamAccepted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, disp, _ := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -519,6 +528,7 @@ func TestDisplayUpdateStreamAccepted(t *testing.T) {
 // TestDisplayUpdateStreamOffLadder: a size that is not a rung is a 400 that names
 // the ladder, and nothing is dispatched.
 func TestDisplayUpdateStreamOffLadder(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, disp, _ := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -547,6 +557,7 @@ func TestDisplayUpdateStreamOffLadder(t *testing.T) {
 // TestSessionRespRungsAndExternal: GET always carries the ladder, and reports
 // external_* only once a metrics sample says the encoded size has moved.
 func TestSessionRespRungsAndExternal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -673,6 +684,7 @@ func TestSessionRespRungsAndExternal(t *testing.T) {
 // later sample moves them again. This is what lets a second tab or a takeover
 // start from the session's real render size instead of assuming the launch one.
 func TestSessionRespRenderSizeAndScale(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -754,6 +766,7 @@ func TestSessionRespRenderSizeAndScale(t *testing.T) {
 // created a cache entry whose HasSize=false made the resource report the launch
 // size as the external size.
 func TestSessionRespRenderOnlyPatchFirstOmitsExternalSize(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -823,6 +836,7 @@ func TestSessionRespRenderOnlyPatchFirstOmitsExternalSize(t *testing.T) {
 // for the next metrics sample. And a manual PATCH back to the launch size must
 // show external_owner absent immediately, the same way.
 func TestDisplayUpdateStreamManualPinOverridesLadderImmediately(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -893,6 +907,7 @@ func TestDisplayUpdateStreamManualPinOverridesLadderImmediately(t *testing.T) {
 // cannot resize live, a stream request is refused 409 external_resize_unsupported
 // BEFORE dispatch — while render/ui_scale on the same session still work.
 func TestDisplayUpdateStreamUnsupported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, disp, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -950,6 +965,7 @@ func TestDisplayUpdateStreamUnsupported(t *testing.T) {
 // size only, never the current/cached external size. This replaces the old
 // "internal ≤ external" clamp.
 func TestDisplayRenderIndependentOfExternal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _, coord := newStreamDisplayServer(t, pool, true)
 	ctx := context.Background()

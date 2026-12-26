@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,8 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func testLogger() *slog.Logger {
@@ -26,96 +24,48 @@ func testLogger() *slog.Logger {
 // orchestration). They are skipped without TEST_DATABASE_URL — the pure state
 // machine in state_test.go runs unconditionally.
 
+// sessionBaselineSQL restores the post-0036 legacy-derived 7-profile baseline
+// (single h264 rung per launch profile, stream_profiles.codecs = NULL, clean
+// stream_profile_policy) once on the package's template database so every
+// cloned test DB inherits it at zero per-test cost.
+const sessionBaselineSQL = `
+	INSERT INTO stream_profile_policy (id, global_default_profile_id, user_overrides_allowed)
+	VALUES (true, NULL, true)
+	ON CONFLICT (id) DO UPDATE
+	   SET global_default_profile_id = NULL,
+	       user_overrides_allowed    = true,
+	       updated_by                = NULL;
+
+	UPDATE stream_profiles SET codecs = NULL;
+
+	DELETE FROM launch_profile_rungs;
+	DELETE FROM launch_profiles;
+	DELETE FROM stream_profiles WHERE codec IS NOT NULL;
+
+	INSERT INTO stream_profiles (
+	    id, display_name, width, height, fps, h264_profile,
+	    nominal_bitrate_kbps, min_offer_bandwidth_kbps, recommended_offer_bandwidth_kbps,
+	    headroom_factor, abr_floor_kbps, max_startup_rtt_ms, min_decode_height,
+	    high_refresh_display, hardware_encoder_required, browser_client, playout0_ms,
+	    visibility, sort_order, codec)
+	SELECT p.id || '-h264', 'H.264 · ' || p.display_name, p.width, p.height, p.fps, p.h264_profile,
+	       p.nominal_bitrate_kbps, p.min_offer_bandwidth_kbps, p.recommended_offer_bandwidth_kbps,
+	       p.headroom_factor, p.abr_floor_kbps, p.max_startup_rtt_ms, p.min_decode_height,
+	       p.high_refresh_display, p.hardware_encoder_required, p.browser_client, p.playout0_ms,
+	       'internal', p.sort_order, 'h264'
+	FROM stream_profiles p WHERE p.codec IS NULL;
+
+	INSERT INTO launch_profiles (id, display_name, description, visibility, sort_order)
+	SELECT p.id, p.display_name, '', p.visibility, p.sort_order
+	FROM stream_profiles p WHERE p.codec IS NULL;
+
+	INSERT INTO launch_profile_rungs (launch_profile_id, stream_profile_id, position)
+	SELECT p.id, p.id || '-h264', 1 FROM stream_profiles p WHERE p.codec IS NULL;
+`
+
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM session_metrics; DELETE FROM user_homes;
-		DELETE FROM sessions; DELETE FROM gpus; DELETE FROM hosts;
-		DELETE FROM apps; DELETE FROM runtime_presets;
-		DELETE FROM auth_tokens; DELETE FROM users;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	// Reset the stream_profile_policy singleton to its migration-0015 seed default
-	// (no global default, overrides allowed). The shared test DB (-p 1) can have this
-	// row wiped by the auth package's `TRUNCATE users ... CASCADE` (migration 0015 made
-	// stream_profile_policy.updated_by a FK to users, so TRUNCATE CASCADE reaches it),
-	// or mutated by a profile-policy handler test in another file. The launch path reads
-	// this row (GetProfilePolicy) and the legacy/probe tests assume the clean default, so
-	// force it back to the canonical seed here, independent of cross-package run order.
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO stream_profile_policy (id, global_default_profile_id, user_overrides_allowed)
-		VALUES (true, NULL, true)
-		ON CONFLICT (id) DO UPDATE
-		   SET global_default_profile_id = NULL,
-		       user_overrides_allowed    = true,
-		       updated_by                = NULL
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("seed profile policy: %v", err)
-	}
-	// Reset stream_profiles.codecs to NULL (the migration-0031 default, which reads
-	// back as the in-code ship-dark default). The multi-codec tests mutate this
-	// column via UPDATE (enableProfileCodecs / UpdateStreamProfile) and the shared
-	// test DB (-p 1) never re-seeds stream_profiles otherwise, so without this a
-	// prior test's persisted codec list leaks into a later test's NULL→default
-	// assertion. Durable, table-wide reset (protects every test), independent of
-	// cross-file run order.
-	if _, err := pool.Exec(ctx, `UPDATE stream_profiles SET codecs = NULL`); err != nil {
-		pool.Close()
-		t.Fatalf("reset stream_profiles codecs: %v", err)
-	}
-	// Restore the post-0036 baseline: the launch profiles, the rung rows, and the
-	// rung membership migration 0036's fan-out produced. UI-P4 tests create,
-	// reorder and delete all three, and the shared test DB (-p 1) never re-seeds
-	// them otherwise, so a prior test's edit would leak into a later test's
-	// assertion. This regenerates them from the LEGACY rows (codec IS NULL), which
-	// are exactly migration 0015's seed and are the same input the fan-out read —
-	// so the baseline is derived, never a second hardcoded copy of the ladder.
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM launch_profile_rungs;
-		DELETE FROM launch_profiles;
-		DELETE FROM stream_profiles WHERE codec IS NOT NULL;
-
-		INSERT INTO stream_profiles (
-		    id, display_name, width, height, fps, h264_profile,
-		    nominal_bitrate_kbps, min_offer_bandwidth_kbps, recommended_offer_bandwidth_kbps,
-		    headroom_factor, abr_floor_kbps, max_startup_rtt_ms, min_decode_height,
-		    high_refresh_display, hardware_encoder_required, browser_client, playout0_ms,
-		    visibility, sort_order, codec)
-		SELECT p.id || '-h264', 'H.264 · ' || p.display_name, p.width, p.height, p.fps, p.h264_profile,
-		       p.nominal_bitrate_kbps, p.min_offer_bandwidth_kbps, p.recommended_offer_bandwidth_kbps,
-		       p.headroom_factor, p.abr_floor_kbps, p.max_startup_rtt_ms, p.min_decode_height,
-		       p.high_refresh_display, p.hardware_encoder_required, p.browser_client, p.playout0_ms,
-		       'internal', p.sort_order, 'h264'
-		FROM stream_profiles p WHERE p.codec IS NULL;
-
-		INSERT INTO launch_profiles (id, display_name, description, visibility, sort_order)
-		SELECT p.id, p.display_name, '', p.visibility, p.sort_order
-		FROM stream_profiles p WHERE p.codec IS NULL;
-
-		INSERT INTO launch_profile_rungs (launch_profile_id, stream_profile_id, position)
-		SELECT p.id, p.id || '-h264', 1 FROM stream_profiles p WHERE p.codec IS NULL;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("restore post-0036 launch profile baseline: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.OpenWithInit(t, sessionBaselineSQL)
 }
 
 type seedIDs struct {
@@ -190,6 +140,7 @@ func launchParams(s seedIDs) CreateParams {
 // no row persisted), and accepts a third only after the first terminal transition
 // releases the slot.
 func TestReserveCapacityRelease(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 1) // one encode slot
@@ -226,6 +177,7 @@ func TestReserveCapacityRelease(t *testing.T) {
 // TestTransitionForwardAndStamps walks the happy path and checks the timestamps
 // the store stamps (started_at on running, ended_at on terminal).
 func TestTransitionForwardAndStamps(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -257,6 +209,7 @@ func TestTransitionForwardAndStamps(t *testing.T) {
 // report (transport error during teardown) must land `stopped`, with the error
 // discarded as expected teardown noise and no error_message stamped.
 func TestTransitionStoppingFailedIsCleanStop(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -292,6 +245,7 @@ func TestTransitionStoppingFailedIsCleanStop(t *testing.T) {
 }
 
 func TestTransitionStoppingNonSCTPFailurePreservesDetail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -319,6 +273,7 @@ func TestTransitionStoppingNonSCTPFailurePreservesDetail(t *testing.T) {
 // TestTransitionRunningFailedStillFails guards against weakening genuine failure
 // detection: a `failed` report from an ACTIVE (running) session is a real failure.
 func TestTransitionRunningFailedStillFails(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -348,6 +303,7 @@ func TestTransitionRunningFailedStillFails(t *testing.T) {
 
 // TestTransitionRejectsIllegal confirms the store enforces the machine.
 func TestTransitionRejectsIllegal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -366,6 +322,7 @@ func TestTransitionRejectsIllegal(t *testing.T) {
 // TestReapHostFailsNonTerminal covers schema invariant #3: a host losing its
 // agent fails all its non-terminal sessions (and releases their reservations).
 func TestReapHostFailsNonTerminal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -525,6 +482,7 @@ func (f *fakeDispatcher) lastAssignCmd() *agentws.SessionAssignCmd {
 // TestCoordinatorHappyPath: launch reserves+assigns, the agent handshake is
 // dispatched, and agent callbacks drive running → stopped.
 func TestCoordinatorHappyPath(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -571,6 +529,7 @@ func TestCoordinatorHappyPath(t *testing.T) {
 // TestCoordinatorAssignRejected: the agent rejecting assign fails the session
 // (and releases its reservation).
 func TestCoordinatorAssignRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -593,6 +552,7 @@ func TestCoordinatorAssignRejected(t *testing.T) {
 // TestAgentHeartbeatFailsUnlistedRunningSessions (#128): the agent's list is
 // ground truth for its own host. A running row it does not name is gone.
 func TestAgentHeartbeatFailsUnlistedRunningSessions(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -624,6 +584,7 @@ func TestAgentHeartbeatFailsUnlistedRunningSessions(t *testing.T) {
 // session running before the control plane restarted must still be running once
 // the agent reconnects and names it — the reconnect itself must not reap it.
 func TestAgentHeartbeatPreservesAcrossReconnect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -652,6 +613,7 @@ func TestAgentHeartbeatPreservesAcrossReconnect(t *testing.T) {
 // is an orphaned container — unbounded on a console host, where the runner's
 // idle reaper is disabled. It must be stopped, over Send and never SendWithAck.
 func TestAgentHeartbeatStopsSessionTheControlPlaneLost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -676,6 +638,7 @@ func TestAgentHeartbeatStopsSessionTheControlPlaneLost(t *testing.T) {
 // row is the agent's OWN report and must survive for the heartbeat to reconcile
 // against. Reaping it here is what made a session die on a control-plane restart.
 func TestReapHostExceptRunning(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -709,6 +672,7 @@ func TestReapHostExceptRunning(t *testing.T) {
 // forgetTerminalSession closes the browser's signalling connection as terminal
 // (#402), which would end the very stream the grace window exists to preserve.
 func TestHostDisconnectedKeepsHeldSessionRegistered(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -736,6 +700,7 @@ func TestHostDisconnectedKeepsHeldSessionRegistered(t *testing.T) {
 // session. The agent may be holding it across a brief outage, and its heartbeat
 // on return decides. The stale-host sweep reaps if the host never comes back.
 func TestCoordinatorHostDisconnected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -758,6 +723,7 @@ func TestCoordinatorHostDisconnected(t *testing.T) {
 // persisted on the session (and reaches session_assign via sess.H264Profile);
 // no override falls back to the constrained-baseline floor (P1-11).
 func TestCoordinatorH264ProfileOverride(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -801,6 +767,7 @@ const sctpAssociationError = "encode pipeline error: Could not write to resource
 // gst text. The row must land terminal-stopped, carry the detail, and stamp NO
 // error_message.
 func TestCoordinatorPeerDisconnectStopsCleanly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -845,6 +812,7 @@ func TestCoordinatorPeerDisconnectStopsCleanly(t *testing.T) {
 // row would silently blank the profile (ProfileFailures) or skip the codec
 // (CodecFailures) on the user's next launch.
 func TestAgentFailedWritesNoProfileHistory(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

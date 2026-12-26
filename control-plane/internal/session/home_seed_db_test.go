@@ -9,6 +9,7 @@ import (
 )
 
 func TestInitialSteamHomeSeedIsRecordedOnceFromAssignedHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -50,6 +51,7 @@ func sameHomeSeed(a, b json.RawMessage) bool {
 }
 
 func TestInvalidSeedCannotDropLifecycleOrLeakRawValue(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -75,6 +77,7 @@ func TestInvalidSeedCannotDropLifecycleOrLeakRawValue(t *testing.T) {
 }
 
 func TestOtherHostAndOlderAgentCannotInventSteamSeed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

@@ -13,6 +13,7 @@ import (
 )
 
 func TestLaunchHostNotReady503(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newCapacityTestServer(t, pool)
 	ctx := context.Background()

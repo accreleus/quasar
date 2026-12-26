@@ -84,6 +84,7 @@ func seedChain(t *testing.T, pool *pgxpool.Pool, id string, rungs []chainRung) p
 // TestSeededLadderShape asserts the shipped ladder's invariants against the real
 // rows, post-0036. These moved here from internal/profile's deleted catalog test.
 func TestSeededLadderShape(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -172,6 +173,7 @@ func TestSeededLadderShape(t *testing.T) {
 // exactly one LAUNCHABLE entry (h264), so every launch profile comes out
 // single-rung, streaming exactly what it streams today.
 func TestFanOutIsSingleH264RungPerProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 
@@ -198,6 +200,7 @@ func TestFanOutIsSingleH264RungPerProfile(t *testing.T) {
 // tuning. Every inherited value must match the legacy parent row exactly — that
 // is what makes the behaviour-neutrality diff a meaningful instrument.
 func TestRungInheritsParentVerbatim(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -247,6 +250,7 @@ func TestRungInheritsParentVerbatim(t *testing.T) {
 // TestDeleteStreamProfileInUseIs409 — refuse-if-in-use is the SERVER rule; the
 // admin UI's disabled Delete button is only the client half.
 func TestDeleteStreamProfileInUseIs409(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -285,6 +289,7 @@ func TestDeleteStreamProfileInUseIs409(t *testing.T) {
 // is an actionable 409 that says so — never a 500, and never a silent history
 // wipe.
 func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -356,6 +361,7 @@ func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 // TestDeleteLaunchProfileInUseIs409 covers all THREE reference dimensions: an
 // app, the global policy, and a user preference.
 func TestDeleteLaunchProfileInUseIs409(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -423,6 +429,7 @@ func TestDeleteLaunchProfileInUseIs409(t *testing.T) {
 // exists under the expand migration and the write would succeed either way. So
 // this writes against a NEWLY CREATED launch profile.
 func TestUserPreferenceAgainstNewLaunchProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -473,6 +480,7 @@ func TestUserPreferenceAgainstNewLaunchProfile(t *testing.T) {
 // is false, falling to the global default; it stays stored and applies again
 // once overrides are back on.
 func TestUserDefaultProfileIsHonouredOnlyWhileOverridesAllowed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -505,6 +513,7 @@ func TestUserDefaultProfileIsHonouredOnlyWhileOverridesAllowed(t *testing.T) {
 // and that a re-write replaces the whole chain (that is how a drag-reorder
 // lands).
 func TestLaunchProfileRungOrderIsPreference(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -545,6 +554,7 @@ func TestLaunchProfileRungOrderIsPreference(t *testing.T) {
 // comes from the RESOLVED RUNG in the database, so an admin tuning a per-rung
 // floor — the entire point of the restructure — is actually honoured.
 func TestRungABRFloorReadsTheRung(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()

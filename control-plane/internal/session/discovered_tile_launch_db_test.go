@@ -27,6 +27,7 @@ import (
 
 // TestDiscoveredTileIsEntitledOnlyToObservers.
 func TestDiscoveredTileIsEntitledOnlyToObservers(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	f := newEntLaunchFixture(t, pool)
@@ -108,6 +109,7 @@ func TestDiscoveredTileIsEntitledOnlyToObservers(t *testing.T) {
 // amendment 25 (#521): one scan that omits a game leaves its entitlement, so the
 // sweep leaves its session; the confirming scan revokes, and the sweep then stops it.
 func TestSessionOnAMissedGameOutlivesTheSweepUntilTheMissIsConfirmed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

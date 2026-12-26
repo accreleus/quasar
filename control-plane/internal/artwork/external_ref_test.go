@@ -25,6 +25,7 @@ import (
 // valid appid resolves art with NO Search call at all. The counter is the
 // assertion — "it got art" alone would still pass if the fuzzy path had done it.
 func TestExternalRefResolvesWithoutAnySearch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		// Deliberately ALSO stocked with a title match. If the implementation
@@ -78,6 +79,7 @@ func TestExternalRefResolvesWithoutAnySearch(t *testing.T) {
 // A 404 from the provider is a DECISION ("this appid has no art"), so it writes
 // a negative-cache row and is never asked again.
 func TestExternalRefNotFoundIsCachedAsNone(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}} // every id 404s
 	h := newHarness(t, pool, fp)
@@ -110,6 +112,7 @@ func TestExternalRefNotFoundIsCachedAsNone(t *testing.T) {
 // A TRANSIENT provider failure must write NO row — otherwise one bad afternoon
 // upstream permanently gradients every appid-tagged app.
 func TestExternalRefTransientErrorIsNotCached(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		artByExternal: map[string]Candidate{},
@@ -135,6 +138,7 @@ func TestExternalRefTransientErrorIsNotCached(t *testing.T) {
 // A locked row (an admin correction) is untouched, exactly as on the fuzzy path:
 // the early return in Resolve fires before any branch, appid or not.
 func TestExternalRefNeverTouchesALockedRow(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -165,6 +169,7 @@ func TestExternalRefNeverTouchesALockedRow(t *testing.T) {
 // An app with NO external id behaves exactly as before — the branch is entered
 // only when both halves of the ref are present, and a half-set pair is inert.
 func TestNoExternalRefStillUsesTheSearchPath(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results:       map[string][]Candidate{"Portal 2": {{Ref: "1234", Name: "Portal 2"}}},
@@ -200,6 +205,7 @@ func TestNoExternalRefStillUsesTheSearchPath(t *testing.T) {
 // the matcher declined must still be retrievable by the admin picker, which is
 // what makes "do not guess" cost nothing.
 func TestNonExactMatchWritesNoneAndLeavesCandidatesRetrievable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results: map[string][]Candidate{
@@ -247,6 +253,7 @@ func TestNonExactMatchWritesNoneAndLeavesCandidatesRetrievable(t *testing.T) {
 // An exact match further down the list is taken; provider order only breaks ties
 // AMONG exact matches, it never promotes a near miss.
 func TestExactMatchIsPreferredOverProviderOrder(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results: map[string][]Candidate{
@@ -276,6 +283,7 @@ func TestExactMatchIsPreferredOverProviderOrder(t *testing.T) {
 // ============================================================================
 
 func TestNormaliseTitle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ in, want string }{
 		{"Portal 2", "portal 2"},
 		{"PORTAL 2", "portal 2"},
@@ -306,6 +314,7 @@ func TestNormaliseTitle(t *testing.T) {
 // The exactness rule, at the level it is actually applied — including the live
 // failing pair, which is the one case that must never match again.
 func TestPickExactTitleMatch(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		appName   string
@@ -385,6 +394,7 @@ func TestPickExactTitleMatch(t *testing.T) {
 // The by-appid endpoints are /grids/steam/<appid> and /heroes/steam/<appid> —
 // the platform-id form, not the /grids/game/<id> form Search feeds.
 func TestSteamGridDBArtByExternalRefUsesTheSteamEndpoints(t *testing.T) {
+	t.Parallel()
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
@@ -421,6 +431,7 @@ func TestSteamGridDBArtByExternalRefUsesTheSteamEndpoints(t *testing.T) {
 // A 404 on BOTH endpoints is ErrArtNotFound — the sentinel the service reads to
 // decide "write a none row" rather than "retry next sweep".
 func TestSteamGridDBArtByExternalRefReports404AsNotFound(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -435,6 +446,7 @@ func TestSteamGridDBArtByExternalRefReports404AsNotFound(t *testing.T) {
 // A 5xx is transient and must NOT be reported as "not found" — the two lead to
 // opposite decisions in the service.
 func TestSteamGridDBArtByExternalRefKeeps5xxTransient(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
@@ -453,6 +465,7 @@ func TestSteamGridDBArtByExternalRefKeeps5xxTransient(t *testing.T) {
 // An unknown source is an ERROR, never a silent miss — a silent miss would be
 // cached as `source='none'` and the misconfiguration would be invisible.
 func TestSteamGridDBArtByExternalRefRejectsAnUnknownSource(t *testing.T) {
+	t.Parallel()
 	var called bool
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	defer srv.Close()
@@ -469,6 +482,7 @@ func TestSteamGridDBArtByExternalRefRejectsAnUnknownSource(t *testing.T) {
 
 // The appid grammar is enforced before the value can become part of a URL path.
 func TestSteamGridDBArtByExternalRefRejectsAMalformedAppID(t *testing.T) {
+	t.Parallel()
 	var called bool
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	defer srv.Close()
@@ -488,6 +502,7 @@ func TestSteamGridDBArtByExternalRefRejectsAMalformedAppID(t *testing.T) {
 // is still an empty Candidate with a nil error, which is what ApplyCandidate's
 // "that match has no usable artwork" 400 rests on.
 func TestSteamGridDBArtStillSwallows404(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))

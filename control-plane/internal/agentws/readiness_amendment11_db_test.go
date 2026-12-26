@@ -50,6 +50,7 @@ const amendment11Payload = `[
 ]`
 
 func TestAmendment11ReadinessSurvivesTheWriteSeam(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)

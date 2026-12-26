@@ -58,7 +58,7 @@ func TestConnectSrc(t *testing.T) {
 				r.Header.Set(k, v)
 			}
 			rr := httptest.NewRecorder()
-			httpx.SecurityHeaders(httpx.SPAHandler(buildWebRoot(t), true, httpx.ConnectSrc(tc.base))).ServeHTTP(rr, r)
+			httpx.SecurityHeaders(httpx.SPAHandler(buildWebRoot(t), true, true, httpx.ConnectSrc(tc.base))).ServeHTTP(rr, r)
 			if got := connectSrcOf(t, rr); got != tc.want {
 				t.Errorf("connect-src = %q, want %q", got, tc.want)
 			}

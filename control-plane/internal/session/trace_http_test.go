@@ -18,6 +18,7 @@ import (
 // TestPostTraceEventsOwnerGate: owner posts → 202 + known-type events stored as
 // source='browser'; unknown types dropped; non-owner → 403; unknown session → 404.
 func TestPostTraceEventsOwnerGate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -117,6 +118,7 @@ func TestPostTraceEventsOwnerGate(t *testing.T) {
 // TestPostTraceEventsAllUnknownTypesDropped: a batch containing ONLY unknown event
 // types results in 202 with zero rows stored.
 func TestPostTraceEventsAllUnknownTypesDropped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -147,6 +149,7 @@ func TestPostTraceEventsAllUnknownTypesDropped(t *testing.T) {
 
 // TestPostTraceEventsAdminCanPost: an admin can post to any session (owner-or-admin).
 func TestPostTraceEventsAdminCanPost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -183,6 +186,7 @@ func TestPostTraceEventsAdminCanPost(t *testing.T) {
 
 // TestPostTraceEventsBodyLimits: >64 events → 400; oversize body → 400.
 func TestPostTraceEventsBodyLimits(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -230,6 +234,7 @@ func TestPostTraceEventsBodyLimits(t *testing.T) {
 // unaffected by the ST-04 changes — it still returns 202 and still drops unknown
 // metric keys. This is a regression guard, not a net-new test.
 func TestPostStatsStillWorks(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()

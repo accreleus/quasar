@@ -55,6 +55,7 @@ func previewDoc(t *testing.T, commit string) string {
 }
 
 func TestDetectPreviewRecordsTheBuildOnlyOnPreview(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -131,6 +132,7 @@ func TestDetectPreviewRecordsTheBuildOnlyOnPreview(t *testing.T) {
 // A rate-limited stable listing fails the run, but the preview tag (the registry's, not GitHub's)
 // is still read and recorded.
 func TestDetectPreviewSurvivesAFailedStableListing(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -155,6 +157,7 @@ func TestDetectPreviewSurvivesAFailedStableListing(t *testing.T) {
 // line: the view shows last_error as a single sentence, so a newline would run
 // them together with no break between them (#1003).
 func TestDetectReportsBothFailedPassesOnOneLine(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -178,6 +181,7 @@ func TestDetectReportsBothFailedPassesOnOneLine(t *testing.T) {
 }
 
 func TestDetectPreviewFailures(t *testing.T) {
+	t.Parallel()
 	notFound := fmt.Errorf("get tag: status 404: %w", images.ErrRegistryNotFound)
 	shape := fmt.Errorf("%w: two layers", images.ErrArtifactShape)
 	for _, tc := range []struct {
@@ -224,6 +228,7 @@ func TestDetectPreviewFailures(t *testing.T) {
 // of #884): the token is DENIED and the manifest GET is a 401 challenge. Through
 // the real resolver the run succeeds and lists nothing; a 5xx still fails it.
 func TestDetectPreviewGHCRUnpublishedPackage(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		status   int

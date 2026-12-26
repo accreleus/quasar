@@ -61,6 +61,7 @@ func newCoordWithAgents(t *testing.T, pool *pgxpool.Pool, connected bool) (*Stor
 
 // TestDrainOnlineHostGraceful: online → draining, sessions untouched (graceful).
 func TestDrainOnlineHostGraceful(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, disp := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -90,6 +91,7 @@ func TestDrainOnlineHostGraceful(t *testing.T) {
 // TestDrainStable: a drained host stays draining (does not auto-flip to offline)
 // even after its sessions end.
 func TestDrainStable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -114,6 +116,7 @@ func TestDrainStable(t *testing.T) {
 // TestForceDrainStopsSessions: force-drain cordons the host AND stops every
 // non-terminal session on it (session_stop dispatched, sessions → stopping).
 func TestForceDrainStopsSessions(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, disp := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -155,6 +158,7 @@ func TestForceDrainStopsSessions(t *testing.T) {
 
 // TestDrainStopsPlacement: a drained host is no longer a placement candidate.
 func TestDrainStopsPlacement(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -174,6 +178,7 @@ func TestDrainStopsPlacement(t *testing.T) {
 
 // TestDrainIdempotent: draining a draining host is a no-op success.
 func TestDrainIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -193,6 +198,7 @@ func TestDrainIdempotent(t *testing.T) {
 
 // TestDrainOfflineConflict: draining an offline host is a 409 conflict.
 func TestDrainOfflineConflict(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -206,6 +212,7 @@ func TestDrainOfflineConflict(t *testing.T) {
 
 // TestDrainNotFound: draining an unknown host is a 404.
 func TestDrainNotFound(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	ctx := context.Background()
@@ -217,6 +224,7 @@ func TestDrainNotFound(t *testing.T) {
 // TestUncordonDrainingHost: draining → online with no connectivity seam wired
 // (the seam is optional; unwired trusts the status column).
 func TestUncordonDrainingHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -237,6 +245,7 @@ func TestUncordonDrainingHost(t *testing.T) {
 // An operator's resume releases only their hold. A platform operation that
 // began while the manual drain was active still protects the host.
 func TestManualResumePreservesPlatformHold(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -268,6 +277,7 @@ func TestManualResumePreservesPlatformHold(t *testing.T) {
 }
 
 func TestAdmissionRestrictionWinsReservationRace(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -310,6 +320,7 @@ func TestAdmissionRestrictionWinsReservationRace(t *testing.T) {
 
 // TestUncordonOnlineIdempotent: uncordoning an online host is a no-op success.
 func TestUncordonOnlineIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -327,6 +338,7 @@ func TestUncordonOnlineIdempotent(t *testing.T) {
 // TestUncordonOfflineConflict: uncordoning an offline host is a 409 conflict (its
 // agent is not connected; it returns online on its own when the agent reconnects).
 func TestUncordonOfflineConflict(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -348,6 +360,7 @@ func TestUncordonOfflineConflict(t *testing.T) {
 }
 
 func TestUncordonOfflineHostReleasesItsManualHold(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -367,6 +380,7 @@ func TestUncordonOfflineHostReleasesItsManualHold(t *testing.T) {
 
 // TestUncordonDrainingAgentConnected: the live check passes ⇒ draining → online.
 func TestUncordonDrainingAgentConnected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord := newCoordWithAgents(t, pool, true)
 	s := seed(t, pool, 4)
@@ -385,6 +399,7 @@ func TestUncordonDrainingAgentConnected(t *testing.T) {
 // TestUncordonDrainingAgentDisconnected (#11): the cordon lifts but the host is
 // not schedulable, so the row goes offline rather than online.
 func TestUncordonDrainingAgentDisconnected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord := newCoordWithAgents(t, pool, false)
 	s := seed(t, pool, 4)
@@ -408,6 +423,7 @@ func TestUncordonDrainingAgentDisconnected(t *testing.T) {
 }
 
 func TestUncordonDisconnectedPlatformOnlyHostIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, coord := newCoordWithAgents(t, pool, false)
 	s := seed(t, pool, 4)
@@ -431,6 +447,7 @@ func TestUncordonDisconnectedPlatformOnlyHostIsRefused(t *testing.T) {
 // TestUncordonHTTPAgentDisconnected: the 200 body carries the offline status, so
 // an admin sees what the uncordon actually produced.
 func TestUncordonHTTPAgentDisconnected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)

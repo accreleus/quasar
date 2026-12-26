@@ -20,6 +20,7 @@ func pendingSwapCount(c *Coordinator) int {
 // host-disconnect reap or a plain agent-reported `stopped` all hit
 // `if to != StateRunning { return false }` and left the entry behind.
 func TestSwapperForgetsOnAgentStop(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -42,6 +43,7 @@ func TestSwapperForgetsOnAgentStop(t *testing.T) {
 
 // TestSwapperForgetsOnCoordinatorFail: the CP-side fail path (#405).
 func TestSwapperForgetsOnCoordinatorFail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -61,6 +63,7 @@ func TestSwapperForgetsOnCoordinatorFail(t *testing.T) {
 
 // TestSwapperForgetsOnHostDisconnect: the reap path (#405).
 func TestSwapperForgetsOnHostDisconnect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -82,6 +85,7 @@ func TestSwapperForgetsOnHostDisconnect(t *testing.T) {
 
 // TestSwapperForgetsOnAgentReconnect: the reconnect reconcile path (#405).
 func TestSwapperForgetsOnAgentReconnect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

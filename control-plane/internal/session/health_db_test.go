@@ -17,6 +17,7 @@ import (
 // path left state_detail untouched. Needs Postgres (exercises the 0012 migration
 // + the lifecycle transaction).
 func TestEvaluateHealthFailStampsUnsustainableDetail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -80,6 +81,7 @@ func TestEvaluateHealthFailStampsUnsustainableDetail(t *testing.T) {
 // abr_floor_kbps, amendment 75), not the launch rung's, and a change of that floor
 // starts the 3-minute clock again.
 func TestEvaluateHealthJudgesTheCurrentRungFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -163,6 +165,7 @@ func TestEvaluateHealthJudgesTheCurrentRungFloor(t *testing.T) {
 // The metrics ingest must hand the sample's abr_floor_kbps to the evaluator: a
 // session pinned at 577 for 5 min against 577 fails only if that floor arrives.
 func TestAgentMetricsPassesTheReportedFloorToHealth(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -205,6 +208,7 @@ func TestAgentMetricsPassesTheReportedFloorToHealth(t *testing.T) {
 // own recovery). But network degradation MUST still override a client_* state —
 // network precedence wins. This test exercises both directions.
 func TestEvaluateHealthYieldsToClientState(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -278,6 +282,7 @@ func healthMapsContain(coord *Coordinator, sessionID string) (inHealthRuns, inCl
 // healthRuns and clientRuns, not just leave them for evaluateHealth's own
 // below-floor delete to (never) reach.
 func TestHealthMapLeak_FailSessionWithDetailForgets(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -326,6 +331,7 @@ func TestHealthMapLeak_FailSessionWithDetailForgets(t *testing.T) {
 // disconnect HOLDS running rows, so the path that terminalises one is the
 // heartbeat reconcile — the leak invariant is the same, the trigger moved.
 func TestHealthMapLeak_HeartbeatReconcileForgets(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -373,6 +379,7 @@ func TestHealthMapLeak_HeartbeatReconcileForgets(t *testing.T) {
 // terminal path (AgentState → StateStopped/StateFailed): it must forget the
 // session's health-run tracking too, not just the fail/reap paths.
 func TestHealthMapLeak_AgentStateTerminalForgets(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -417,6 +424,7 @@ func TestHealthMapLeak_AgentStateTerminalForgets(t *testing.T) {
 // link carries the floor or less is. Judging the setpoint (both samples carry 577) would fail
 // the first — the exact bug the amendment closes.
 func TestAgentMetricsJudgesTheReportedLinkRate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)

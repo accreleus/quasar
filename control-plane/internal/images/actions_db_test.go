@@ -176,6 +176,7 @@ func adoptedRef(t *testing.T, pool *pgxpool.Pool) (version, ref string, pinned, 
 // #440 property: the adoption stores the DIGEST form, and the ensure the
 // install kicks carries that digest, not the mutable tag.
 func TestInstallAdoptsDigestAndEnsuresEverywhere(t *testing.T) {
+	t.Parallel()
 	env, hostIDs := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -214,6 +215,7 @@ func TestInstallAdoptsDigestAndEnsuresEverywhere(t *testing.T) {
 // TestInstallLazyDispatchesNothing — a lazy install seeds the adoption row and
 // dispatches nothing; hosts pull at first launch placement instead.
 func TestInstallLazyDispatchesNothing(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -235,6 +237,7 @@ func TestInstallLazyDispatchesNothing(t *testing.T) {
 // (openapi requestBody required:false); an absent body means lazy:false, not a
 // 400.
 func TestInstallDefaultsToEagerWithNoBody(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -251,6 +254,7 @@ func TestInstallDefaultsToEagerWithNoBody(t *testing.T) {
 // TestInstallUnknownIdIs404 — 404 not_found for an id that is not in the
 // catalog at all.
 func TestInstallUnknownIdIs404(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -266,6 +270,7 @@ func TestInstallUnknownIdIs404(t *testing.T) {
 // TestInstallTwiceIs409AlreadyInstalled — a second install is a 409 with its
 // own discriminator, never a silent re-adopt (which would reset a pin).
 func TestInstallTwiceIs409AlreadyInstalled(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -285,6 +290,7 @@ func TestInstallTwiceIs409AlreadyInstalled(t *testing.T) {
 // sync could not resolve is refused. Adopting the mutable tag instead is
 // exactly the fleet split #440 exists to prevent.
 func TestInstallUnresolvedDigestIs409(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, "")
 
@@ -346,6 +352,7 @@ func adoptedTemplate(t *testing.T, pool *pgxpool.Pool) (version, registryRef, lo
 // line: a template install adopts the CP-assigned local_tag (registry_ref
 // stays empty) and dispatches image_build, never image_ensure.
 func TestInstallTemplateAdoptsLocalTagAndDispatchesBuild(t *testing.T) {
+	t.Parallel()
 	env, hostIDs := newActionsEnv(t, "host-a")
 	seedCatalogTemplate(t, env.pool, tplVer, tplContextSHA)
 
@@ -379,6 +386,7 @@ func TestInstallTemplateAdoptsLocalTagAndDispatchesBuild(t *testing.T) {
 // TestInstallTemplateUnresolvedContextIs409 — the P4 analogue of
 // TestInstallUnresolvedDigestIs409: refused, no adoption row written.
 func TestInstallTemplateUnresolvedContextIs409(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogTemplate(t, env.pool, tplVer, "")
 
@@ -404,6 +412,7 @@ func TestInstallTemplateUnresolvedContextIs409(t *testing.T) {
 // drifted template's NEW local_tag and re-dispatches image_build, not
 // image_ensure.
 func TestPolicyAutoRebuildsUnpinnedTemplate(t *testing.T) {
+	t.Parallel()
 	env, hostIDs := newActionsEnv(t, "host-a")
 	seedCatalogTemplate(t, env.pool, tplVer, tplContextSHA)
 	if code, _ := env.do(t, http.MethodPost, "/v1/admin/images/"+tplID+"/install", `{}`); code != http.StatusCreated {
@@ -434,6 +443,7 @@ func TestPolicyAutoRebuildsUnpinnedTemplate(t *testing.T) {
 // exact-version cleanup. An old/unknown agent's ID-only removal has no proof
 // that it is not removing the current or recovery version.
 func TestUninstallRetainsCacheWithoutLegacyRemove(t *testing.T) {
+	t.Parallel()
 	env, hostIDs := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -476,6 +486,7 @@ func TestUninstallRetainsCacheWithoutLegacyRemove(t *testing.T) {
 }
 
 func TestUninstallDuringInflightEnsureNeverQueuesLegacyRemove(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "uninstall-inflight-host")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 	env.fleet.gate = make(chan struct{})
@@ -500,6 +511,7 @@ func TestUninstallDuringInflightEnsureNeverQueuesLegacyRemove(t *testing.T) {
 // update refused with 409 conflict while pinned, unpin 204 twice, update then
 // applies.
 func TestPinIsIdempotentAndBlocksUpdate(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 	if code, body := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/install", `{"lazy":true}`); code != http.StatusCreated {
@@ -549,6 +561,7 @@ func TestPinIsIdempotentAndBlocksUpdate(t *testing.T) {
 
 // TestPinNotInstalledIs404 — pin/unpin of an image with no adoption row.
 func TestPinNotInstalledIs404(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -569,6 +582,7 @@ func TestPinNotInstalledIs404(t *testing.T) {
 // UI button must not have to branch on status code to tell "worked" from "was
 // already current".
 func TestUpdateNoopWhenAlreadyCurrent(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 	if code, _ := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/install", `{"lazy":true}`); code != http.StatusCreated {
@@ -595,6 +609,7 @@ func TestUpdateNoopWhenAlreadyCurrent(t *testing.T) {
 // TestUpdateReEnsuresWithTheNewDigest — an update re-adopts and re-ensures, and
 // the dispatch carries the NEW digest.
 func TestUpdateReEnsuresWithTheNewDigest(t *testing.T) {
+	t.Parallel()
 	env, hostIDs := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 	if code, _ := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/install", `{}`); code != http.StatusCreated {
@@ -617,6 +632,7 @@ func TestUpdateReEnsuresWithTheNewDigest(t *testing.T) {
 
 // TestUpdateNotInstalledIs404 and TestUpdateUnresolvedDigestIs409.
 func TestUpdateErrorMatrix(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 
@@ -670,6 +686,7 @@ func (e *actionsEnv) driftSync(t *testing.T) {
 // TestPolicyManualAndNotifyDoNotUpdate — both policies leave the adoption
 // alone; update_available is reported and nothing else happens.
 func TestPolicyManualAndNotifyDoNotUpdate(t *testing.T) {
+	t.Parallel()
 	for _, policy := range []string{"manual", "notify"} {
 		t.Run(policy, func(t *testing.T) {
 			env, _ := newActionsEnv(t, "host-a")
@@ -700,6 +717,7 @@ func TestPolicyManualAndNotifyDoNotUpdate(t *testing.T) {
 // TestPolicyAutoReAdoptsUnpinnedOnly — auto re-adopts and re-ensures the
 // unpinned drifted image; a pinned one is skipped regardless of policy.
 func TestPolicyAutoReAdoptsUnpinnedOnly(t *testing.T) {
+	t.Parallel()
 	env, hostIDs := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 	if code, _ := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/install", `{}`); code != http.StatusCreated {
@@ -737,6 +755,7 @@ func TestPolicyAutoReAdoptsUnpinnedOnly(t *testing.T) {
 // the registry could not be reached; the fleet stays on the last known-good
 // digest.
 func TestPolicyAutoSkipsUnresolvedDigest(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogDigest(t, env.pool, imgVer, imgDigest)
 	if code, _ := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/install", `{"lazy":true}`); code != http.StatusCreated {
@@ -758,6 +777,7 @@ func TestPolicyAutoSkipsUnresolvedDigest(t *testing.T) {
 // fetched_at are read back by a DIFFERENT Store instance, which is what a
 // control-plane restart is.
 func TestSyncStateSurvivesANewStore(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -816,6 +836,7 @@ func TestSyncStateSurvivesANewStore(t *testing.T) {
 // TestSyncResolvesDigestsIntoTheCatalog — the resolver is wired into Sync: the
 // fixture's entry comes back with a registry_digest on the envelope.
 func TestSyncResolvesDigestsIntoTheCatalog(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	reg := newFakeRegistry(t)
@@ -841,6 +862,7 @@ func TestSyncResolvesDigestsIntoTheCatalog(t *testing.T) {
 // TestSyncDigestFailureNeverFailsTheSync — the contract's hard rule: a registry
 // that will not answer leaves an empty digest and a SUCCESSFUL sync.
 func TestSyncDigestFailureNeverFailsTheSync(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	reg := newFakeRegistry(t)
@@ -877,6 +899,7 @@ const templateManifest = `{
 // TestSyncResolvesDigestsIntoTheCatalog: the context resolver is wired into
 // Sync, and a kind=template entry comes back with a resolved context_sha.
 func TestSyncResolvesTemplateContextIntoTheCatalog(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	gh := newFakeGitHub(t)
@@ -903,6 +926,7 @@ func TestSyncResolvesTemplateContextIntoTheCatalog(t *testing.T) {
 // P4 side: a GitHub API that will not answer leaves an empty context_sha and
 // a SUCCESSFUL sync.
 func TestSyncTemplateContextFailureNeverFailsTheSync(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	gh := newFakeGitHub(t)
@@ -945,6 +969,7 @@ func (f *refRecordingFetcher) Fetch(_ context.Context, ref string) ([]byte, erro
 // branch advancing in between pair a manifest from commit A with a context_sha
 // from commit B.
 func TestSyncResolvesRefBeforeFetch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	gh := newFakeGitHub(t) // resolves any ref to testSHA
@@ -970,6 +995,7 @@ func TestSyncResolvesRefBeforeFetch(t *testing.T) {
 // not call that sha the instance_settings.image_catalog_ref column (setting the column
 // to it would pin the same commit and keep the 404).
 func TestSyncFailureNamesTheFetchedRefNotTheColumn(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	gh := newFakeGitHub(t) // resolves any ref to testSHA
 	s := NewStoreWithFetcher(pool, &HTTPFetcher{Client: statusDoer(http.StatusNotFound)})
@@ -998,6 +1024,7 @@ func TestSyncFailureNamesTheFetchedRefNotTheColumn(t *testing.T) {
 // at maxSyncErrorLen from the front, and the repo, path and ref are all operator-set, so the
 // fixed UPDATE hint must survive a long one (it sat after them and was cut at 22+ char paths).
 func TestSyncFailureKeepsTheUpdateHintWhateverTheRepoOrPath(t *testing.T) {
+	t.Parallel()
 	for name, f := range map[string]HTTPFetcher{
 		"long path": {Path: "deploy/quasar-manifest.json"},
 		"long repo": {Repo: "some-organisation/some-long-repository-name"},
@@ -1037,6 +1064,7 @@ func TestSyncFailureKeepsTheUpdateHintWhateverTheRepoOrPath(t *testing.T) {
 // context_sha and makes the template un-dispatchable) — silently splitting the
 // fleet.
 func TestBuildUsesFrozenInputsNotMovedCatalog(t *testing.T) {
+	t.Parallel()
 	env, _ := newActionsEnv(t, "host-a")
 	seedCatalogTemplate(t, env.pool, tplVer, tplContextSHA) // dockerfile='Dockerfile', build_args='{}'
 

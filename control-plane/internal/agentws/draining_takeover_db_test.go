@@ -30,6 +30,7 @@ func secretHash(t *testing.T, pool *pgxpool.Pool, hostID string) string {
 // A cordoned host is still connected. A second replica has no registry entry for it,
 // so the row is all that can refuse a re-enrollment there.
 func TestEnrollmentOnASecondReplicaCannotTakeOverAConnectedDrainingHost(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -99,6 +100,7 @@ func TestEnrollmentOnASecondReplicaCannotTakeOverAConnectedDrainingHost(t *testi
 // finds no row. The loser reaches the row only at the upsert, and must not replace the
 // secret the winner was just given.
 func TestConcurrentFirstEnrollmentDoesNotReplaceTheWinnersSecret(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := storeWithMintedTokens(pool, func(string) bool { return false })
@@ -148,6 +150,7 @@ func TestConcurrentFirstEnrollmentDoesNotReplaceTheWinnersSecret(t *testing.T) {
 // The recovery actor's dump import sets every imported host offline (quasar-recovery
 // OLD_HOSTS_OFFLINE). A drain held as a restriction must come back when the host is re-added.
 func TestReEnrollingAnOfflineHostWithAHeldDrainComesBackDraining(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	st := storeWithMintedTokens(pool, func(string) bool { return false })

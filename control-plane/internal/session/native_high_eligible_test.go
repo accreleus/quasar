@@ -22,6 +22,7 @@ import (
 // --- pure helper: nativeHighEligible ----------------------------------------
 
 func TestNativeHighEligible(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		probe  *DeviceProbe
@@ -134,6 +135,7 @@ func upsertNativeProbe(t *testing.T, pool *pgxpool.Pool, userID string, h264Prof
 // and because no override was set the SPT-07 envelope still applies (no override =>
 // envelope path runs; here it does not lower the already-resolved bitrate).
 func TestLaunchByProfilePathBNativeHighEligible(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -161,6 +163,7 @@ func TestLaunchByProfilePathBNativeHighEligible(t *testing.T) {
 // TestLaunchByProfilePathBBrowserKeepsFloor: a browser probe (no client_type) keeps
 // the constrained-baseline floor — unchanged behaviour.
 func TestLaunchByProfilePathBBrowserKeepsFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -182,6 +185,7 @@ func TestLaunchByProfilePathBBrowserKeepsFloor(t *testing.T) {
 // TestLaunchByProfilePathBNativeWithoutDecodeProfile: a native client whose decode
 // list omits "high" keeps the floor for the "high" rung.
 func TestLaunchByProfilePathBNativeWithoutDecodeProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -205,6 +209,7 @@ func TestLaunchByProfilePathBNativeWithoutDecodeProfile(t *testing.T) {
 // TestLaunchByProfilePathBNoProbeKeepsFloor: no device row at all → not eligible →
 // floor (unchanged browser behaviour; a probe read miss never blocks a launch).
 func TestLaunchByProfilePathBNoProbeKeepsFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -231,6 +236,7 @@ func TestLaunchByProfilePathBNoProbeKeepsFloor(t *testing.T) {
 //   - launch WITH a garbage client_type           ⇒ floor (lenient parse: only the
 //     exact string "native" opts in).
 func TestLaunchByProfilePathBCrossDevicePoisoning(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -273,6 +279,7 @@ func TestLaunchByProfilePathBCrossDevicePoisoning(t *testing.T) {
 // Path-B never fires (ov.any() is true, so the envelope/cert-cap gates are bypassed as
 // they are today).
 func TestLaunchByProfilePathBExplicitOverrideWins(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)

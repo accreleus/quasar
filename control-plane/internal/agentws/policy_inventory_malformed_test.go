@@ -105,6 +105,7 @@ func (x *inventoryHarness) assertStillRestricted(t *testing.T) {
 }
 
 func TestScopeMismatchedFailedEntryBlocksInventory(t *testing.T) {
+	t.Parallel()
 	// hardware is a restart-scope group; "next_session" disagrees with the catalog.
 	for _, tc := range []struct{ group, scope string }{
 		{"hardware", "next_session"},
@@ -128,6 +129,7 @@ func TestScopeMismatchedFailedEntryBlocksInventory(t *testing.T) {
 }
 
 func TestMatchingScopeFailedEntryIsTerminalHistory(t *testing.T) {
+	t.Parallel()
 	x := newInventoryHarness(t)
 	entry := x.entry(1, "idle_timeout_secs", "next_session")
 	page := x.page(t, "00000000-0000-4000-8000-000000000306", nil, nil, map[string]string{}, []ConfigPolicyStateMsg{entry})
@@ -140,6 +142,7 @@ func TestMatchingScopeFailedEntryIsTerminalHistory(t *testing.T) {
 }
 
 func TestMalformedMultiPageInventoryKeepsRestriction(t *testing.T) {
+	t.Parallel()
 	const snapshot = "00000000-0000-4000-8000-000000000306"
 	str := func(s string) *string { return &s }
 	first := func(x *inventoryHarness, t *testing.T) {
@@ -193,6 +196,7 @@ func TestMalformedMultiPageInventoryKeepsRestriction(t *testing.T) {
 }
 
 func TestMalformedInventoryPageClosesConnection(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -264,6 +268,7 @@ func TestMalformedInventoryPageClosesConnection(t *testing.T) {
 }
 
 func TestKnownRestartAttemptReportedUnderAnotherGroupKeepsHold(t *testing.T) {
+	t.Parallel()
 	x := newInventoryHarness(t)
 	ctx := context.Background()
 	attemptID := "00000000-0000-4000-8000-000000000401"
@@ -316,6 +321,7 @@ func TestKnownRestartAttemptReportedUnderAnotherGroupKeepsHold(t *testing.T) {
 }
 
 func TestOverCapPolicyInventoryIsRefused(t *testing.T) {
+	t.Parallel()
 	const snapshot = "00000000-0000-4000-8000-000000000306"
 	t.Run("last page reaches the cap", func(t *testing.T) {
 		x := newInventoryHarness(t)
@@ -355,6 +361,7 @@ func retainedPolicyBytes(t *testing.T, c *conn, attemptID string) int {
 }
 
 func TestInventoriedAttemptRetainsOnlyItsIdentity(t *testing.T) {
+	t.Parallel()
 	x := newInventoryHarness(t)
 	entry := x.entry(1, "idle_timeout_secs", "next_session")
 	entry.Phase = "accepted"

@@ -14,10 +14,13 @@ package session
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/profile"
+	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -104,6 +107,7 @@ func boolJSON(b bool) string {
 // TestSessionCodecDefaultsToH264: a plain launch defaults sessions.codec to
 // 'h264', round-trips through a fresh read, and omits codec on the wire.
 func TestSessionCodecDefaultsToH264(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -140,6 +144,7 @@ func TestSessionCodecDefaultsToH264(t *testing.T) {
 // TestSessionCodecResolvesHEVC: HEVC-enabled profile + h265-capable host +
 // hevc-capable device ⇒ h265 resolved, persisted, and sent on the wire.
 func TestSessionCodecResolvesHEVC(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -176,6 +181,7 @@ func TestSessionCodecResolvesHEVC(t *testing.T) {
 // TestSessionCodecHostClamp: profile+device want HEVC but the host cannot encode
 // h265 (no codecs reported ⇒ h264-only) ⇒ resolves to the h264 floor.
 func TestSessionCodecHostClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -197,6 +203,7 @@ func TestSessionCodecHostClamp(t *testing.T) {
 // TestSessionCodecDeviceClamp: profile+host support HEVC but the device probe
 // does not advertise hevc decode ⇒ resolves to the h264 floor (black-stream guard).
 func TestSessionCodecDeviceClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -218,6 +225,7 @@ func TestSessionCodecDeviceClamp(t *testing.T) {
 // TestSessionCodecH264RefusedMovesToAV1 (#605): a fresh h264:false probe on a
 // chain that lists h264 first launches the av1 rung the device decodes.
 func TestSessionCodecH264RefusedMovesToAV1(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -240,6 +248,7 @@ func TestSessionCodecH264RefusedMovesToAV1(t *testing.T) {
 // degrades to the h264 floor even though profile, host, and probe all say HEVC.
 // An explicit override still forces h265 (the re-test path).
 func TestSessionCodecHistoryClamp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -287,6 +296,7 @@ func TestSessionCodecHistoryClamp(t *testing.T) {
 // TestSessionCodecOverride: an admin stream.codec override forces the codec even
 // against the ship-dark default profile/host.
 func TestSessionCodecOverride(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -314,6 +324,7 @@ func TestSessionCodecOverride(t *testing.T) {
 // encode is refused at placement (#304), no_host_available naming the codec,
 // rather than reserved and then failed with the old 409.
 func TestSessionCodecOverrideHostUnsupported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -344,6 +355,7 @@ func TestSessionCodecOverrideHostUnsupported(t *testing.T) {
 // rolled-back binary reads — materialising a merged default over a NULL would
 // silently change what it sees.
 func TestRungCodecRoundTrip(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -384,6 +396,7 @@ func TestRungCodecRoundTrip(t *testing.T) {
 // the launch path reads them, but a rolled-back binary does, so the merge must
 // still behave.
 func TestLegacyCodecsColumnStillMergesToTheInCodeDefault(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -401,26 +414,27 @@ func TestLegacyCodecsColumnStillMergesToTheInCodeDefault(t *testing.T) {
 
 // TestHostCodecsDefault: a host with NULL codecs reads back as h264-only.
 func TestHostCodecsDefault(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, _, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
 	ctx := context.Background()
 
-	got, err := store.HostCodecs(ctx, hostID)
+	caps, err := store.HostStreamCapabilities(ctx, hostID, nil)
 	if err != nil {
-		t.Fatalf("host codecs: %v", err)
+		t.Fatalf("host stream capabilities: %v", err)
 	}
-	if len(got) != 1 || got[0] != "h264" {
-		t.Errorf("host codecs (NULL): got %v, want [h264]", got)
+	if len(caps.HostCodecs) != 1 || caps.HostCodecs[0] != "h264" {
+		t.Errorf("host codecs (NULL): got %v, want [h264]", caps.HostCodecs)
 	}
 
 	setHostCodecs(t, pool, hostID, `["h264","h265","av1"]`)
-	got, err = store.HostCodecs(ctx, hostID)
+	caps, err = store.HostStreamCapabilities(ctx, hostID, nil)
 	if err != nil {
-		t.Fatalf("host codecs: %v", err)
+		t.Fatalf("host stream capabilities: %v", err)
 	}
-	if len(got) != 3 || got[0] != "h264" || got[1] != "h265" || got[2] != "av1" {
-		t.Errorf("host codecs: got %v, want [h264 h265 av1]", got)
+	if len(caps.HostCodecs) != 3 || caps.HostCodecs[0] != "h264" || caps.HostCodecs[1] != "h265" || caps.HostCodecs[2] != "av1" {
+		t.Errorf("host codecs: got %v, want [h264 h265 av1]", caps.HostCodecs)
 	}
 }
 
@@ -428,18 +442,19 @@ func TestHostCodecsDefault(t *testing.T) {
 // stored object projects down to codec→Mpix/s, and every "we do not know" shape
 // comes back nil — which is what makes clamp 6 fail open.
 func TestHostCodecPixelRates(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, _, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
 	ctx := context.Background()
 
 	// NULL column (pre-amendment agent) ⇒ nil ⇒ no clamp.
-	got, err := store.HostCodecPixelRates(ctx, hostID)
+	caps, err := store.HostStreamCapabilities(ctx, hostID, nil)
 	if err != nil {
-		t.Fatalf("host codec pixel rates: %v", err)
+		t.Fatalf("host stream capabilities: %v", err)
 	}
-	if got != nil {
-		t.Errorf("NULL codec_pixel_rates: got %v, want nil (unknown, not zero)", got)
+	if caps.HostEncoder.PixelRates != nil {
+		t.Errorf("NULL codec_pixel_rates: got %v, want nil (unknown, not zero)", caps.HostEncoder.PixelRates)
 	}
 
 	set := func(js string) {
@@ -450,38 +465,38 @@ func TestHostCodecPixelRates(t *testing.T) {
 	}
 
 	set(`{"h265":{"max_pixel_rate_mpix_s":395},"h264":{"max_pixel_rate_mpix_s":1400}}`)
-	got, err = store.HostCodecPixelRates(ctx, hostID)
+	caps, err = store.HostStreamCapabilities(ctx, hostID, nil)
 	if err != nil {
-		t.Fatalf("host codec pixel rates: %v", err)
+		t.Fatalf("host stream capabilities: %v", err)
 	}
-	if got["h265"] != 395 || got["h264"] != 1400 {
-		t.Errorf("codec pixel rates: got %v, want h265=395 h264=1400", got)
+	if caps.HostEncoder.PixelRates["h265"] != 395 || caps.HostEncoder.PixelRates["h264"] != 1400 {
+		t.Errorf("codec pixel rates: got %v, want h265=395 h264=1400", caps.HostEncoder.PixelRates)
 	}
 
 	// Per-ENTRY tolerance: one unusable codec must not cost the others. A newer
 	// agent reporting a codec this control plane cannot read is the case that
 	// matters, and discarding the whole map there would be the wrong trade.
 	set(`{"h265":{"max_pixel_rate_mpix_s":395},"av1":{"max_pixel_rate_mpix_s":0}}`)
-	got, err = store.HostCodecPixelRates(ctx, hostID)
+	caps, err = store.HostStreamCapabilities(ctx, hostID, nil)
 	if err != nil {
-		t.Fatalf("host codec pixel rates: %v", err)
+		t.Fatalf("host stream capabilities: %v", err)
 	}
-	if got["h265"] != 395 {
-		t.Errorf("h265 rate lost to a sibling's bad entry: %v", got)
+	if caps.HostEncoder.PixelRates["h265"] != 395 {
+		t.Errorf("h265 rate lost to a sibling's bad entry: %v", caps.HostEncoder.PixelRates)
 	}
-	if _, ok := got["av1"]; ok {
-		t.Errorf("a zero rate was kept (%v) — zero means 'cannot vouch', not 'zero pixels/s'", got)
+	if _, ok := caps.HostEncoder.PixelRates["av1"]; ok {
+		t.Errorf("a zero rate was kept (%v) — zero means 'cannot vouch', not 'zero pixels/s'", caps.HostEncoder.PixelRates)
 	}
 
 	// An explicit {} is a real report meaning "no hints"; it must read as unknown,
 	// not as an empty-but-present map a caller might treat as authoritative.
 	set(`{}`)
-	got, err = store.HostCodecPixelRates(ctx, hostID)
+	caps, err = store.HostStreamCapabilities(ctx, hostID, nil)
 	if err != nil {
-		t.Fatalf("host codec pixel rates: %v", err)
+		t.Fatalf("host stream capabilities: %v", err)
 	}
-	if got != nil {
-		t.Errorf("empty codec_pixel_rates: got %v, want nil", got)
+	if caps.HostEncoder.PixelRates != nil {
+		t.Errorf("empty codec_pixel_rates: got %v, want nil", caps.HostEncoder.PixelRates)
 	}
 }
 
@@ -496,4 +511,292 @@ func assertCodecs(t *testing.T, got []profile.CodecPref, label string, want ...s
 			t.Errorf("%s codecs[%d]: got %q, want %q", label, i, g, w)
 		}
 	}
+}
+
+// TestHostStreamCapabilities proves that the coalesced single-query
+// HostStreamCapabilities matches GPUCodecs, wtendpoint.Load, and the documented
+// degradation rules across populated, partial, empty-GPU-codec, empty-host-codec,
+// malformed/JSON-null, missing-GPU, nil-GPU, missing-host, invalid-UUID,
+// query-error, and capEligible()==false cases.
+func TestHostStreamCapabilities(t *testing.T) {
+	t.Parallel()
+	pool := testDB(t)
+	store := NewStore(pool)
+	ctx := context.Background()
+
+	var hostID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO hosts (node_name, status, capacity_detection, codecs, effective_settings, codec_pixel_rates,
+		                   transports, wt_port, wt_addresses, wt_certificates, wt_public_url, wt_public_certificate)
+		VALUES ('caps-host', 'online', 'ok',
+		        '["h264","h265","av1"]'::jsonb,
+		        '{"encoder":"nvenc"}'::jsonb,
+		        '{"h265":{"max_pixel_rate_mpix_s":395},"h264":{"max_pixel_rate_mpix_s":1400}}'::jsonb,
+		        '["webrtc","webtransport"]'::jsonb,
+		        4443,
+		        '["192.0.2.10"]'::jsonb,
+		        '[{"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","not_before":"2020-01-01T00:00:00Z","not_after":"2099-01-01T00:00:00Z"}]'::jsonb,
+		        'https://wt.example.test:4443',
+		        'agent')
+		RETURNING id::text`).Scan(&hostID); err != nil {
+		t.Fatalf("seed host: %v", err)
+	}
+	// GPU 0: own codecs + driver identity.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total, codecs, driver_identity)
+		VALUES ($1::uuid, 0, 24576, 4, '["h264","av1"]'::jsonb, 'nvidia:620.00.00')`, hostID); err != nil {
+		t.Fatalf("seed gpu 0: %v", err)
+	}
+	// GPU 1: NULL codecs (must inherit host codecs), NULL driver identity.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total, codecs, driver_identity)
+		VALUES ($1::uuid, 1, 16384, 2, NULL, NULL)`, hostID); err != nil {
+		t.Fatalf("seed gpu 1: %v", err)
+	}
+	// GPU 2: explicit empty [] codecs (must NOT fall back to h264 or host).
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total, codecs, driver_identity)
+		VALUES ($1::uuid, 2, 8192, 1, '[]'::jsonb, 'mesa:25.1')`, hostID); err != nil {
+		t.Fatalf("seed gpu 2: %v", err)
+	}
+
+	var emptyHostID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO hosts (node_name, status, capacity_detection)
+		VALUES ('caps-empty-host', 'offline', 'ok')
+		RETURNING id::text`).Scan(&emptyHostID); err != nil {
+		t.Fatalf("seed empty host: %v", err)
+	}
+
+	// Host with explicit empty [] codecs and a GPU with NULL codecs:
+	// HostCodecs degrades to ["h264"], while GPUCodecs inherits [] via gpuCodecSetSQL.
+	var emptyCodecsHostID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO hosts (node_name, status, capacity_detection, codecs, effective_settings)
+		VALUES ('caps-empty-codecs-host', 'online', 'ok', '[]'::jsonb, '{"encoder":"openh264"}'::jsonb)
+		RETURNING id::text`).Scan(&emptyCodecsHostID); err != nil {
+		t.Fatalf("seed empty-codecs host: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total, codecs)
+		VALUES ($1::uuid, 0, 8192, 1, NULL)`, emptyCodecsHostID); err != nil {
+		t.Fatalf("seed empty-codecs gpu 0: %v", err)
+	}
+
+	// Host with JSON null / wrong-shaped JSONB columns: every field must degrade
+	// cleanly without returning an error.
+	var malformedHostID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO hosts (node_name, status, capacity_detection, codecs, effective_settings, codec_pixel_rates, transports)
+		VALUES ('caps-malformed-host', 'online', 'ok', 'null'::jsonb, 'null'::jsonb, '"not-an-object"'::jsonb, '"bad"'::jsonb)
+		RETURNING id::text`).Scan(&malformedHostID); err != nil {
+		t.Fatalf("seed malformed host: %v", err)
+	}
+
+	i32 := func(v int32) *int32 { return &v }
+	missingHost := "00000000-0000-4000-8000-000000000999"
+
+	cases := []struct {
+		name       string
+		hostID     string
+		gpuIdx     *int32
+		wantHC     []string
+		wantEnc    hostEncoderCaps
+		wantDriver string
+		wantFound  bool
+	}{
+		{
+			name:   "populated-gpu0",
+			hostID: hostID,
+			gpuIdx: i32(0),
+			wantHC: []string{"h264", "h265", "av1"},
+			wantEnc: hostEncoderCaps{
+				Known: true, HardwareEncoder: true, Name: "nvenc",
+				PixelRates: map[string]float64{"h265": 395, "h264": 1400},
+			},
+			wantDriver: "nvidia:620.00.00",
+			wantFound:  true,
+		},
+		{
+			name:   "null-gpu-codecs-gpu1",
+			hostID: hostID,
+			gpuIdx: i32(1),
+			wantHC: []string{"h264", "h265", "av1"},
+			wantEnc: hostEncoderCaps{
+				Known: true, HardwareEncoder: true, Name: "nvenc",
+				PixelRates: map[string]float64{"h265": 395, "h264": 1400},
+			},
+			wantDriver: "",
+			wantFound:  true,
+		},
+		{
+			name:   "empty-gpu-codecs-gpu2",
+			hostID: hostID,
+			gpuIdx: i32(2),
+			wantHC: []string{"h264", "h265", "av1"},
+			wantEnc: hostEncoderCaps{
+				Known: true, HardwareEncoder: true, Name: "nvenc",
+				PixelRates: map[string]float64{"h265": 395, "h264": 1400},
+			},
+			wantDriver: "mesa:25.1",
+			wantFound:  true,
+		},
+		{
+			name:   "missing-gpu9",
+			hostID: hostID,
+			gpuIdx: i32(9),
+			wantHC: []string{"h264", "h265", "av1"},
+			wantEnc: hostEncoderCaps{
+				Known: true, HardwareEncoder: true, Name: "nvenc",
+				PixelRates: map[string]float64{"h265": 395, "h264": 1400},
+			},
+			wantFound: true,
+		},
+		{
+			name:   "nil-gpu-index",
+			hostID: hostID,
+			gpuIdx: nil,
+			wantHC: []string{"h264", "h265", "av1"},
+			wantEnc: hostEncoderCaps{
+				Known: true, HardwareEncoder: true, Name: "nvenc",
+				PixelRates: map[string]float64{"h265": 395, "h264": 1400},
+			},
+			wantFound: true,
+		},
+		{
+			name:      "empty-host-nil-gpu",
+			hostID:    emptyHostID,
+			gpuIdx:    nil,
+			wantHC:    []string{"h264"},
+			wantFound: true,
+		},
+		{
+			name:      "empty-host-codecs-null-gpu-codecs",
+			hostID:    emptyCodecsHostID,
+			gpuIdx:    i32(0),
+			wantHC:    []string{"h264"},
+			wantEnc:   hostEncoderCaps{Known: true, HardwareEncoder: false, Name: "openh264"},
+			wantFound: true,
+		},
+		{
+			name:      "malformed-json-columns",
+			hostID:    malformedHostID,
+			gpuIdx:    nil,
+			wantHC:    []string{"h264"},
+			wantFound: true,
+		},
+		{
+			name:      "missing-host",
+			hostID:    missingHost,
+			gpuIdx:    i32(0),
+			wantHC:    []string{"h264"},
+			wantFound: false,
+		},
+		{
+			name:      "invalid-uuid",
+			hostID:    "not-a-uuid",
+			gpuIdx:    i32(0),
+			wantHC:    []string{"h264"},
+			wantFound: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := store.HostStreamCapabilities(ctx, tc.hostID, tc.gpuIdx)
+			if err != nil {
+				t.Fatalf("HostStreamCapabilities: %v", err)
+			}
+			wantGC := []string{wireCodecH264}
+			if tc.gpuIdx != nil {
+				wantGC, err = store.GPUCodecs(ctx, tc.hostID, *tc.gpuIdx)
+				if err != nil {
+					t.Fatalf("GPUCodecs: %v", err)
+				}
+			}
+			var wantWT wtendpoint.Host
+			if tc.wantFound {
+				h, err := wtendpoint.Load(ctx, pool, tc.hostID)
+				if err != nil {
+					t.Fatalf("wtendpoint.Load: %v", err)
+				}
+				wantWT = h
+			}
+
+			if strings.Join(got.HostCodecs, ",") != strings.Join(tc.wantHC, ",") {
+				t.Errorf("HostCodecs: got %v want %v", got.HostCodecs, tc.wantHC)
+			}
+			if strings.Join(got.GPUCodecs, ",") != strings.Join(wantGC, ",") || (got.GPUCodecs == nil) != (wantGC == nil) {
+				t.Errorf("GPUCodecs: got %#v want %#v", got.GPUCodecs, wantGC)
+			}
+			if got.HostEncoder.Known != tc.wantEnc.Known ||
+				got.HostEncoder.HardwareEncoder != tc.wantEnc.HardwareEncoder ||
+				got.HostEncoder.Name != tc.wantEnc.Name ||
+				!reflect.DeepEqual(got.HostEncoder.PixelRates, tc.wantEnc.PixelRates) {
+				t.Errorf("HostEncoder: got %+v want %+v", got.HostEncoder, tc.wantEnc)
+			}
+			if got.GPUDriverIdentity != tc.wantDriver {
+				t.Errorf("GPUDriverIdentity: got %q want %q", got.GPUDriverIdentity, tc.wantDriver)
+			}
+			if got.HostFound != tc.wantFound {
+				t.Errorf("HostFound: got %v want %v", got.HostFound, tc.wantFound)
+			}
+			if tc.wantFound {
+				now := time.Now()
+				gotRes := wtendpoint.Resolve(got.WTHost, now)
+				wantRes := wtendpoint.Resolve(wantWT, now)
+				if gotRes.Reason != wantRes.Reason || !reflect.DeepEqual(gotRes.Endpoint, wantRes.Endpoint) {
+					t.Errorf("WTHost resolve: got %+v want %+v", gotRes, wantRes)
+				}
+			}
+		})
+	}
+
+	// gatherStreamInputs degradation on DB error (canceled context) and when
+	// capEligible() is false (override present ⇒ GPUDriverIdentity stays empty).
+	coord := &Coordinator{store: store, log: testLogger()}
+	chain, err := store.GetLaunchProfile(ctx, "1080p60")
+	if err != nil {
+		t.Fatalf("load launch profile: %v", err)
+	}
+	chain.Transport = transportOptIn
+
+	t.Run("gatherStreamInputs-db-error-degrades", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		sess := &Session{ID: "00000000-0000-4000-8000-000000000001", HostID: &hostID, GPUIndex: i32(0)}
+		in := coord.gatherStreamInputs(canceledCtx, sess, chain, LaunchParams{}, StreamOverride{}, ProbeEnvelope{}, "launch")
+		if strings.Join(in.HostCodecs, ",") != "h264" || strings.Join(in.GPUCodecs, ",") != "h264" {
+			t.Errorf("degraded codecs: host=%v gpu=%v, want [h264]/[h264]", in.HostCodecs, in.GPUCodecs)
+		}
+		if in.HostEncoder.Known || in.Transport.Endpoint != nil || in.GPUDriverIdentity != "" {
+			t.Errorf("degraded caps should be empty: enc=%+v ep=%v driver=%q", in.HostEncoder, in.Transport.Endpoint, in.GPUDriverIdentity)
+		}
+	})
+
+	t.Run("gatherStreamInputs-not-capEligible-leaves-driver-empty", func(t *testing.T) {
+		sess := &Session{ID: "00000000-0000-4000-8000-000000000002", HostID: &hostID, GPUIndex: i32(0)}
+		// An admin launch makes capEligible() false.
+		in := coord.gatherStreamInputs(ctx, sess, chain, LaunchParams{IsAdmin: true}, StreamOverride{}, ProbeEnvelope{}, "launch")
+		if in.capEligible() {
+			t.Fatal("expected capEligible() == false for an admin launch")
+		}
+		if in.GPUDriverIdentity != "" {
+			t.Errorf("GPUDriverIdentity = %q, want empty when capEligible() is false", in.GPUDriverIdentity)
+		}
+		if len(in.HostCodecs) != 3 || !in.HostEncoder.Known || in.Transport.Endpoint == nil {
+			t.Errorf("host caps should still load when capEligible() is false: %+v", in)
+		}
+	})
+
+	t.Run("gatherStreamInputs-capEligible-populates-driver-identity", func(t *testing.T) {
+		sess := &Session{ID: "00000000-0000-4000-8000-000000000003", HostID: &hostID, GPUIndex: i32(0)}
+		in := coord.gatherStreamInputs(ctx, sess, chain, LaunchParams{}, StreamOverride{}, ProbeEnvelope{}, "launch")
+		if !in.capEligible() {
+			t.Fatal("expected capEligible() == true for a normal placed launch")
+		}
+		if in.GPUDriverIdentity != "nvidia:620.00.00" {
+			t.Errorf("GPUDriverIdentity = %q, want nvidia:620.00.00", in.GPUDriverIdentity)
+		}
+	})
 }

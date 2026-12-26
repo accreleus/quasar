@@ -165,6 +165,7 @@ func wantBody(t *testing.T, body map[string]json.RawMessage, want map[string]str
 }
 
 func TestOwnedRegisterStoresAndServesTheRecoveryActorIdentity(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -187,6 +188,7 @@ func TestOwnedRegisterStoresAndServesTheRecoveryActorIdentity(t *testing.T) {
 // — and, deliberately unlike agent_version, stored NULL rather than as sent.
 // The registration itself is never refused over it.
 func TestOwnedRegisterStoresAnUnorderableActorVersionAsNull(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -220,6 +222,7 @@ func TestOwnedRegisterStoresAnUnorderableActorVersionAsNull(t *testing.T) {
 // recovery_actor_source_commit follows exactly the source_commit rule: 7-40
 // lowercase hex stored as sent, anything else absent.
 func TestOwnedRegisterAppliesTheCommitRuleToTheActorCommit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -247,6 +250,7 @@ func TestOwnedRegisterAppliesTheCommitRuleToTheActorCommit(t *testing.T) {
 // omits a field stores it NULL ("absent is stored NULL") rather than keeping
 // the old value.
 func TestOwnedReRegisterReplacesTheActorIdentityWholesale(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -298,6 +302,7 @@ func TestOwnedReRegisterReplacesTheActorIdentityWholesale(t *testing.T) {
 // them beside any other mode." A registry host that (wrongly) sends them reads
 // exactly as a registry host that does not.
 func TestActorIdentityBesideANonOwnedModeIsIgnored(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -331,6 +336,7 @@ func TestActorIdentityBesideANonOwnedModeIsIgnored(t *testing.T) {
 // Regression: an amendment-1 registry agent and a pre-amendment agent register
 // exactly as before, and the host body carries the three new keys as null.
 func TestNonOwnedAgentsRegisterExactlyAsBefore(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)

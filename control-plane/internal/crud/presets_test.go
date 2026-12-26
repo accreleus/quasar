@@ -33,6 +33,7 @@ func adminBearer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, authSvc 
 // --- happy paths ---
 
 func TestRuntimePresetCRUD(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -128,6 +129,7 @@ func TestRuntimePresetCRUD(t *testing.T) {
 // TestDeleteRuntimePresetInUseConflicts is the enforcement of the rule the admin
 // UI only *hints* at by disabling its Delete button. The 409 is the gate.
 func TestDeleteRuntimePresetInUseConflicts(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -183,6 +185,7 @@ func TestDeleteRuntimePresetInUseConflicts(t *testing.T) {
 
 // Admin gating is server-enforced on every route, never UI-gated (invariant #6).
 func TestRuntimePresetsAdminGated(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -235,6 +238,7 @@ func TestRuntimePresetsAdminGated(t *testing.T) {
 // Validation: the JSONB payloads must be the shapes the agent expects, and a
 // dangling runtime_preset_id on an app write is a 400, not an FK error at launch.
 func TestRuntimePresetValidation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -315,6 +319,7 @@ func TestRuntimePresetValidation(t *testing.T) {
 // tri-state behaviour (absent = unchanged) survives the fix, and that `[]`/`{}`
 // still work as the documented way to clear a field.
 func TestRuntimePresetNullFieldsOnUpdate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -414,6 +419,7 @@ func TestRuntimePresetNullFieldsOnUpdate(t *testing.T) {
 // another container's network namespace) must never be storable. The CHECK
 // constraint (migration 0061) and the agent's own parse are the other two layers.
 func TestRuntimePresetNetworkField(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()

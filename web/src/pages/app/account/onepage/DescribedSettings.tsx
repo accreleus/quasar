@@ -6,7 +6,8 @@ import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "
 import { ApiError } from "../../../../api/client";
 import { getRegionInput, patchRegionInput, type RegionInputWire, type SettingsDescriptorWire } from "../../../../api/me";
 import { ResourceStates } from "../../../../components/ResourceStates";
-import { SelectField, Switch, TextField } from "../../../../components/TextField";
+import { Switch } from "../../../../components/Switch";
+import { SelectField, TextField } from "../../../../components/TextField";
 import { LANGUAGES, REGION_FORMATS, formatExample, nameOf, withSaved } from "../../../../lib/region/options";
 import { browserZone, buildZones, clockIn, offsetLabel, zoneFor } from "../../../../lib/region/zones";
 import { useResource } from "../../../../lib/resource/react";

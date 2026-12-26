@@ -15,6 +15,7 @@ import (
 )
 
 func TestFreshV2EmptyGroupSeedMapAckKeepsAdmissionClosed(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -103,6 +104,7 @@ func TestFreshV2EmptyGroupSeedMapAckKeepsAdmissionClosed(t *testing.T) {
 }
 
 func TestBlockedPolicyInventoryRefreshesOnCurrentConnection(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	hostID := seedHost(t, pool)
@@ -153,6 +155,7 @@ func TestBlockedPolicyInventoryRefreshesOnCurrentConnection(t *testing.T) {
 }
 
 func TestPolicyInventoryMatchingHistoricalAttemptPermitsInitialMap(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	hostID := seedHost(t, pool)

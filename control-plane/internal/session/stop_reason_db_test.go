@@ -10,6 +10,7 @@ import (
 // The closed vocabulary of control-api.md amendment 24: the other recorded
 // session_stop reasons are internal and must read null.
 func TestClientStopReasonIsAClosedSet(t *testing.T) {
+	t.Parallel()
 	revoked := strptr(StopReasonEntitlementRevoked)
 	for _, state := range []State{StateStopping, StateStopped} {
 		if got := clientStopReason(state, revoked); got == nil || *got != "entitlement_revoked" {
@@ -36,6 +37,7 @@ func TestClientStopReasonIsAClosedSet(t *testing.T) {
 // reason outlives the agent's terminal report and a later stop, and an owner's
 // own stop reads null.
 func TestStopReasonReadsBackForARevokeOnly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, coord := newStopServer(t, pool)
 	ctx := context.Background()

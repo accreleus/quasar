@@ -15,6 +15,7 @@ import (
 // restarts after a quiet period reaps every session in its first tick — before
 // any agent's reconnect can land, which is the failure this issue is about.
 func TestStaleSweepMeasuresFromBoot(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -49,6 +50,7 @@ func TestStaleSweepMeasuresFromBoot(t *testing.T) {
 // A stale sweep can read an online host just before a platform hold commits.
 // Its late offline projection must not erase the newly acquired restriction.
 func TestStaleSweepStatusProjectionKeepsNewRestriction(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -68,6 +70,7 @@ func TestStaleSweepStatusProjectionKeepsNewRestriction(t *testing.T) {
 // TestStaleSweepSkipsConnectedHost (#128): a connected agent is alive whatever
 // its heartbeat column says.
 func TestStaleSweepSkipsConnectedHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -92,6 +95,7 @@ func TestStaleSweepSkipsConnectedHost(t *testing.T) {
 // tell a live host from a dead one, so it must reap nothing rather than
 // everything.
 func TestStaleSweepWithoutConnectivityIsInert(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

@@ -12,6 +12,7 @@ import (
 )
 
 func TestHostReapPathsEndSessionsLikeTheSweep(t *testing.T) {
+	t.Parallel()
 	for name, reap := range map[string]func(*Coordinator, context.Context, string){
 		"disconnect": (*Coordinator).HostDisconnected,
 		"reconnect":  (*Coordinator).AgentReconnected,

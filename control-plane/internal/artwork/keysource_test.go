@@ -46,6 +46,7 @@ func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard,
 // rework. One long-lived source, never rebuilt, observed across a UI-equivalent
 // write and a clear.
 func TestProviderPicksUpAUISetKeyWithoutARestart(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	ctx := context.Background()
@@ -90,6 +91,7 @@ func TestProviderPicksUpAUISetKeyWithoutARestart(t *testing.T) {
 // operator who already set QUASAR_STEAMGRIDDB_API_KEY must not lose artwork,
 // and must be able to SEE that the env var is what is in effect.
 func TestEnvFallbackKeepsWorkingForAnExistingDeployment(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	ctx := context.Background()
@@ -128,6 +130,7 @@ func TestEnvFallbackKeepsWorkingForAnExistingDeployment(t *testing.T) {
 // provider off must not have it switched back on by someone typing a key into
 // the admin UI.
 func TestProviderOffSwitchOutranksAStoredKey(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	ctx := context.Background()
@@ -148,6 +151,7 @@ func TestProviderOffSwitchOutranksAStoredKey(t *testing.T) {
 // here would mean the server quietly uses a DIFFERENT credential than the one an
 // admin configured — precisely the surprise the facility exists to prevent.
 func TestAStoredKeyTheMasterKeyCannotOpenDoesNotSilentlyUseTheEnvVar(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	ctx := context.Background()
@@ -176,6 +180,7 @@ func TestAStoredKeyTheMasterKeyCannotOpenDoesNotSilentlyUseTheEnvVar(t *testing.
 // outbound throttle, so rebuilding it per call would let a sweep burst past the
 // provider's rate limit.
 func TestTheClientIsReusedWhileTheCredentialIsUnchanged(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	ctx := context.Background()
@@ -204,6 +209,7 @@ func TestTheClientIsReusedWhileTheCredentialIsUnchanged(t *testing.T) {
 // credential — that lookup is what makes a UI-set key take effect without a
 // restart, and the claim is deliberately about apps and outbound requests.)
 func TestTheSweeperDoesNothingWithoutAProvider(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	svc, err := New(NewStore(pool), t.TempDir(), Options{
@@ -236,6 +242,7 @@ func TestTheSweeperDoesNothingWithoutAProvider(t *testing.T) {
 // observed through the HTTP surface an admin actually uses: one running server,
 // one GET before and one after the secret is written.
 func TestTheArtworkEndpointReflectsAUISetKeyLive(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := secretStore(t, pool)
 	log := discardLog()

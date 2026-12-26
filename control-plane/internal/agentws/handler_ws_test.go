@@ -35,6 +35,7 @@ func websocketTestServer(t *testing.T, opts ...func(*Handler)) (*httptest.Server
 }
 
 func TestAgentRejectsBinaryRegister(t *testing.T) {
+	t.Parallel()
 	_, url := websocketTestServer(t)
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
@@ -71,6 +72,7 @@ func silentHold(t *testing.T, url string) time.Duration {
 // #627, #674: a peer that upgrades and never sends register holds an admission slot
 // until the server drops it, so that hold is the 5 s register window.
 func TestSilentAgentSocketIsDroppedQuickly(t *testing.T) {
+	t.Parallel()
 	_, url := websocketTestServer(t)
 	if held := silentHold(t, url); held < 4*time.Second || held > 7*time.Second {
 		t.Fatalf("silent peer held its slot for %s, want about 5s", held)
@@ -79,6 +81,7 @@ func TestSilentAgentSocketIsDroppedQuickly(t *testing.T) {
 
 // #674: an install with a pre-0.5.0 agent raises the window; the raise is honoured.
 func TestRaisedRegisterWindowIsHonoured(t *testing.T) {
+	t.Parallel()
 	_, url := websocketTestServer(t, func(h *Handler) { h.WithRegisterTimeout(7 * time.Second) })
 	if held := silentHold(t, url); held < 6500*time.Millisecond || held > 9*time.Second {
 		t.Fatalf("silent peer held its slot for %s, want about 7s", held)
@@ -86,6 +89,7 @@ func TestRaisedRegisterWindowIsHonoured(t *testing.T) {
 }
 
 func TestAgentRejectsOversizedRegister(t *testing.T) {
+	t.Parallel()
 	_, url := websocketTestServer(t)
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
@@ -154,6 +158,7 @@ func failedAgentRegister(t *testing.T, url string, headers map[string]string) {
 }
 
 func TestEnrollmentFailuresAreRateLimitedPreUpgradeAndIgnoreXFF(t *testing.T) {
+	t.Parallel()
 	// The nil pool makes every failed enrollment panic in enrollHost; net/http recovers and
 	// closes the socket, which is the failure this test counts. Keep the stacks out of the log.
 	h := NewHandler(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil)
@@ -176,6 +181,7 @@ func TestEnrollmentFailuresAreRateLimitedPreUpgradeAndIgnoreXFF(t *testing.T) {
 }
 
 func TestSuccessfulEnrollmentClearsPriorFailures(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewHandler(pool, log, nil, nil, nil, nil, nil)
@@ -256,6 +262,7 @@ func registerWithNodeSecret(t *testing.T, url, nodeName, secret string) map[stri
 // need the exemption — with a token configured the agent re-registers with it on the
 // next attempt, so a working re-enrollment costs one counted reject.
 func TestUnknownNodeSecretIsRefusedByCredentialAndStillCounted(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewHandler(pool, log, nil, nil, nil, nil, nil)
@@ -295,6 +302,7 @@ func TestUnknownNodeSecretIsRefusedByCredentialAndStillCounted(t *testing.T) {
 // A node_secret that is WRONG for a node_name this control plane does know is a
 // credential guess, and must keep spending the budget (the limiter's whole job).
 func TestWrongNodeSecretForAKnownHostStillSpendsTheBudget(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewHandler(pool, log, nil, nil, nil, nil, nil)
@@ -405,6 +413,7 @@ const loopbackKey = "127.0.0.1"
 // refusal and dials again must be refused at the upgrade. The two tests above
 // catch a reversion only under load; this one catches it every time.
 func TestRefusalIsCountedBeforeItIsWritten(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	h := NewHandler(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil)
 	t.Cleanup(h.Close)
@@ -435,6 +444,7 @@ func TestRefusalIsCountedBeforeItIsWritten(t *testing.T) {
 // A successful register clears the budget before `registered` is written. Clearing
 // it after would wipe failures the peer's next dials spent in between.
 func TestRegisterClearsTheBudgetBeforeRegisteredIsWritten(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	h := NewHandler(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil)
 	t.Cleanup(h.Close)

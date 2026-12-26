@@ -10,6 +10,7 @@ import (
 // user stopped holds console auto-start back; a user stopping a streamed session
 // must not.
 func TestConsoleSessionEndedHoldsOnlyAUserStoppedConsoleSession(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	coord := newTestCoordinator(t, NewStore(pool), nil, slog.Default())

@@ -19,6 +19,7 @@ import (
 // The stuck-start watchdog must drive the session terminal and release its
 // reservation, and tell the agent to tear down.
 func TestStuckStartTimeout(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 1) // single encode slot, so release is observable
@@ -69,6 +70,7 @@ func TestStuckStartTimeout(t *testing.T) {
 // TestStartReachesRunningBeforeTimeout: the happy path must NOT be reaped — a
 // session that reports running within the window is left alone by the watchdog.
 func TestStartReachesRunningBeforeTimeout(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 1)
@@ -101,6 +103,7 @@ func TestStartReachesRunningBeforeTimeout(t *testing.T) {
 // The watchdog's guard is checked under the row lock (#1761): a session that
 // reached running, or sits on another host, is not failed by it.
 func TestStillStartingOnGuardsTheWatchdogFail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 1)
@@ -135,6 +138,7 @@ func TestStillStartingOnGuardsTheWatchdogFail(t *testing.T) {
 // restart, so it holds and lets the agent's own list decide ~5 s later. This
 // test pins both halves — reconnect preserves, heartbeat reconciles.
 func TestAgentReconnectReconciliation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -191,6 +195,7 @@ func TestAgentReconnectReconciliation(t *testing.T) {
 // TestDoubleStopIdempotent: stopping an already-terminal session is a no-op that
 // returns the session unchanged (control-api.md idempotency).
 func TestDoubleStopIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -227,6 +232,7 @@ func TestDoubleStopIdempotent(t *testing.T) {
 // leaves the other running with its reservation intact (idempotent teardown is
 // per-session — P2-05 substrate).
 func TestStopOneDoesNotAffectAnother(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
