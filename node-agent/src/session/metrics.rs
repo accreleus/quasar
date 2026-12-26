@@ -43,10 +43,10 @@ const PROBE_UNMATCHED_STREAK_WARN: u64 = 120;
 
 /// A bounded sample buffer for one window of latency samples.
 ///
-/// Percentiles sort their input, so sample order carries no information — hence a flat
-/// ring with a write cursor rather than a `Vec` + `remove(0)`, which would be an O(n)
-/// memmove of up to [`STAGE_SAMPLE_CAP`] `f64`s on every push, on the streaming and RTP
-/// pacer threads.
+/// Percentiles sort their input, so a flat ring with a write cursor beats a `Vec` +
+/// `remove(0)` (which would be an O(n) memmove of up to [`STAGE_SAMPLE_CAP`] `f64`s on
+/// every push, on the streaming and RTP pacer threads). Callers that need chronological
+/// order (`snapshot_burst` on `queue_dwell_ms`) must read through [`Self::ordered_clone`].
 #[derive(Default)]
 struct SampleRing {
     buf: Vec<f64>,
@@ -63,10 +63,23 @@ impl SampleRing {
         }
     }
 
-    /// Take the window's samples, leaving the ring empty for the next window.
-    fn take(&mut self) -> Vec<f64> {
+    /// Swap the ring's backing buffer with `dst` (clearing `dst` first), leaving
+    /// the ring empty for the next window while recycling capacity across drains.
+    fn swap_into(&mut self, dst: &mut Vec<f64>) {
         self.cursor = 0;
-        std::mem::take(&mut self.buf)
+        dst.clear();
+        std::mem::swap(&mut self.buf, dst);
+    }
+
+    /// Non-destructive chronological copy for `snapshot_burst`.
+    fn ordered_clone(&self) -> Vec<f64> {
+        if self.cursor == 0 || self.buf.len() < STAGE_SAMPLE_CAP {
+            return self.buf.clone();
+        }
+        let mut out = Vec::with_capacity(self.buf.len());
+        out.extend_from_slice(&self.buf[self.cursor..]);
+        out.extend_from_slice(&self.buf[..self.cursor]);
+        out
     }
 }
 
@@ -92,18 +105,30 @@ impl Summary {
             return None;
         }
         let mut s = samples.to_vec();
+        Self::of_in_place(&mut s)
+    }
+
+    /// Compute mean/percentiles sorting `samples` in place, avoiding a copy when the
+    /// caller already owns a detached window buffer.
+    pub fn of_in_place(samples: &mut [f64]) -> Option<Summary> {
+        if samples.is_empty() {
+            return None;
+        }
         // total_cmp, never partial_cmp().unwrap() (#149): a NaN sample would panic
-        // inside the heartbeat drain and take the agent down.
-        s.sort_by(f64::total_cmp);
+        // inside the heartbeat drain and take the agent down. Unstable sort avoids
+        // allocating a scratch buffer above 512 samples (e.g. 120 fps = ~600 samples/window)
+        // and is bit-identical because values equal under total_cmp have identical bits.
+        samples.sort_unstable_by(f64::total_cmp);
+        let len = samples.len();
         let pct = |p: f64| {
-            let idx = ((p * (s.len() - 1) as f64).round() as usize).min(s.len() - 1);
-            s[idx]
+            let idx = ((p * (len - 1) as f64).round() as usize).min(len - 1);
+            samples[idx]
         };
         Some(Summary {
-            mean: s.iter().sum::<f64>() / s.len() as f64,
+            mean: samples.iter().sum::<f64>() / len as f64,
             p50: pct(0.50),
             p95: pct(0.95),
-            max: s[s.len() - 1],
+            max: samples[len - 1],
         })
     }
 }
@@ -446,6 +471,9 @@ pub struct SessionMetrics {
     hooks_ended: AtomicBool,
     /// Drain bookkeeping: the counter snapshot + instant of the last drain.
     last: Mutex<DrainSnapshot>,
+    /// Reusable drain-side buffers swapped with `pending`/`stage` at each heartbeat so
+    /// steady-state drains perform in-place percentile sorts with zero heap allocations.
+    drain_scratch: Mutex<DrainScratch>,
 }
 
 /// Encode-pairing FIFO + the window's encode-latency samples, behind one lock.
@@ -458,11 +486,11 @@ struct Pending {
 #[derive(Default)]
 struct StagePending {
     queue: VecDeque<Instant>,
-    queue_dwell_ms: Vec<f64>,
+    queue_dwell_ms: SampleRing,
     queue_level_max: u64,
     queue_drops: u64,
     last_pts_ns: Option<u64>,
-    pts_delta_ms: Vec<f64>,
+    pts_delta_ms: SampleRing,
     // ── latency probe (inert unless QUASAR_LATENCY_PROBE is on) ────────────────
     /// (buffer PTS ns, emit instant) recorded at the compositor src pad, matched at the
     /// encoder sink pad. Keyed on PTS, not FIFO order: the leaky queue between the two
@@ -591,6 +619,7 @@ impl SessionMetrics {
                 fec_video_bytes: 0,
                 fec_repair_bytes: 0,
             }),
+            drain_scratch: Mutex::new(DrainScratch::default()),
         }
     }
 
@@ -689,9 +718,6 @@ impl SessionMetrics {
         if let Some(last) = s.last_pts_ns {
             if pts >= last {
                 s.pts_delta_ms.push((pts - last) as f64 / 1_000_000.0);
-                if s.pts_delta_ms.len() > STAGE_SAMPLE_CAP {
-                    s.pts_delta_ms.remove(0);
-                }
             }
         }
         s.last_pts_ns = Some(pts);
@@ -712,9 +738,6 @@ impl SessionMetrics {
         if let Some(start) = s.queue.pop_front() {
             s.queue_dwell_ms
                 .push(now.saturating_duration_since(start).as_secs_f64() * 1000.0);
-            if s.queue_dwell_ms.len() > STAGE_SAMPLE_CAP {
-                s.queue_dwell_ms.remove(0);
-            }
         }
     }
 
@@ -909,6 +932,17 @@ impl SessionMetrics {
         self.rtp_bytes.fetch_add(bytes, Ordering::Relaxed);
         if marker {
             self.rtp_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Batched variant of [`Self::record_rtp_out`] for a GStreamer `BufferList` so a
+    /// multi-packet access unit touches the atomic counters at most once per list.
+    pub fn record_rtp_out_batch(&self, bytes: u64, frames: u64) {
+        if bytes > 0 {
+            self.rtp_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if frames > 0 {
+            self.rtp_frames.fetch_add(frames, Ordering::Relaxed);
         }
     }
 
@@ -1246,7 +1280,7 @@ impl SessionMetrics {
         };
         let (queue_dwell_ms, queue_level_max) = {
             let s = self.stage();
-            (s.queue_dwell_ms.clone(), s.queue_level_max)
+            (s.queue_dwell_ms.ordered_clone(), s.queue_level_max)
         };
         let gcc = f64::from_bits(self.gcc_estimate_kbps_bits.load(Ordering::Relaxed));
         BurstSnapshot {
@@ -1319,19 +1353,76 @@ impl SessionMetrics {
         let real_now = std::time::Instant::now();
         let drop_cutoff = real_now.checked_sub(DROP_TIMEOUT).unwrap_or(real_now);
         let mut frames_dropped = 0u64;
-        // One lock: take the window's samples and evict stale (dropped) entries.
-        let window_samples: Vec<f64> = {
-            let mut p = self.pending.lock().unwrap();
-            let samples = std::mem::take(&mut p.samples);
-            p.queue.retain(|t| {
-                if *t <= drop_cutoff {
-                    frames_dropped += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            samples
+        // Swap window buffers into drain-owned scratch under each short lock, then sort
+        // in place outside both locks so steady-state drains allocate zero vectors and
+        // never hold `pending`/`stage` during percentile sorting.
+        let (
+            summary,
+            pts_summary,
+            dwell_summary,
+            probe,
+            queue_level_max,
+            queue_drops,
+            probe_counters,
+        ) = {
+            let mut scratch = self.drain_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            scratch.prepare_for_swap();
+            {
+                let mut p = self.pending.lock().unwrap();
+                std::mem::swap(&mut p.samples, &mut scratch.encode_ms);
+                p.queue.retain(|t| {
+                    if *t <= drop_cutoff {
+                        frames_dropped += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let (queue_level_max, queue_drops, probe_counters) = {
+                let mut s = self.stage();
+                s.pts_delta_ms.swap_into(&mut scratch.pts_delta_ms);
+                s.queue_dwell_ms.swap_into(&mut scratch.queue_dwell_ms);
+                s.probe_cap_to_enc_ms.swap_into(&mut scratch.cap_to_enc);
+                s.probe_enc_out_to_send_ms
+                    .swap_into(&mut scratch.enc_out_to_send);
+                s.probe_pay_to_send_ms.swap_into(&mut scratch.pay_to_send);
+                s.probe_pts_to_emit_ms.swap_into(&mut scratch.pts_to_emit);
+                s.probe_frame_interval_ms
+                    .swap_into(&mut scratch.frame_interval);
+                let level = s.queue_level_max;
+                let drops = s.queue_drops;
+                let counters = ProbeCounters {
+                    active: s.probe_active,
+                    send_desyncs: s.probe_send_desyncs_window,
+                    pts_unmatched: s.probe_unmatched_window,
+                };
+                s.probe_send_desyncs_window = 0;
+                s.probe_unmatched_window = 0;
+                s.queue_level_max = s.queue.len() as u64;
+                s.queue_drops = 0;
+                (level, drops, counters)
+            };
+            let summary = Summary::of_in_place(&mut scratch.encode_ms);
+            let pts_summary = Summary::of_in_place(&mut scratch.pts_delta_ms);
+            let dwell_summary = Summary::of_in_place(&mut scratch.queue_dwell_ms);
+            let probe = ProbeSummaries {
+                cap_to_enc: Summary::of_in_place(&mut scratch.cap_to_enc),
+                enc_out_to_send: Summary::of_in_place(&mut scratch.enc_out_to_send),
+                pay_to_send: Summary::of_in_place(&mut scratch.pay_to_send),
+                pts_to_emit: Summary::of_in_place(&mut scratch.pts_to_emit),
+                frame_interval: Summary::of_in_place(&mut scratch.frame_interval),
+            };
+            scratch.clear_and_bound();
+            (
+                summary,
+                pts_summary,
+                dwell_summary,
+                probe,
+                queue_level_max,
+                queue_drops,
+                probe_counters,
+            )
         };
         // Fold in the overflow-resync drops (SO-08): cleared before this scan could see
         // them, genuine drops all the same.
@@ -1347,45 +1438,7 @@ impl SessionMetrics {
         } else {
             0.0
         };
-        let summary = Summary::of(&window_samples);
         let encode_ms = summary.map(|s| s.mean);
-        // Take the raw samples under the lock; sort them outside it. `Summary::of` sorts
-        // a copy of every vector (five probe stages plus two always-on, up to
-        // STAGE_SAMPLE_CAP each), and doing that while holding `stage` would block the
-        // compositor, encoder and RTP egress/pacer threads for the whole drain.
-        let (raw, queue_level_max, queue_drops, probe_counters) = {
-            let mut s = self.stage();
-            let raw = RawWindowSamples {
-                pts_delta_ms: std::mem::take(&mut s.pts_delta_ms),
-                queue_dwell_ms: std::mem::take(&mut s.queue_dwell_ms),
-                cap_to_enc: s.probe_cap_to_enc_ms.take(),
-                enc_out_to_send: s.probe_enc_out_to_send_ms.take(),
-                pay_to_send: s.probe_pay_to_send_ms.take(),
-                pts_to_emit: s.probe_pts_to_emit_ms.take(),
-                frame_interval: s.probe_frame_interval_ms.take(),
-            };
-            let level = s.queue_level_max;
-            let drops = s.queue_drops;
-            let counters = ProbeCounters {
-                active: s.probe_active,
-                send_desyncs: s.probe_send_desyncs_window,
-                pts_unmatched: s.probe_unmatched_window,
-            };
-            s.probe_send_desyncs_window = 0;
-            s.probe_unmatched_window = 0;
-            s.queue_level_max = s.queue.len() as u64;
-            s.queue_drops = 0;
-            (raw, level, drops, counters)
-        };
-        let pts_summary = Summary::of(&raw.pts_delta_ms);
-        let dwell_summary = Summary::of(&raw.queue_dwell_ms);
-        let probe = ProbeSummaries {
-            cap_to_enc: Summary::of(&raw.cap_to_enc),
-            enc_out_to_send: Summary::of(&raw.enc_out_to_send),
-            pay_to_send: Summary::of(&raw.pay_to_send),
-            pts_to_emit: Summary::of(&raw.pts_to_emit),
-            frame_interval: Summary::of(&raw.frame_interval),
-        };
 
         // 0 ⇒ ABR inactive ⇒ report None.
         let setpoint_raw = self.abr_setpoint_kbps.load(Ordering::Relaxed);
@@ -1566,10 +1619,12 @@ struct ProbeSummaries {
     frame_interval: Option<Summary>,
 }
 
-/// One window's raw samples, lifted out from under the `stage` lock so the
-/// percentile sorts happen without blocking the streaming and pacer threads.
+/// Reusable drain-side buffers swapped with `pending`/`stage` at each heartbeat so
+/// percentile sorting happens in place without blocking the streaming/pacer threads
+/// or reallocating every window.
 #[derive(Default)]
-struct RawWindowSamples {
+struct DrainScratch {
+    encode_ms: Vec<f64>,
     pts_delta_ms: Vec<f64>,
     queue_dwell_ms: Vec<f64>,
     cap_to_enc: Vec<f64>,
@@ -1577,6 +1632,27 @@ struct RawWindowSamples {
     pay_to_send: Vec<f64>,
     pts_to_emit: Vec<f64>,
     frame_interval: Vec<f64>,
+}
+
+impl DrainScratch {
+    fn prepare_for_swap(&mut self) {
+        self.encode_ms.clear();
+        self.pts_delta_ms.clear();
+        self.queue_dwell_ms.clear();
+        self.cap_to_enc.clear();
+        self.enc_out_to_send.clear();
+        self.pay_to_send.clear();
+        self.pts_to_emit.clear();
+        self.frame_interval.clear();
+    }
+
+    fn clear_and_bound(&mut self) {
+        self.prepare_for_swap();
+        // Bound recycled encode_ms capacity in case a long heartbeat gap caused a spike.
+        if self.encode_ms.capacity() > STAGE_SAMPLE_CAP {
+            self.encode_ms.shrink_to(STAGE_SAMPLE_CAP);
+        }
+    }
 }
 
 /// The probe's per-window diagnostic counters — the machine-readable reason a stage
@@ -1603,6 +1679,106 @@ mod tests {
         assert!((s.mean - 50.5).abs() < 0.01);
         assert!((s.p50 - 50.0).abs() <= 1.0);
         assert!((s.p95 - 95.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn summary_of_in_place_matches_summary_of() {
+        assert!(Summary::of_in_place(&mut []).is_none());
+        let cases: &[&[f64]] = &[
+            &[4.2],
+            &[12.5, 1.0, 8.3, 3.3, 19.7, 2.1, 7.0],
+            &[3.0, f64::NAN, 1.0, 2.0],
+        ];
+        for &case in cases {
+            let expected = Summary::of(case).unwrap();
+            let mut copy = case.to_vec();
+            let got = Summary::of_in_place(&mut copy).unwrap();
+            assert_eq!(got.mean.to_bits(), expected.mean.to_bits());
+            assert_eq!(got.p50.to_bits(), expected.p50.to_bits());
+            assert_eq!(got.p95.to_bits(), expected.p95.to_bits());
+            assert_eq!(got.max.to_bits(), expected.max.to_bits());
+        }
+    }
+
+    #[test]
+    fn sample_ring_ordered_clone_preserves_chronological_order() {
+        let mut ring = SampleRing::default();
+        for i in 0..10 {
+            ring.push(i as f64);
+        }
+        assert_eq!(
+            ring.ordered_clone(),
+            (0..10).map(|i| i as f64).collect::<Vec<_>>()
+        );
+
+        // Fill to exact cap (cursor wraps to 0) and then past cap.
+        for i in 10..STAGE_SAMPLE_CAP {
+            ring.push(i as f64);
+        }
+        assert_eq!(
+            ring.ordered_clone(),
+            (0..STAGE_SAMPLE_CAP).map(|i| i as f64).collect::<Vec<_>>()
+        );
+
+        for i in STAGE_SAMPLE_CAP..(STAGE_SAMPLE_CAP + 73) {
+            ring.push(i as f64);
+        }
+        let got = ring.ordered_clone();
+        assert_eq!(
+            got,
+            (73..(STAGE_SAMPLE_CAP + 73))
+                .map(|i| i as f64)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn record_rtp_out_batch_matches_per_packet_calls() {
+        let a = SessionMetrics::new("protective", 60);
+        let b = SessionMetrics::new("protective", 60);
+        let t0 = Instant::now();
+        let _ = a.drain_window(t0);
+        let _ = b.drain_window(t0);
+        for i in 0..10u64 {
+            a.record_rtp_out(1200 + i, i == 4 || i == 9);
+        }
+        let total_bytes: u64 = (0..10u64).map(|i| 1200 + i).sum();
+        b.record_rtp_out_batch(total_bytes, 2);
+        b.record_rtp_out_batch(0, 0);
+        let wa = a.drain_window(t0 + Duration::from_secs(1));
+        let wb = b.drain_window(t0 + Duration::from_secs(1));
+        assert_eq!(wa.rtp_fps.to_bits(), wb.rtp_fps.to_bits());
+        assert_eq!(wa.rtp_bitrate_kbps.to_bits(), wb.rtp_bitrate_kbps.to_bits());
+    }
+
+    #[test]
+    fn drain_window_recycles_and_bounds_scratch_capacity() {
+        let m = SessionMetrics::new("protective", 60);
+        let t0 = Instant::now();
+        for i in 0..300u64 {
+            let t = t0 + Duration::from_millis(i);
+            m.record_encode_in(t);
+            m.record_encode_out(t + Duration::from_millis(2), 1000);
+        }
+        let _ = m.drain_window(t0 + Duration::from_secs(5));
+        // Second window fills with 300 frames without dropping recycled scratch capacity.
+        for i in 0..300u64 {
+            let t = t0 + Duration::from_secs(5) + Duration::from_millis(i);
+            m.record_encode_in(t);
+            m.record_encode_out(t + Duration::from_millis(2), 1000);
+        }
+        let _ = m.drain_window(t0 + Duration::from_secs(10));
+        let cap_after_steady = m.pending.lock().unwrap().samples.capacity();
+        assert!(cap_after_steady >= 300);
+
+        // A huge burst shrinks back to STAGE_SAMPLE_CAP once drained.
+        for i in 0..(STAGE_SAMPLE_CAP as u64 + 500) {
+            let t = t0 + Duration::from_secs(10) + Duration::from_micros(i * 10);
+            m.record_encode_in(t);
+            m.record_encode_out(t + Duration::from_micros(5), 1000);
+        }
+        let _ = m.drain_window(t0 + Duration::from_secs(15));
+        assert!(m.drain_scratch.lock().unwrap().encode_ms.capacity() <= STAGE_SAMPLE_CAP);
     }
 
     // ── Amendment 85: FEC telemetry ───────────────────────────────────────────
