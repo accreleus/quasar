@@ -13,7 +13,7 @@
 import { Fragment, memo, useEffect, useState } from "react";
 import { SCALING_MODES, type ScalingMode } from "../../../../settings/displayPreferences";
 import { EMPTY_SNAPSHOT, type TelemetrySnapshot } from "../../../../webrtc/telemetry";
-import { Switch } from "../../../../components/TextField";
+import { Switch } from "../../../../components/Switch";
 import { IconGamepadLarge } from "../icons";
 import type { TelemetryRegistrar } from "../HudBar";
 import { isStandardMapping } from "../../../../input/capture";

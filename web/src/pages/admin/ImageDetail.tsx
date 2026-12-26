@@ -19,7 +19,7 @@ import { LoadingState } from "../../components/LoadingState";
 import { Modal } from "../../components/Modal";
 import { PageHeader } from "../../components/PageHeader";
 import { ResourceStates } from "../../components/ResourceStates";
-import { Switch } from "../../components/TextField";
+import { Switch } from "../../components/Switch";
 import { Table, type TableColumn } from "../../components/Table";
 import { useToast } from "../../components/Toast";
 import { useFleetContext } from "../../lib/fleet/FleetContext";

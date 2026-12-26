@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import type { CatalogImage } from "../../../api/types";
 import * as adminApi from "../../../api/admin";
-import { Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
 import { ResourceStates } from "../../../components/ResourceStates";
 import { useResource } from "../../../lib/resource/react";
 import type { UseSettingsResult } from "../settings/useSettings";

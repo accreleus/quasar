@@ -13,7 +13,8 @@
 
 import { lazy, Suspense } from "react";
 import { SegmentedControl } from "../../../components/SegmentedControl";
-import { SelectField, Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
+import { SelectField } from "../../../components/TextField";
 import { useOverlayPreferences } from "../../../settings/OverlayPreferencesContext";
 import {
   STRIP_ITEMS,

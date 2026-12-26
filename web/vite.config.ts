@@ -109,7 +109,9 @@ function operatorScripts(): Plugin {
 // not. Left to the default split it is a dozen tiny chunks every console page
 // waits on; grouped it is one. The `$initial` group outranks it, so a module the
 // library page imports stays with the entry even if it matches here.
-const CONSOLE_SHARED = /\/src\/(components\/(Bar|PageHeader|LoadingState|ResourceStates|Table)\.tsx|components\/shell\/(ConsoleShell|Rail|Topbar|sectionHead)\.tsx|components\/shell\/(sectionTabs|settingsSearch\/place)\.ts|lib\/format\/(bytes|duration|relativeTime)\.ts|lib\/formatLegacy\.ts|lib\/region\/(options|zoneTable|zones)\.ts|input\/mouseScale\.ts|pages\/app\/account\/device\.ts)$/;
+// Session-only modules (e.g. input/mouseScale.ts) and Switch.tsx stay out so
+// /app/session never pulls the console shell or admin-shared chunks.
+const CONSOLE_SHARED = /\/src\/(components\/(Bar|PageHeader|LoadingState|ResourceStates|Table|TextField)\.tsx|components\/shell\/(ConsoleShell|Rail|Topbar|sectionHead)\.tsx|components\/shell\/(sectionTabs|settingsSearch\/place)\.ts|lib\/format\/(bytes|duration|relativeTime)\.ts|lib\/formatLegacy\.ts|lib\/region\/(options|zoneTable|zones)\.ts|pages\/app\/account\/device\.ts)$/;
 
 // What the lazy setup wizard shares with the admin pages: one chunk instead of
 // several, reached by the /admin route preload through the admin layout's imports.
@@ -126,6 +128,26 @@ const ROUTE_PRELOADS: Record<string, string> = {
   "/login": "src/pages/LoginPage.tsx",
 };
 
+// What a signed-in player downloads for /app/session on top of the /app entry:
+// SessionPage, hud, and their small shared helpers, gzipped (level 6) and
+// brotli-11. Keeps admin-shared, console, and metricsManifest out of the play
+// path (~3% headroom over the measured 96.7 KB gz / 84.7 KB br).
+const SESSION_PRELOAD_BUDGET_GZIP_BYTES = 99_600;
+const SESSION_PRELOAD_BUDGET_BROTLI_BYTES = 87_300;
+const SESSION_PRELOAD_FORBIDDEN = ["admin-shared-", "console-", "metricsManifest-"];
+
+function compressSizes(buf: Buffer): { gz: number; br: number } {
+  return {
+    gz: zlib.gzipSync(buf, { level: 6 }).length,
+    br: zlib.brotliCompressSync(buf, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+        [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
+      },
+    }).length,
+  };
+}
 // The script is emitted as an asset and loaded with <script src>, never inlined:
 // the control plane's CSP allows 'self' plus two hashes for index.html's own
 // anti-FOUC scripts, and this one names hashed chunks, so no fixed hash could pin it.
@@ -189,6 +211,41 @@ function routePreloads(): Plugin {
         files.filter((f) => !(f.slice(1) in bundle)).map((f) => `${prefix}: ${f}`),
       );
       if (missing.length) throw new Error(`quasar-route-preloads: the preload script names files the build does not emit (each would 404): ${missing.join(", ")}`);
+
+      const sessionFiles = map["/app/session"];
+      if (!sessionFiles || sessionFiles.length === 0) {
+        throw new Error("quasar-route-preloads: missing /app/session route preload entry; update the session preload budget check in web/vite.config.ts.");
+      }
+      const forbidden = sessionFiles.filter((f) =>
+        SESSION_PRELOAD_FORBIDDEN.some((stem) => f.includes(`/assets/${stem}`)),
+      );
+      if (forbidden.length) {
+        throw new Error(
+          `quasar-route-preloads: /app/session preloads forbidden chunk(s): ${forbidden.join(", ")}. ` +
+            "Keep admin-shared, console, and metricsManifest off the live session startup path.",
+        );
+      }
+      let sessionGz = 0;
+      let sessionBr = 0;
+      for (const f of sessionFiles) {
+        const out = bundle[f.slice(1)];
+        const buf = Buffer.from(out.type === "chunk" ? out.code : out.source);
+        const sz = compressSizes(buf);
+        sessionGz += sz.gz;
+        sessionBr += sz.br;
+      }
+      if (sessionGz > SESSION_PRELOAD_BUDGET_GZIP_BYTES) {
+        throw new Error(
+          `quasar-route-preloads: /app/session preload is ${sessionGz} B gzip, over the ${SESSION_PRELOAD_BUDGET_GZIP_BYTES} B budget. ` +
+            "Check what SessionPage or hud newly imports, or raise SESSION_PRELOAD_BUDGET_GZIP_BYTES with a reason in the commit.",
+        );
+      }
+      if (sessionBr > SESSION_PRELOAD_BUDGET_BROTLI_BYTES) {
+        throw new Error(
+          `quasar-route-preloads: /app/session preload is ${sessionBr} B brotli, over the ${SESSION_PRELOAD_BUDGET_BROTLI_BYTES} B budget. ` +
+            "Check what SessionPage or hud newly imports, or raise SESSION_PRELOAD_BUDGET_BROTLI_BYTES with a reason in the commit.",
+        );
+      }
     },
   };
 }
@@ -320,14 +377,9 @@ function entryBudget(): Plugin {
         const out = bundle[f];
         if (!out) throw new Error(`quasar-entry-budget: ${f} is imported by the entry but not in the bundle`);
         const buf = Buffer.from(out.type === "chunk" ? out.code : out.source);
-        totalGz += zlib.gzipSync(buf, { level: 6 }).length;
-        totalBr += zlib.brotliCompressSync(buf, {
-          params: {
-            [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-            [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
-            [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
-          },
-        }).length;
+        const sz = compressSizes(buf);
+        totalGz += sz.gz;
+        totalBr += sz.br;
       }
       if (totalGz > ENTRY_BUDGET_GZIP_BYTES) {
         throw new Error(
