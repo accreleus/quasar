@@ -96,6 +96,59 @@ fn bench_hot_path(c: &mut Criterion) {
             old.record_out(black_box(out_at), black_box(40_000));
         });
     });
+
+    // Group B (#9b) baseline: 5 s heartbeat drain with 300 frames across encode +
+    // compositor + queue + all 5 latency-probe stages.
+    let m_drain = SessionMetrics::new("protective", 60);
+    let mut drain_at = base;
+    c.bench_function("drain_window_300_with_probes", |b| {
+        b.iter(|| {
+            for i in 0..300u64 {
+                let t = drain_at + Duration::from_micros(i * 16_667);
+                let pts = i * 16_667_000;
+                m_drain.record_compositor_frame(Some(pts));
+                m_drain.record_queue_in(t, 2);
+                m_drain.record_queue_out(t + Duration::from_micros(600));
+                m_drain.record_encode_in(t + Duration::from_micros(700));
+                m_drain.record_encode_out(t + Duration::from_micros(3_900), 40_000);
+                m_drain.probe_record_compositor_emit(Some(pts), t, Some(pts + 400_000));
+                m_drain.probe_record_encode_in(Some(pts), t + Duration::from_micros(700));
+                m_drain.probe_record_enc_out(t + Duration::from_micros(3_900));
+                m_drain.probe_record_send(t + Duration::from_micros(4_500), 0.4);
+            }
+            drain_at += Duration::from_secs(5);
+            black_box(m_drain.drain_window(drain_at))
+        });
+    });
+
+    // Group B (#9b) baseline: compositor + queue pushes when buffers are at STAGE_SAMPLE_CAP
+    // (2048 samples), exercising the O(n) Vec::remove(0) vs O(1) SampleRing hot path.
+    let m_ovf = SessionMetrics::new("protective", 60);
+    let mut pts_ns = 0u64;
+    for _ in 0..2_100 {
+        pts_ns += 16_667_000;
+        m_ovf.record_compositor_frame(Some(pts_ns));
+        m_ovf.record_queue_in(base, 1);
+        m_ovf.record_queue_out(out_at);
+    }
+    c.bench_function("record_stage_overflow_2048", |b| {
+        b.iter(|| {
+            pts_ns += 16_667_000;
+            m_ovf.record_compositor_frame(black_box(Some(pts_ns)));
+            m_ovf.record_queue_in(black_box(base), 1);
+            m_ovf.record_queue_out(black_box(out_at));
+        });
+    });
+
+    // Group B (#9b) baseline: 10-packet RTP BufferList accounting.
+    let m_rtp = SessionMetrics::new("protective", 60);
+    c.bench_function("record_rtp_out_10pkt_list", |b| {
+        b.iter(|| {
+            for i in 0..10u64 {
+                m_rtp.record_rtp_out(black_box(1200), black_box(i == 9));
+            }
+        });
+    });
 }
 
 criterion_group!(benches, bench_hot_path);

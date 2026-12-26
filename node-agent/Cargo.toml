@@ -167,6 +167,10 @@ gstreamer-base = "0.25"
 name = "encode_metrics"
 harness = false
 
+[[bench]]
+name = "webtransport_hot"
+harness = false
+
 # RH-07 #408: one behavioural suite for every engine mode. Its own harness reports a
 # capability a target lacks as a skip with the reason, which libtest cannot.
 [[test]]
