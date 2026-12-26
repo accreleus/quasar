@@ -24,6 +24,10 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Fixed
+
+- **WebTransport input:** a reliable gamepad state that replaces a settling stick datagram is repeated after the settle window, so a late datagram arriving after a controller unplugs cannot leave the stick deflected.
+
 ## 0.6.8 — 2026-12-25
 
 ### Upgrading

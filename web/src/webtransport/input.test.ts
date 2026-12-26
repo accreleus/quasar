@@ -153,7 +153,7 @@ describe("the WebTransport input sender", () => {
       sender.dispose();
     });
 
-    it("sends nothing later when a reliable message already carried the newest state", () => {
+    it("repeats a reliable gp that replaced a settling datagram, and nothing else", () => {
       const { log, sender } = recordingWire();
       sender.send({ t: "gp", i: 0, buttons: [0], axes: [0] });
       sender.send({ t: "gp", i: 0, buttons: [0], axes: [0.5] });
@@ -161,8 +161,30 @@ describe("the WebTransport input sender", () => {
       sender.send({ t: "ma", x: 0.3, y: 0.3 });
       sender.send({ t: "mb", button: 272, pressed: true }); // repeats the position at once
       const sent = log.length;
-      vi.advanceTimersByTime(1000);
+      vi.advanceTimersByTime(99);
       expect(log).toHaveLength(sent);
+      vi.advanceTimersByTime(1);
+      expect(log.slice(sent)).toEqual([{ path: "reliable", json: JSON.stringify({ t: "gp", i: 0, buttons: [1], axes: [0.5] }) }]);
+      vi.advanceTimersByTime(1000);
+      expect(log).toHaveLength(sent + 1);
+      sender.dispose();
+    });
+
+    it("repeats an all-rest gp after a controller unplugs so a late stick datagram cannot strand it", () => {
+      const { log, sender } = recordingWire();
+      const pad = (buttons: number[], axes: number[]): InputMsg => ({ t: "gp", i: 0, buttons, axes });
+      sender.send(pad([1, 0], [0, 0])); // button held, reliable
+      sender.send(pad([1, 0], [0.8, -0.6])); // stick datagram in flight
+      sender.send(pad([0, 0], [0, 0])); // controller unplugs: all-rest, reliable
+      vi.advanceTimersByTime(100);
+      expect(log.map((l) => `${l.path}:${l.json}`)).toEqual([
+        'reliable:{"t":"gp","i":0,"buttons":[1,0],"axes":[0,0]}',
+        'datagram:{"t":"gp","i":0,"buttons":[1,0],"axes":[0.8,-0.6]}',
+        'reliable:{"t":"gp","i":0,"buttons":[0,0],"axes":[0,0]}',
+        'reliable:{"t":"gp","i":0,"buttons":[0,0],"axes":[0,0]}',
+      ]);
+      vi.advanceTimersByTime(1000);
+      expect(log).toHaveLength(4);
       sender.dispose();
     });
 
