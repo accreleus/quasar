@@ -612,10 +612,13 @@ pub(super) fn attach_rtp_out_probe(pay: &gst::Element, state: Arc<SessionMetrics
                     let (bytes, marker) = rtp_packet_stats(buffer);
                     state.record_rtp_out(bytes, marker);
                 } else if let Some(list) = info.buffer_list() {
+                    let (mut bytes, mut frames) = (0u64, 0u64);
                     for buffer in list.iter() {
-                        let (bytes, marker) = rtp_packet_stats(buffer);
-                        state.record_rtp_out(bytes, marker);
+                        let (pkt_bytes, marker) = rtp_packet_stats(buffer);
+                        bytes += pkt_bytes;
+                        frames += u64::from(marker);
                     }
+                    state.record_rtp_out_batch(bytes, frames);
                 }
                 gst::PadProbeReturn::Ok
             },

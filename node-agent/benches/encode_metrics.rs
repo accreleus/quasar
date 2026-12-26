@@ -140,13 +140,23 @@ fn bench_hot_path(c: &mut Criterion) {
         });
     });
 
-    // Group B (#9b) baseline: 10-packet RTP BufferList accounting.
+    // Group B (#9b): 10-packet RTP BufferList accounting (per-packet vs batched).
     let m_rtp = SessionMetrics::new("protective", 60);
     c.bench_function("record_rtp_out_10pkt_list", |b| {
         b.iter(|| {
             for i in 0..10u64 {
                 m_rtp.record_rtp_out(black_box(1200), black_box(i == 9));
             }
+        });
+    });
+    c.bench_function("record_rtp_out_10pkt_batch", |b| {
+        b.iter(|| {
+            let (mut bytes, mut frames) = (0u64, 0u64);
+            for i in 0..10u64 {
+                bytes += black_box(1200u64);
+                frames += u64::from(black_box(i == 9));
+            }
+            m_rtp.record_rtp_out_batch(bytes, frames);
         });
     });
 }
