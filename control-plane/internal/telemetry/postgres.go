@@ -240,22 +240,29 @@ func (s *postgres) Recent(ctx context.Context, sessionID string, limit int32, so
 	return out, next, nil
 }
 
+// latestPerSessionSQL probes session_metrics per (session, source) via LATERAL
+// LIMIT 1 instead of scanning and sorting every stored sample for the requested
+// sessions. Uses session_metrics_session_ts_idx on 0.6.9 (and will use the
+// composite (session_id, source, ts_unix_ms DESC) index once added on 0.6.10).
+const latestPerSessionSQL = `
+	SELECT m.session_id::text, m.source, m.ts_unix_ms, m.metrics
+	FROM (SELECT DISTINCT sid FROM unnest($1::uuid[]) AS sid) s
+	CROSS JOIN (VALUES ('agent'), ('browser')) AS src(source)
+	CROSS JOIN LATERAL (
+		SELECT session_id, source, ts_unix_ms, metrics
+		FROM session_metrics
+		WHERE session_id = s.sid AND source = src.source
+		ORDER BY ts_unix_ms DESC
+		LIMIT 1
+	) m
+`
+
 func (s *postgres) LatestPerSession(ctx context.Context, sessionIDs []string) (map[string]Latest, error) {
 	out := make(map[string]Latest)
 	if len(sessionIDs) == 0 {
 		return out, nil
 	}
-	// DISTINCT ON picks the newest row per (session, source) in one pass — no
-	// N+1. No created_at tiebreak (#148): it is not in the index, so including
-	// it forced a full re-sort per admin list load; ts_unix_ms is the
-	// authoritative sample clock.
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (session_id, source)
-		       session_id::text, source, ts_unix_ms, metrics
-		FROM session_metrics
-		WHERE session_id = ANY($1::uuid[])
-		ORDER BY session_id, source, ts_unix_ms DESC
-	`, sessionIDs)
+	rows, err := s.pool.Query(ctx, latestPerSessionSQL, sessionIDs)
 	if err != nil {
 		return nil, fmt.Errorf("query latest metrics: %w", err)
 	}

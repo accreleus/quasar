@@ -146,14 +146,8 @@ func BenchmarkLatestPerSession_100x500(b *testing.B) {
 	}
 }
 
-// latestPerSessionExplainSQL mirrors LatestPerSession's SQL in postgres.go so
-// the benchmark logs the exact production query plan.
+// latestPerSessionExplainSQL returns LatestPerSession's live SQL from
+// postgres.go so the benchmark always logs the exact production query plan.
 func latestPerSessionExplainSQL() string {
-	return `
-		SELECT DISTINCT ON (session_id, source)
-		       session_id::text, source, ts_unix_ms, metrics
-		FROM session_metrics
-		WHERE session_id = ANY($1::uuid[])
-		ORDER BY session_id, source, ts_unix_ms DESC
-	`
+	return latestPerSessionSQL
 }
