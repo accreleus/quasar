@@ -169,3 +169,49 @@ func TestSPAHandler_RealStaticFile(t *testing.T) {
 		t.Fatalf("want 200 for favicon.ico, got %d", rr.Code)
 	}
 }
+
+func TestSPAHandler_PrecompressedAssetsWithoutPlay(t *testing.T) {
+	root := buildWebRoot(t)
+	// A body > 1400 B so Compress() would live-gzip it if prepareStatic didn't
+	// already set Content-Encoding.
+	rawJS := make([]byte, 4096)
+	for i := range rawJS {
+		rawJS[i] = 'a'
+	}
+	must(t, os.WriteFile(filepath.Join(root, "assets", "app-xyz.js"), rawJS, 0o644))
+	must(t, os.WriteFile(filepath.Join(root, "assets", "app-xyz.js.br"), []byte("precompressed-br"), 0o644))
+	must(t, os.WriteFile(filepath.Join(root, "assets", "app-xyz.js.gz"), []byte("precompressed-gz"), 0o644))
+
+	// Behind Compress(), just like the production mux.
+	h := httpx.Compress(httpx.SPAHandler(root, true, testConnectSrc))
+
+	for _, tc := range []struct {
+		name, path, accept, wantEnc, wantBody string
+	}{
+		{"prefers br over gzip", "/assets/app-xyz.js", "gzip, deflate, br", "br", "precompressed-br"},
+		{"serves gz when client lacks br", "/assets/app-xyz.js", "gzip", "gzip", "precompressed-gz"},
+		{"serves identity when client accepts none", "/assets/app-xyz.js", "", "", string(rawJS)},
+		{"bandwidth probe stays uncompressed", "/assets/app-xyz.js?probe=1", "gzip, br", "", string(rawJS)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.accept != "" {
+				req.Header.Set("Accept-Encoding", tc.accept)
+			}
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if got := rr.Header().Get("Content-Encoding"); got != tc.wantEnc {
+				t.Errorf("Content-Encoding = %q, want %q", got, tc.wantEnc)
+			}
+			if got := rr.Body.String(); got != tc.wantBody {
+				t.Errorf("body len=%d, want len=%d", len(got), len(tc.wantBody))
+			}
+			if cc := rr.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+				t.Errorf("Cache-Control = %q, want immutable", cc)
+			}
+		})
+	}
+}

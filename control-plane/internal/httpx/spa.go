@@ -24,9 +24,13 @@ const (
 // MIME-blocks the module script and yields a blank page with no console error.
 //
 // A web root that also holds play.html gets a second document (#1766): /play and
-// /play/* serve it, its files live under <webRoot>/play/ (hashed ones in
-// play/assets/), and static files may have .br/.gz siblings. play=false answers
-// /play with the app instead. Without play.html none of this applies.
+// /play/* serve it and its files live under <webRoot>/play/ (hashed ones in
+// play/assets/). play=false answers /play with the app instead. Without play.html
+// none of the /play routing applies.
+//
+// Any static file (SPA assets and /play assets alike) may have precompressed
+// .br/.gz siblings; prepareStatic serves them when the client accepts the
+// encoding and the request is not a bandwidth probe.
 //
 // connectSrc gives a document's connect-src value (ConnectSrc). Its other files keep
 // 'self': hashed ones are cached for a year, and so is the policy a worker script carries.
@@ -48,7 +52,7 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 		hasPlay := isRegularFile(playIndex)
 		candidate := filepath.Join(webRoot, cleanPath)
 		serveStatic := func() {
-			if hasPlay && prepareStatic(w, r, candidate) {
+			if prepareStatic(w, r, candidate) {
 				return
 			}
 			fs.ServeHTTP(w, r)
