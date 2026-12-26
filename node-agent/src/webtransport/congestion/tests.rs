@@ -12054,3 +12054,274 @@ fn sim_gop_clock_advances_across_stall_guard_skips_matching_forced_keyframe_trac
     );
     assert_eq!(s.since_key, 0);
 }
+
+// ── Area #3 differential-replay equivalence tests ───────────────────────────────
+
+/// Faithful pre-optimization reference scan of all `LOG` slots.
+fn legacy_window_stats(log: &SendLog, lo: u64, hi: u64) -> (bool, u64, u64) {
+    let window = |s: &&Slot| s.sent_us > lo && s.sent_us <= hi;
+    let key_sent = log.slots.iter().filter(window).any(|s| s.key);
+    let (sent, probe) = log
+        .slots
+        .iter()
+        .filter(|s| s.bytes > 0 && !s.resend && s.status != Status::Outage)
+        .filter(window)
+        .fold((0u64, 0u64), |(v, p), s| match s.probe {
+            true => (v, p + u64::from(s.bytes)),
+            false => (v + u64::from(s.bytes), p),
+        });
+    (key_sent, sent, probe)
+}
+
+/// Faithful pre-optimization reference `delivered_kbps` / `gap_us` calculation.
+fn legacy_delivered(
+    arrivals: &VecDeque<(u64, u32, u64)>,
+    rate_kbps: Option<f64>,
+) -> (u64, Option<f64>) {
+    let mut gap_us = 0u64;
+    let delivered = rate_kbps.and_then(|r| {
+        let mut order: Vec<(u64, u64)> = arrivals.iter().map(|&(t, _, s)| (t, s)).collect();
+        order.sort_unstable();
+        let mut excess: Vec<u64> = order
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).saturating_sub(w[1].1.saturating_sub(w[0].1)))
+            .collect();
+        excess.sort_unstable_by(|a, b| b.cmp(a));
+        gap_us = excess.iter().take(GAPS_TAKEN_OUT).sum();
+        let span = order.last()?.0 - order.first()?.0;
+        (span > gap_us).then(|| r * span as f64 / (span - gap_us) as f64)
+    });
+    (gap_us, delivered)
+}
+
+#[test]
+fn send_log_window_stats_matches_legacy_full_scan_across_wraps_skips_and_outages() {
+    let start = Instant::now();
+    let mut log = SendLog::new(start);
+    let mut buf = vec![0u8; 1100];
+
+    let mut write_pkt = |log: &mut SendLog,
+                         seq: u32,
+                         at_us: u64,
+                         len: usize,
+                         resend: bool,
+                         key: bool,
+                         probe: bool| {
+        buf.resize(len, 0xAB);
+        buf[0] = 0x01;
+        buf[1..5].copy_from_slice(&seq.to_le_bytes());
+        let at = start + Duration::from_micros(at_us);
+        if probe {
+            log.record_probe(&buf, at);
+        } else {
+            log.record_handed(&buf, at, at, resend, key);
+        }
+    };
+
+    // 1. Sequence wrap around u32::MAX with audio sequence skips, resends, keyframes, probes,
+    //    and duplicate writes at identical timestamps.
+    let mut seq = u32::MAX.wrapping_sub(500);
+    let mut t_us = 1_000u64;
+    for i in 0..2_000u32 {
+        if i.is_multiple_of(17) {
+            // Audio consumes a pkt_seq without recording into SendLog.
+            seq = seq.wrapping_add(1);
+        }
+        let len = 400 + ((i as usize * 37) % 700);
+        let resend = i.is_multiple_of(23);
+        let key = i.is_multiple_of(120);
+        let probe = i.is_multiple_of(31) && !resend && !key;
+        write_pkt(&mut log, seq, t_us, len, resend, key, probe);
+        if i.is_multiple_of(97) {
+            // Synthetic duplicate seq at identical timestamp.
+            write_pkt(&mut log, seq, t_us, len - 10, false, false, false);
+        }
+        if i.is_multiple_of(41) {
+            if let Some(s) = log.slot(seq) {
+                s.status = Status::Outage;
+            }
+        }
+        seq = seq.wrapping_add(1);
+        if !i.is_multiple_of(5) {
+            t_us += 150;
+        }
+    }
+
+    for &(lo, hi) in &[
+        (0, t_us),
+        (1_000, 1_000),
+        (1_000, 50_000),
+        (25_000, 120_000),
+        (t_us.saturating_sub(10_000), t_us + 5_000),
+        (t_us, t_us + 10_000),
+    ] {
+        assert_eq!(
+            log.window_stats(lo, hi),
+            legacy_window_stats(&log, lo, hi),
+            "mismatch on wrap/skip window ({lo}, {hi}]"
+        );
+    }
+
+    // 2. Exceed LOG = 65,536 writes WITH skipped slots so live older entries remain in `slots`
+    //    while `history` triggers compaction (> HISTORY_COMPACT_AT). Also force `next_gen` wrap.
+    log.next_gen = u32::MAX - 25;
+    let mut seq2 = 10_000u32;
+    for i in 0..(LOG as u32 + 22_000) {
+        // Leave slot 0 alive forever by skipping every multiple of LOG.
+        if (seq2 as usize).is_multiple_of(LOG) {
+            seq2 = seq2.wrapping_add(1);
+        }
+        if i.is_multiple_of(13) {
+            // Skip occasional slots (audio) to exercise non-contiguous overwrites.
+            seq2 = seq2.wrapping_add(1);
+            if (seq2 as usize).is_multiple_of(LOG) {
+                seq2 = seq2.wrapping_add(1);
+            }
+        }
+        let len = 500 + ((i as usize) % 600);
+        write_pkt(
+            &mut log,
+            seq2,
+            t_us,
+            len,
+            i.is_multiple_of(29),
+            i.is_multiple_of(500),
+            i.is_multiple_of(43) && !i.is_multiple_of(29),
+        );
+        if i.is_multiple_of(67) {
+            if let Some(s) = log.slot(seq2) {
+                s.status = Status::Outage;
+            }
+        }
+        seq2 = seq2.wrapping_add(1);
+        t_us += 10;
+    }
+
+    assert!(log.history.len() <= HISTORY_COMPACT_AT);
+    for &(lo, hi) in &[
+        (0, t_us),
+        (1_000, 100_000),
+        (t_us - 500_000, t_us),
+        (t_us - 50_000, t_us - 10_000),
+        (t_us - 1_000, t_us),
+    ] {
+        assert_eq!(
+            log.window_stats(lo, hi),
+            legacy_window_stats(&log, lo, hi),
+            "mismatch after >LOG compaction + gen wrap on ({lo}, {hi}]"
+        );
+    }
+}
+
+#[test]
+fn differential_replay_measure_matches_legacy_bit_for_bit() {
+    let start = Instant::now();
+    let mut now = start;
+    let mut log = SendLog::new(start);
+    let mut est = Estimator::new(50_000.0, start);
+    let mut pkt_seq = u32::MAX.wrapping_sub(300); // cross u32::MAX mid-replay
+    let mut buf = vec![0u8; 1148];
+
+    // Simple deterministic LCG for reproducible chaos (reordering, delay spikes, loss, probes, resends).
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+
+    for report_idx in 0..80u32 {
+        let count = 60 + (next_u64() % 90) as usize;
+        let first_seq = pkt_seq;
+        let step_us = 50_000u64 / count as u64;
+        let base_t = now;
+        let mut arrivals = Vec::with_capacity(count);
+        let delay_spike_us = if report_idx % 15 == 7 { 80_000u64 } else { 0 };
+        let blackout = report_idx == 40;
+
+        for i in 0..count {
+            let seq = pkt_seq;
+            pkt_seq = pkt_seq.wrapping_add(1);
+            let is_audio = next_u64().is_multiple_of(19);
+            if !is_audio {
+                let len = 300 + (next_u64() % 848) as usize;
+                buf.resize(len, 0x55);
+                buf[0] = 0x01;
+                buf[1..5].copy_from_slice(&seq.to_le_bytes());
+                let at = base_t + Duration::from_micros(i as u64 * step_us);
+                let resend = next_u64().is_multiple_of(17);
+                let key = i == 0 && report_idx.is_multiple_of(4);
+                let probe = !resend && !key && next_u64().is_multiple_of(13);
+                if probe {
+                    log.record_probe(&buf, at);
+                } else {
+                    log.record_handed(&buf, at, at, resend, key);
+                }
+            }
+            let lost = blackout || next_u64().is_multiple_of(20);
+            if lost {
+                arrivals.push(NOT_RECEIVED);
+            } else {
+                // Inject occasional reordering and delay steps.
+                let jitter = (next_u64() % 40) as i64 - 20;
+                let base_unit = ((i as u64 * step_us + delay_spike_us) / UNIT_US) as i64;
+                arrivals.push((base_unit + jitter).clamp(0, (NOT_RECEIVED - 1) as i64) as u16);
+            }
+        }
+
+        now = base_t + Duration::from_millis(50);
+        let ref_us = base_t.duration_since(start).as_micros() as u64 + 12_000;
+        let fb = Feedback {
+            first_pkt_seq: first_seq,
+            ref_us,
+            arrivals,
+        };
+
+        let m = est.measure(&fb, &mut log, now);
+
+        // Compare delivered_kbps + gap_us bit-for-bit against legacy Vec+sort reference.
+        let (ref_gap, ref_delivered) = legacy_delivered(&est.arrivals, m.rate_kbps);
+        assert_eq!(m.gap_us, ref_gap, "report {report_idx}: gap_us mismatch");
+        assert_eq!(
+            m.delivered_kbps.map(f64::to_bits),
+            ref_delivered.map(f64::to_bits),
+            "report {report_idx}: delivered_kbps bit mismatch"
+        );
+
+        // Compare key_sent, sent_kbps, probe_sent_kbps bit-for-bit against legacy full-slot scan.
+        let first_sent = est.arrivals.iter().map(|a| a.2).min();
+        let last_sent = est.arrivals.iter().map(|a| a.2).max();
+        let (ref_key, ref_sent_kbps, ref_probe_kbps) =
+            match (m.fresh, m.rate_kbps, first_sent, last_sent) {
+                (true, Some(_), Some(lo), Some(hi)) if hi > lo => {
+                    let (k, s, p) = legacy_window_stats(&log, lo, hi);
+                    let kbps = |b: u64| b as f64 * 8.0 * 1000.0 / (hi - lo) as f64;
+                    (k, Some(kbps(s)), kbps(p))
+                }
+                _ => (false, None, 0.0),
+            };
+        assert_eq!(
+            est.key_sent, ref_key,
+            "report {report_idx}: key_sent mismatch"
+        );
+        assert_eq!(
+            m.sent_kbps.map(f64::to_bits),
+            ref_sent_kbps.map(f64::to_bits),
+            "report {report_idx}: sent_kbps bit mismatch"
+        );
+        assert_eq!(
+            m.probe_sent_kbps.to_bits(),
+            ref_probe_kbps.to_bits(),
+            "report {report_idx}: probe_sent_kbps bit mismatch"
+        );
+
+        let path = QuicPath {
+            rtt: Duration::from_millis(20),
+            cwnd_bytes: 512 * 1024,
+            congestion_events: 0,
+            queued_bytes: 0,
+        };
+        let _ = est.apply(m, now, path);
+    }
+}

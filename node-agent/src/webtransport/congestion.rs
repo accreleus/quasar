@@ -367,7 +367,16 @@ struct Slot {
     /// A capacity probe's repair datagram (`SendLog::record_probe`): out of the loss count.
     probe: bool,
     status: Status,
+    /// Monotonic write generation (0 = empty) so `SendLog::history` skips overwritten slots in
+    /// O(1) without scanning all `LOG` slots. Fits in existing struct padding (size stays 24 B).
+    gen: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Slot>() == 24);
+
+/// Compaction threshold for `SendLog::history`: live entries never exceed `LOG`, so compacting
+/// past `LOG + LOG / 4` keeps memory bounded while guaranteeing zero live slots are evicted.
+const HISTORY_COMPACT_AT: usize = LOG + (LOG / 4);
 
 /// When, and how big, each recent agent → client video or FEC datagram was sent, by its `pkt_seq`,
 /// and what feedback has said of it: each is counted once, whatever is reported again. A
@@ -375,6 +384,11 @@ struct Slot {
 pub(crate) struct SendLog {
     start: Instant,
     slots: Vec<Slot>,
+    /// Monotonic timestamp-ordered send index: `(sent_us, seq, gen)`. Because `last_us` is
+    /// non-decreasing, this deque is always sorted by `sent_us`, letting `window_stats` binary
+    /// search `(lo, hi]` in O(log n + k) instead of scanning all `LOG` slots twice per report.
+    history: VecDeque<(u64, u32, u32)>,
+    next_gen: u32,
     /// The first send since the last feedback: the silence clock starts here, not at the
     /// feedback, or a frame after a still screen would be judged before its answer can come.
     unanswered_since: Option<Instant>,
@@ -401,6 +415,8 @@ impl SendLog {
         Self {
             start,
             slots: vec![Slot::default(); LOG],
+            history: VecDeque::new(),
+            next_gen: 1,
             unanswered_since: None,
             unanswered_seq: None,
             next_seq: 0,
@@ -442,6 +458,11 @@ impl SendLog {
         let key = self
             .key_us
             .is_some_and(|k| self.last_us - k <= KEY_SPILL.as_micros() as u64);
+        if self.next_gen == 0 {
+            self.compact_and_renumber();
+        }
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
         self.slots[seq as usize % LOG] = Slot {
             seq,
             sent_us: self.last_us,
@@ -450,7 +471,22 @@ impl SendLog {
             key,
             probe: false,
             status: Status::Unreported,
+            gen,
         };
+        // Pop already-overwritten entries at the front in O(1) amortized; compact only if
+        // skipped sequence numbers (e.g. audio) left overwritten entries behind live older ones.
+        while let Some(&(_, old_seq, old_gen)) = self.history.front() {
+            if self.slots[old_seq as usize % LOG].gen != old_gen {
+                self.history.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.history.push_back((self.last_us, seq, gen));
+        if self.history.len() > HISTORY_COMPACT_AT {
+            self.history
+                .retain(|&(_, s, g)| self.slots[s as usize % LOG].gen == g);
+        }
         self.probe_tokens -= datagram.len() as f64;
         self.video_at = Some(handed);
         // The hand-off, not the stamp: unpaced held video is stamped with its queue time,
@@ -505,6 +541,49 @@ impl SendLog {
 
     fn peek(&self, seq: u32) -> Option<&Slot> {
         Some(&self.slots[seq as usize % LOG]).filter(|s| s.seq == seq && s.bytes > 0)
+    }
+
+    /// Reclaim overwritten `history` entries and reassign generations `1..=live` if `next_gen`
+    /// ever wraps around `u32::MAX` (after ~4.29B datagrams on one connection).
+    fn compact_and_renumber(&mut self) {
+        self.history
+            .retain(|&(_, s, g)| self.slots[s as usize % LOG].gen == g);
+        let mut next = 1u32;
+        for (_, seq, entry_gen) in &mut self.history {
+            self.slots[*seq as usize % LOG].gen = next;
+            *entry_gen = next;
+            next += 1;
+        }
+        self.next_gen = next;
+    }
+
+    /// Keyframe flag and non-resend, non-outage `(sent_bytes, probe_bytes)` for every live slot
+    /// with `sent_us` in `(lo, hi]`, in O(log n + k) via binary search on `history`.
+    fn window_stats(&self, lo: u64, hi: u64) -> (bool, u64, u64) {
+        let (mut key_sent, mut sent, mut probe) = (false, 0u64, 0u64);
+        let (front, back) = self.history.as_slices();
+        for slice in [front, back] {
+            if slice.is_empty() || slice[0].0 > hi || slice[slice.len() - 1].0 <= lo {
+                continue;
+            }
+            let start = slice.partition_point(|&(t, _, _)| t <= lo);
+            let end = slice.partition_point(|&(t, _, _)| t <= hi);
+            for &(_, seq, gen) in &slice[start..end] {
+                let s = &self.slots[seq as usize % LOG];
+                if s.gen != gen {
+                    continue;
+                }
+                key_sent |= s.key;
+                if s.bytes > 0 && !s.resend && s.status != Status::Outage {
+                    if s.probe {
+                        probe += u64::from(s.bytes);
+                    } else {
+                        sent += u64::from(s.bytes);
+                    }
+                }
+            }
+        }
+        (key_sent, sent, probe)
     }
 }
 
@@ -801,6 +880,9 @@ pub(crate) struct Estimator {
     trendline: Trendline,
     /// Received datagrams that are not resends: (client arrival µs, bytes, agent send µs).
     arrivals: VecDeque<(u64, u32, u64)>,
+    /// Reusable sort scratch for `delivered_kbps` gap-excess calculation (avoids per-report Vec
+    /// allocation; bounded by `MAX_ARRIVALS`).
+    order_scratch: Vec<(u64, u64)>,
     newest_arrival: u64,
     /// (agent instant, receive rate) of recent windows that were not application-limited.
     throughput: VecDeque<(Instant, f64)>,
@@ -1188,6 +1270,7 @@ impl Estimator {
             inter_arrival: InterArrival::default(),
             trendline: Trendline::default(),
             arrivals: VecDeque::new(),
+            order_scratch: Vec::new(),
             newest_arrival: 0,
             throughput: VecDeque::new(),
             overusing_since: None,
@@ -3112,16 +3195,24 @@ impl Estimator {
         // keeps its shortfall.
         let mut gap_us = 0;
         let delivered_kbps = rate_kbps.and_then(|r| {
-            let mut order: Vec<(u64, u64)> =
-                self.arrivals.iter().map(|&(t, _, s)| (t, s)).collect();
-            order.sort_unstable();
-            let mut excess: Vec<u64> = order
-                .windows(2)
-                .map(|w| (w[1].0 - w[0].0).saturating_sub(w[1].1.saturating_sub(w[0].1)))
-                .collect();
-            excess.sort_unstable_by(|a, b| b.cmp(a));
-            gap_us = excess.iter().take(GAPS_TAKEN_OUT).sum();
-            let span = order.last()?.0 - order.first()?.0;
+            self.order_scratch.clear();
+            self.order_scratch
+                .extend(self.arrivals.iter().map(|&(t, _, s)| (t, s)));
+            self.order_scratch.sort_unstable();
+            let mut top = [0u64; GAPS_TAKEN_OUT];
+            for w in self.order_scratch.windows(2) {
+                let ex = (w[1].0 - w[0].0).saturating_sub(w[1].1.saturating_sub(w[0].1));
+                if ex > top[GAPS_TAKEN_OUT - 1] {
+                    top[GAPS_TAKEN_OUT - 1] = ex;
+                    let mut k = GAPS_TAKEN_OUT - 1;
+                    while k > 0 && top[k] > top[k - 1] {
+                        top.swap(k, k - 1);
+                        k -= 1;
+                    }
+                }
+            }
+            gap_us = top.iter().sum();
+            let span = self.order_scratch.last()?.0 - self.order_scratch.first()?.0;
             (span > gap_us).then(|| r * span as f64 / (span - gap_us) as f64)
         });
         // Over every datagram sent in the span, lost ones too: a busy sender under loss is
@@ -3132,18 +3223,9 @@ impl Estimator {
         self.key_sent = false;
         let (sent_kbps, probe_sent_kbps) = match (fresh, rate_kbps, first_sent, last_sent) {
             (true, Some(_), Some(lo), Some(hi)) if hi > lo => {
-                let window = |s: &&Slot| s.sent_us > lo && s.sent_us <= hi;
-                self.key_sent = log.slots.iter().filter(window).any(|s| s.key);
                 // A blackout's datagrams are out of delivered and sent alike.
-                let (sent, probe) = log
-                    .slots
-                    .iter()
-                    .filter(|s| s.bytes > 0 && !s.resend && s.status != Status::Outage)
-                    .filter(window)
-                    .fold((0u64, 0u64), |(v, p), s| match s.probe {
-                        true => (v, p + u64::from(s.bytes)),
-                        false => (v + u64::from(s.bytes), p),
-                    });
+                let (key_sent, sent, probe) = log.window_stats(lo, hi);
+                self.key_sent = key_sent;
                 let kbps = |b: u64| b as f64 * 8.0 * 1000.0 / (hi - lo) as f64;
                 (Some(kbps(sent)), kbps(probe))
             }
