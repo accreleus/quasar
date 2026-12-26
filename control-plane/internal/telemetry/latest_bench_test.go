@@ -130,6 +130,9 @@ func BenchmarkLatestPerSession_100x500(b *testing.B) {
 			}
 		}
 		planRows.Close()
+		if err := planRows.Err(); err != nil {
+			b.Logf("EXPLAIN rows: %v", err)
+		}
 		b.Logf("EXPLAIN (ANALYZE, BUFFERS):\n%s", plan.String())
 	}
 

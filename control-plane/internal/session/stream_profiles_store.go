@@ -38,33 +38,6 @@ const streamProfileCols = `id, display_name, width, height, fps, h264_profile,
 	       high_refresh_display, hardware_encoder_required, browser_client, playout0_ms,
 	       visibility, codecs, COALESCE(codec, '')`
 
-func (s *Store) ListStreamProfiles(ctx context.Context, userFacingOnly bool) ([]profile.Profile, error) {
-	q := `SELECT ` + streamProfileCols + ` FROM stream_profiles`
-	if userFacingOnly {
-		q += ` WHERE visibility = 'user'`
-	}
-	q += ` ORDER BY sort_order ASC, height DESC, fps DESC, id ASC`
-
-	rows, err := s.pool.Query(ctx, q)
-	if err != nil {
-		return nil, fmt.Errorf("query stream profiles: %w", err)
-	}
-	defer rows.Close()
-
-	var out []profile.Profile
-	for rows.Next() {
-		p, err := scanStreamProfile(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("stream profile rows: %w", err)
-	}
-	return out, nil
-}
-
 // ListRungs returns every stream profile with codec IS NOT NULL, the set the
 // admin surface edits. Legacy codec-less rows exist only for a code-level
 // revert and are excluded here.
