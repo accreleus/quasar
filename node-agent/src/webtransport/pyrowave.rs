@@ -2,6 +2,8 @@
 //! datagrams): the 12-byte PyroWave header, whole packets packed greedily, an oversized
 //! block split into parts, and each datagram's coverage range.
 
+use bytes::{BufMut, Bytes, BytesMut};
+
 /// The PyroWave header in front of every PyroWave datagram payload.
 pub(crate) const HEADER: usize = 12;
 const KIND_PACKETS: u8 = 0;
@@ -99,9 +101,210 @@ fn header(kind: u8, part: (u8, u8), first: u32, end: u32) -> [u8; HEADER] {
     h
 }
 
-/// One whole PyroWave frame (`pyrowaveenc` output: the SOF, then blocks by index) as the
-/// payloads of its datagrams, in `frag_index` order. `room` is the payload room after the
-/// 25-byte video header; `n` the frame's block count (`block_count`).
+/// One whole PyroWave frame (`pyrowaveenc` output: the SOF, then blocks by index) packed
+/// directly into bounded `BytesMut` slabs (`<= slab_max_bytes` each) with caller-supplied
+/// transport headers, avoiding intermediate per-datagram `Vec<u8>` allocations and a second
+/// payload copy.
+///
+/// `room` is the payload room after `header_len` (the 25-byte WebTransport video header); `n` is
+/// the frame's block count (`block_count`). `write_header` writes exactly `header_len` bytes
+/// for `(frag_index, frag_count)`. Returns `Err` without calling `write_header` when the frame
+/// is malformed or exceeds 65 535 datagrams.
+pub(crate) fn pack_datagrams<F>(
+    frame: &[u8],
+    n: u32,
+    room: usize,
+    header_len: usize,
+    slab_max_bytes: usize,
+    mut write_header: F,
+) -> Result<Vec<Bytes>, &'static str>
+where
+    F: FnMut(&mut BytesMut, u16, u16),
+{
+    let room = room
+        .checked_sub(HEADER)
+        .filter(|r| *r >= 8)
+        .ok_or("no room")?;
+    let packets = packets(frame, n)?;
+
+    // Greedy packing always groups contiguous packets from `packets`, so each draft only stores
+    // slice indices rather than a per-datagram `Vec<&[u8]>`.
+    enum Draft {
+        Packets {
+            first: u32,
+            pkt_start: usize,
+            pkt_end: usize,
+            payload_len: usize,
+        },
+        Parts {
+            first: u32,
+            pkt_idx: usize,
+            parts: u8,
+        },
+    }
+
+    let mut drafts: Vec<Draft> = Vec::with_capacity((frame.len() / room).saturating_add(2));
+    for (idx, p) in packets.iter().enumerate() {
+        let start = p.block.unwrap_or(0);
+        let len = p.bytes.len();
+        if len > room {
+            let parts = u8::try_from(len.div_ceil(room)).map_err(|_| "a block over 255 parts")?;
+            drafts.push(Draft::Parts {
+                first: start,
+                pkt_idx: idx,
+                parts,
+            });
+            continue;
+        }
+        match drafts.last_mut() {
+            Some(Draft::Packets {
+                pkt_end,
+                payload_len,
+                ..
+            }) if *payload_len + len <= room => {
+                *pkt_end = idx + 1;
+                *payload_len += len;
+            }
+            // Datagram 0 always starts at 0: it covers the zero blocks before its first.
+            _ => drafts.push(Draft::Packets {
+                first: if drafts.is_empty() { 0 } else { start },
+                pkt_start: idx,
+                pkt_end: idx + 1,
+                payload_len: len,
+            }),
+        }
+    }
+
+    enum Spec {
+        Packets {
+            first: u32,
+            end: u32,
+            pkt_start: usize,
+            pkt_end: usize,
+            dgram_len: usize,
+        },
+        Part {
+            first: u32,
+            end: u32,
+            pkt_idx: usize,
+            part_idx: u8,
+            part_count: u8,
+            offset: usize,
+            len: usize,
+            dgram_len: usize,
+        },
+    }
+    impl Spec {
+        fn dgram_len(&self) -> usize {
+            match *self {
+                Self::Packets { dgram_len, .. } | Self::Part { dgram_len, .. } => dgram_len,
+            }
+        }
+    }
+
+    let mut specs: Vec<Spec> = Vec::with_capacity(drafts.len());
+    for (i, draft) in drafts.iter().enumerate() {
+        let end = match drafts.get(i + 1) {
+            Some(Draft::Packets { first, .. } | Draft::Parts { first, .. }) => *first,
+            None => n,
+        };
+        match *draft {
+            Draft::Packets {
+                first,
+                pkt_start,
+                pkt_end,
+                payload_len,
+            } => {
+                specs.push(Spec::Packets {
+                    first,
+                    end,
+                    pkt_start,
+                    pkt_end,
+                    dgram_len: header_len + HEADER + payload_len,
+                });
+            }
+            Draft::Parts {
+                first,
+                pkt_idx,
+                parts,
+            } => {
+                let total = packets[pkt_idx].bytes.len();
+                let mut offset = 0;
+                for part_idx in 0..parts {
+                    let len = (total - offset).min(room);
+                    specs.push(Spec::Part {
+                        first,
+                        end,
+                        pkt_idx,
+                        part_idx,
+                        part_count: parts,
+                        offset,
+                        len,
+                        dgram_len: header_len + HEADER + len,
+                    });
+                    offset += len;
+                }
+            }
+        }
+    }
+
+    let count = u16::try_from(specs.len()).map_err(|_| "over 65535 datagrams")?;
+    let mut out = Vec::with_capacity(specs.len());
+    let mut at = 0usize;
+    while at < specs.len() {
+        // Pack consecutive datagrams into one exact-sized slab up to `slab_max_bytes` so
+        // there is zero wasted tail capacity and any lingering `Bytes` pins at most one slab.
+        let mut batch_end = at + 1;
+        let mut batch_bytes = specs[at].dgram_len();
+        while batch_end < specs.len() {
+            let next_len = specs[batch_end].dgram_len();
+            if batch_bytes + next_len > slab_max_bytes {
+                break;
+            }
+            batch_bytes += next_len;
+            batch_end += 1;
+        }
+        let mut slab = BytesMut::with_capacity(batch_bytes);
+        for (frag_index, spec) in specs[at..batch_end].iter().enumerate() {
+            let frag_index = (at + frag_index) as u16;
+            write_header(&mut slab, frag_index, count);
+            match *spec {
+                Spec::Packets {
+                    first,
+                    end,
+                    pkt_start,
+                    pkt_end,
+                    ..
+                } => {
+                    slab.put_slice(&header(KIND_PACKETS, (0, 0), first, end));
+                    for p in &packets[pkt_start..pkt_end] {
+                        slab.put_slice(p.bytes);
+                    }
+                }
+                Spec::Part {
+                    first,
+                    end,
+                    pkt_idx,
+                    part_idx,
+                    part_count,
+                    offset,
+                    len,
+                    ..
+                } => {
+                    slab.put_slice(&header(KIND_PART, (part_idx, part_count), first, end));
+                    slab.put_slice(&packets[pkt_idx].bytes[offset..offset + len]);
+                }
+            }
+            out.push(slab.split_to(spec.dgram_len()).freeze());
+        }
+        debug_assert_eq!(slab.capacity(), 0);
+        at = batch_end;
+    }
+    Ok(out)
+}
+
+/// Reference per-datagram `Vec<u8>` packer retained for tests and byte-equivalence checks.
+#[cfg(test)]
 pub(crate) fn pack(frame: &[u8], n: u32, room: usize) -> Result<Vec<Vec<u8>>, &'static str> {
     let room = room
         .checked_sub(HEADER)
@@ -344,5 +547,106 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(pwv1_header(320, 192, 60, false), raw[..24]);
+    }
+
+    #[test]
+    fn pack_datagrams_is_byte_identical_to_reference_pack_on_fixtures_and_edges() {
+        let raw = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/pyrowave/detail_320x192_xhi.pwv1"
+        ))
+        .unwrap();
+        let fixture_frame = &raw[28..];
+        let fixture_n = block_count(320, 192);
+
+        // Synthetic frames covering SOF-only, greedy packing, multi-part oversized blocks, and mixed.
+        let synth_cases: Vec<(Vec<u8>, u32)> = vec![
+            (sof(64, 64), block_count(64, 64)),
+            (
+                frame(64, 64, &[(0, 4), (1, 10), (5, 20)]),
+                block_count(64, 64),
+            ),
+            (
+                frame(128, 128, &[(0, 4), (3, 400), (9, 8), (12, 350), (15, 4)]),
+                block_count(128, 128),
+            ),
+            (fixture_frame.to_vec(), fixture_n),
+        ];
+
+        for (f, n) in &synth_cases {
+            for &room in &[20usize, 100, 200, 1123] {
+                for &slab_max in &[256usize, 4096, 65_536] {
+                    let expected = pack(f, *n, room);
+                    let mut called = 0u16;
+                    let got = pack_datagrams(f, *n, room, 4, slab_max, |buf, idx, count| {
+                        assert_eq!(idx, called);
+                        called += 1;
+                        buf.put_u16_le(idx);
+                        buf.put_u16_le(count);
+                    });
+                    match (expected, got) {
+                        (Ok(ref_vecs), Ok(slab_bytes)) => {
+                            assert_eq!(slab_bytes.len(), ref_vecs.len());
+                            let count = ref_vecs.len() as u16;
+                            for (i, (r, g)) in ref_vecs.iter().zip(slab_bytes.iter()).enumerate() {
+                                let mut want = Vec::with_capacity(4 + r.len());
+                                want.extend_from_slice(&(i as u16).to_le_bytes());
+                                want.extend_from_slice(&count.to_le_bytes());
+                                want.extend_from_slice(r);
+                                assert_eq!(g.as_ref(), want.as_slice(), "room={room} frag={i}");
+                            }
+                            // Verify each contiguous slab run stays <= slab_max (or a single
+                            // datagram when slab_max < dgram.len()).
+                            let mut run_bytes = 0usize;
+                            let mut run_max = 0usize;
+                            let mut prev_end: Option<usize> = None;
+                            for g in &slab_bytes {
+                                let start = g.as_ptr() as usize;
+                                if prev_end == Some(start) {
+                                    run_bytes += g.len();
+                                    run_max = run_max.max(g.len());
+                                } else {
+                                    if prev_end.is_some() {
+                                        assert!(
+                                            run_bytes <= slab_max.max(run_max),
+                                            "room={room} slab_max={slab_max}: run {run_bytes}"
+                                        );
+                                    }
+                                    run_bytes = g.len();
+                                    run_max = g.len();
+                                }
+                                prev_end = Some(start + g.len());
+                            }
+                            if prev_end.is_some() {
+                                assert!(
+                                    run_bytes <= slab_max.max(run_max),
+                                    "room={room} slab_max={slab_max}: final run {run_bytes}"
+                                );
+                            }
+                        }
+                        (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+                        (e1, e2) => panic!("mismatch room={room}: ref={e1:?} got={e2:?}"),
+                    }
+                }
+            }
+        }
+
+        // Malformed inputs must fail with the exact same errors and never invoke write_header.
+        let malformed: &[(&[u8], u32, usize)] = &[
+            (&[], 16, 1123),
+            (&[1, 2, 3], 16, 1123),
+            (&block(0, 4), 16, 1123),
+            (&frame(64, 64, &[(0, 4)]), 16, HEADER + 7),
+            (&frame(64, 64, &[(5, 4), (5, 4)]), 16, 1123),
+            (&frame(64, 64, &[(16, 4)]), 16, 1123),
+            // Oversized block > 255 parts when room - HEADER = 8 -> 256 * 8 = 2048 B = 512 words
+            (&frame(64, 64, &[(0, 520)]), 16, HEADER + 8),
+        ];
+        for &(bad, n, room) in malformed {
+            let mut called = false;
+            let got = pack_datagrams(bad, n, room, 4, 65_536, |_, _, _| called = true);
+            assert!(!called, "write_header must not run on error");
+            assert_eq!(got.err(), pack(bad, n, room).err());
+        }
     }
 }

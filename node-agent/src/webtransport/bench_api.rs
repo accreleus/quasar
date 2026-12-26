@@ -1,9 +1,10 @@
 //! Thin Criterion benchmark wrappers over internal WebTransport hot paths.
 //!
 //! Hidden from crate docs (`#[doc(hidden)]`); exists solely so `benches/webtransport_hot.rs`
-//! exercises the real production `SendLog`, `Estimator`, `media::packetize`, `pyrowave::pack`,
-//! and `Retransmit` implementations without widening the public API surface.
+//! exercises the real production `SendLog`, `Estimator`, `media::packetize`,
+//! `pyrowave::pack_datagrams`, and `Retransmit` implementations without widening the public API.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -225,8 +226,10 @@ impl RetransmitHarness {
         let cfg = h264_cfg();
         let unit = make_unit(Bytes::copy_from_slice(frame), false);
         let dgrams = media::packetize(&unit, &cfg, MAX_DATAGRAM, pkt_seq).expect("packetize");
-        self.inner.keep(frame_seq, &dgrams, now, WINDOW);
-        let probe_frame = dgrams.clone();
+        let shared: Arc<[Bytes]> = Arc::from(dgrams.as_slice());
+        self.inner
+            .keep_shared(frame_seq, Arc::clone(&shared), now, WINDOW);
+        let probe_frame = shared;
         probe_frame.len()
     }
 }

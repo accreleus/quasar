@@ -2584,7 +2584,7 @@ fn hand_over(
 fn fill_probe(
     log: &mut congestion::SendLog,
     kbps: Option<f64>,
-    probe_frame: &mut Option<(Vec<bytes::Bytes>, usize)>,
+    probe_frame: &mut Option<(Arc<[bytes::Bytes]>, usize)>,
     video: &mut congestion::VideoQueue,
     quic_queued: usize,
     now: std::time::Instant,
@@ -2684,7 +2684,7 @@ async fn stream(
     let mut control_tick = tokio::time::interval(congestion::REPORT_EVERY);
     control_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The capacity probe's repairs: the last frame's video datagrams, and the pair repaired next.
-    let mut probe_frame: Option<(Vec<bytes::Bytes>, usize)> = None;
+    let mut probe_frame: Option<(Arc<[bytes::Bytes]>, usize)> = None;
     let mut fill_tick = tokio::time::interval(PROBE_EVERY);
     fill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Nothing is sent before `hello_ack`: what queued up behind it is stale.
@@ -2920,10 +2920,17 @@ async fn stream(
                     // never kept; a NACK naming it is ignored (`pyrowave_frames`).
                     if unit.pyrowave {
                         pyrowave_frames.remember(unit.frame_seq);
+                        probe_frame = None;
                     } else {
-                        sent.keep(unit.frame_seq, &datagrams, now, retransmit_window(session));
+                        let shared: Arc<[bytes::Bytes]> = Arc::from(datagrams.as_slice());
+                        sent.keep_shared(
+                            unit.frame_seq,
+                            Arc::clone(&shared),
+                            now,
+                            retransmit_window(session),
+                        );
+                        probe_frame = Some((shared, 0));
                     }
-                    probe_frame = (!unit.pyrowave).then(|| (datagrams.clone(), 0));
                     // shortcut: repairs follow the whole frame, so past 48 fragments they can
                     // arrive after the client's NACK hold; send them per block if keyframe
                     // loss shows in the bench.

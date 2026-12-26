@@ -161,7 +161,7 @@ struct Sim {
     /// (seconds, the probe's total) after each message.
     probes: Vec<(f64, Option<f64>)>,
     /// Production's `probe_frame`: the last frame's video datagrams, and the pair repaired next.
-    probe_frame: Option<(Vec<bytes::Bytes>, usize)>,
+    probe_frame: Option<(Arc<[bytes::Bytes]>, usize)>,
     /// The `pkt_seq`s whose NACK reached the agent: answered through the agent's queue, as
     /// production answers a `nack`.
     nacked: Vec<u32>,
@@ -1039,7 +1039,7 @@ impl Sim {
                 };
                 quic.video.push(held, BUFFER);
             }
-            self.probe_frame = Some((fragments, 0));
+            self.probe_frame = Some((Arc::from(fragments), 0));
             self.drain();
             return;
         }

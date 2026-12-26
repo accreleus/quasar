@@ -1544,9 +1544,18 @@ fn video_config(caps: &gst::CapsRef) -> Option<VideoConfig> {
     })
 }
 
-/// Convert `wire_unit`'s payload into `Bytes` for `Unit`.
+/// Maximum byte footprint of one shared datagram slab (`media::packetize`). Caps worst-case
+/// retained memory if a single datagram outlives its frame, while collapsing ~185 per-datagram
+/// allocations at 100 Mbps into 4 slab allocations.
+pub(super) const SLAB_MAX_BYTES: usize = 64 * 1024;
+
+/// Convert `wire_unit`'s payload into `Bytes` for `Unit`, moving owned buffers (AV1) without a
+/// second full-frame copy.
 pub(super) fn unit_bytes(data: Cow<'_, [u8]>) -> Bytes {
-    Bytes::copy_from_slice(&data)
+    match data {
+        Cow::Owned(v) => Bytes::from(v),
+        Cow::Borrowed(s) => Bytes::copy_from_slice(s),
+    }
 }
 
 /// The `0x01` payload for one parser buffer and whether it is a keyframe. A unit is a
@@ -1634,8 +1643,11 @@ fn av1_unit(data: &[u8]) -> Option<(Vec<u8>, bool)> {
 }
 
 /// Split `unit` into `0x01` datagrams of at most `max` bytes, numbered from `*pkt_seq`.
-/// A PyroWave frame is packed by `pyrowave::pack` for `config`'s size; `None` when it
-/// cannot be sent (over 65 535 datagrams, or a frame the packing refuses).
+/// Datagrams are backed by bounded slabs (`<= SLAB_MAX_BYTES` each, exact-sized with zero tail
+/// slack) instead of allocating one `BytesMut` per datagram. A PyroWave frame is packed directly
+/// into slabs by `pyrowave::pack_datagrams` for `config`'s size; returns `None` (leaving
+/// `*pkt_seq` unchanged) when the frame cannot be sent (over 65 535 datagrams, or a frame the
+/// packing refuses).
 pub(crate) fn packetize(
     unit: &Unit,
     config: &VideoConfig,
@@ -1645,47 +1657,84 @@ pub(crate) fn packetize(
     let room = max.saturating_sub(HEADER).max(1);
     if unit.pyrowave {
         let n = super::pyrowave::block_count(config.width as u32, config.height as u32);
-        let payloads = super::pyrowave::pack(&unit.data, n, room).ok()?;
-        let frags: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-        return datagrams(unit, FLAG_KEYFRAME | FLAG_DISCARDABLE, &frags, pkt_seq);
+        let flags = FLAG_KEYFRAME | FLAG_DISCARDABLE;
+        return super::pyrowave::pack_datagrams(
+            &unit.data,
+            n,
+            room,
+            HEADER,
+            SLAB_MAX_BYTES,
+            |buf, index, count| {
+                write_video_header(buf, unit, flags, *pkt_seq, index, count);
+                *pkt_seq = pkt_seq.wrapping_add(1);
+            },
+        )
+        .ok();
     }
-    let frags: Vec<&[u8]> = if unit.data.is_empty() {
-        vec![&[]]
-    } else {
-        unit.data.chunks(room).collect()
-    };
+
     let flags = match (unit.keyframe, unit.recovery, unit.discardable) {
         (true, _, _) => FLAG_KEYFRAME,
         (false, true, _) => FLAG_RECOVERY,
         (false, false, true) => FLAG_DISCARDABLE,
         (false, false, false) => 0,
     };
-    datagrams(unit, flags, &frags, pkt_seq)
+    let total_frags = if unit.data.is_empty() {
+        1
+    } else {
+        unit.data.len().div_ceil(room)
+    };
+    let count = u16::try_from(total_frags).ok()?;
+
+    let full_dgram = HEADER + room;
+    let per_slab = (SLAB_MAX_BYTES / full_dgram).max(1);
+    let mut out = Vec::with_capacity(total_frags);
+    if unit.data.is_empty() {
+        let mut slab = BytesMut::with_capacity(HEADER);
+        write_video_header(&mut slab, unit, flags, *pkt_seq, 0, 1);
+        *pkt_seq = pkt_seq.wrapping_add(1);
+        out.push(slab.freeze());
+        return Some(out);
+    }
+
+    let mut frag_index = 0usize;
+    let mut byte_offset = 0usize;
+    while frag_index < total_frags {
+        let batch_frags = (total_frags - frag_index).min(per_slab);
+        let remaining = unit.data.len() - byte_offset;
+        let batch_payload = remaining.min(batch_frags * room);
+        let mut slab = BytesMut::with_capacity(batch_frags * HEADER + batch_payload);
+        for _ in 0..batch_frags {
+            let chunk_len = (unit.data.len() - byte_offset).min(room);
+            write_video_header(&mut slab, unit, flags, *pkt_seq, frag_index as u16, count);
+            slab.put_slice(&unit.data[byte_offset..byte_offset + chunk_len]);
+            *pkt_seq = pkt_seq.wrapping_add(1);
+            out.push(slab.split_to(HEADER + chunk_len).freeze());
+            byte_offset += chunk_len;
+            frag_index += 1;
+        }
+        debug_assert_eq!(slab.capacity(), 0);
+    }
+    Some(out)
 }
 
-fn datagrams(unit: &Unit, flags: u8, frags: &[&[u8]], pkt_seq: &mut u32) -> Option<Vec<Bytes>> {
-    let count = u16::try_from(frags.len()).ok()?;
-    Some(
-        frags
-            .iter()
-            .enumerate()
-            .map(|(index, frag)| {
-                let mut d = BytesMut::with_capacity(HEADER + frag.len());
-                d.put_u8(CHANNEL_VIDEO);
-                d.put_u32_le(*pkt_seq);
-                d.put_u8(flags);
-                d.put_u8(unit.config_id);
-                d.put_u16_le(unit.frame_seq);
-                d.put_u16_le(index as u16);
-                d.put_u16_le(count);
-                d.put_u32_le(unit.ts_90khz);
-                d.put_u64_le(unit.capture_us);
-                d.put_slice(frag);
-                *pkt_seq = pkt_seq.wrapping_add(1);
-                d.freeze()
-            })
-            .collect(),
-    )
+#[inline]
+fn write_video_header(
+    d: &mut BytesMut,
+    unit: &Unit,
+    flags: u8,
+    pkt_seq: u32,
+    frag_index: u16,
+    frag_count: u16,
+) {
+    d.put_u8(CHANNEL_VIDEO);
+    d.put_u32_le(pkt_seq);
+    d.put_u8(flags);
+    d.put_u8(unit.config_id);
+    d.put_u16_le(unit.frame_seq);
+    d.put_u16_le(frag_index);
+    d.put_u16_le(frag_count);
+    d.put_u32_le(unit.ts_90khz);
+    d.put_u64_le(unit.capture_us);
 }
 
 #[cfg(test)]
@@ -3416,5 +3465,196 @@ mod tests {
         );
         assert_eq!(own.lost_since, None);
         assert_eq!(own.deadline, None);
+    }
+
+    /// Reference pre-Area-#4 per-datagram packetizer for byte-identical equivalence proof.
+    fn legacy_packetize(
+        unit: &Unit,
+        config: &VideoConfig,
+        max: usize,
+        pkt_seq: &mut u32,
+    ) -> Option<Vec<Bytes>> {
+        let room = max.saturating_sub(HEADER).max(1);
+        let (flags, owned_frags): (u8, Vec<Vec<u8>>) = if unit.pyrowave {
+            let n = super::super::pyrowave::block_count(config.width as u32, config.height as u32);
+            let payloads = super::super::pyrowave::pack(&unit.data, n, room).ok()?;
+            (FLAG_KEYFRAME | FLAG_DISCARDABLE, payloads)
+        } else {
+            let flags = match (unit.keyframe, unit.recovery, unit.discardable) {
+                (true, _, _) => FLAG_KEYFRAME,
+                (false, true, _) => FLAG_RECOVERY,
+                (false, false, true) => FLAG_DISCARDABLE,
+                (false, false, false) => 0,
+            };
+            let chunks = if unit.data.is_empty() {
+                vec![Vec::new()]
+            } else {
+                unit.data.chunks(room).map(|c| c.to_vec()).collect()
+            };
+            (flags, chunks)
+        };
+        let count = u16::try_from(owned_frags.len()).ok()?;
+        Some(
+            owned_frags
+                .iter()
+                .enumerate()
+                .map(|(index, frag)| {
+                    let mut d = BytesMut::with_capacity(HEADER + frag.len());
+                    write_video_header(&mut d, unit, flags, *pkt_seq, index as u16, count);
+                    d.put_slice(frag);
+                    *pkt_seq = pkt_seq.wrapping_add(1);
+                    d.freeze()
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn slab_packetize_is_byte_identical_to_legacy_and_bounds_slab_size() {
+        let cfg = VideoConfig {
+            config_id: 7,
+            codec: "h264",
+            description: Vec::new(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            full_range: false,
+        };
+        let room = MAX_DATAGRAM - HEADER;
+
+        // Standard H.264/H.265/AV1 sizes: empty, tiny, exact chunk & slab boundaries
+        // (57 * 1123 = 64,011 is the exact 64 KiB slab payload boundary at MAX_DATAGRAM), 208 KB, 512 KB.
+        let exact_slab_payload = (SLAB_MAX_BYTES / MAX_DATAGRAM) * room;
+        for &(len, keyframe, recovery, discardable) in &[
+            (0usize, false, false, false),
+            (1, true, false, false),
+            (room - 1, false, true, false),
+            (room, false, false, true),
+            (room + 1, false, false, false),
+            (exact_slab_payload - 1, true, false, false),
+            (exact_slab_payload, true, false, false),
+            (exact_slab_payload + 1, true, false, false),
+            (208_000, true, false, false),
+            (512_000, true, false, false),
+        ] {
+            let mut u = unit(len);
+            u.keyframe = keyframe;
+            u.recovery = recovery;
+            u.discardable = discardable;
+            let mut seq_new = u32::MAX - 3;
+            let mut seq_old = u32::MAX - 3;
+            let got = packetize(&u, &cfg, MAX_DATAGRAM, &mut seq_new).unwrap();
+            let want = legacy_packetize(&u, &cfg, MAX_DATAGRAM, &mut seq_old).unwrap();
+            assert_eq!(seq_new, seq_old, "pkt_seq mismatch for len={len}");
+            assert_eq!(got, want, "byte mismatch for len={len}");
+
+            // Prove bounded slab retention: contiguous address runs are each <= SLAB_MAX_BYTES,
+            // and a 208 KB frame (186 datagrams) collapses into <= 4 distinct slabs.
+            let mut slabs = 0usize;
+            let mut run_bytes = 0usize;
+            let mut prev_end: Option<usize> = None;
+            for d in &got {
+                let start = d.as_ptr() as usize;
+                if prev_end == Some(start) {
+                    run_bytes += d.len();
+                } else {
+                    if slabs > 0 {
+                        assert!(
+                            run_bytes <= SLAB_MAX_BYTES,
+                            "slab {slabs} exceeded SLAB_MAX_BYTES: {run_bytes}"
+                        );
+                    }
+                    slabs += 1;
+                    run_bytes = d.len();
+                }
+                prev_end = Some(start + d.len());
+            }
+            assert!(
+                run_bytes <= SLAB_MAX_BYTES,
+                "final slab exceeded SLAB_MAX_BYTES: {run_bytes}"
+            );
+            if len == 208_000 {
+                assert!(
+                    slabs <= 4,
+                    "208 KB frame should collapse 186 datagrams into <=4 slabs, got {slabs}"
+                );
+            }
+        }
+
+        // Owned AV1 buffer moves into Bytes without an extra copy.
+        let av1 = super::super::bench_api::build_av1_frame(208_000);
+        let (cow, key) = wire_unit("av1", &av1, true).unwrap();
+        assert!(key);
+        let ptr_before = cow.as_ptr();
+        let moved = unit_bytes(cow);
+        assert_eq!(
+            moved.as_ptr(),
+            ptr_before,
+            "owned AV1 Vec must move into Bytes without copying"
+        );
+
+        // PyroWave: byte-identical to legacy on a 120 KB frame and bounded to <= 3 slabs.
+        let pw_cfg = VideoConfig {
+            codec: "pyrowave",
+            ..cfg.clone()
+        };
+        let pw_bytes = super::super::bench_api::build_pyrowave_frame(1920, 1080, 500, 60);
+        let mut pw_unit = unit(0);
+        pw_unit.data = Bytes::from(pw_bytes);
+        pw_unit.pyrowave = true;
+        let mut pw_seq_new = 100u32;
+        let mut pw_seq_old = 100u32;
+        let pw_got = packetize(&pw_unit, &pw_cfg, MAX_DATAGRAM, &mut pw_seq_new).unwrap();
+        let pw_want = legacy_packetize(&pw_unit, &pw_cfg, MAX_DATAGRAM, &mut pw_seq_old).unwrap();
+        assert_eq!(pw_seq_new, pw_seq_old);
+        assert_eq!(pw_got, pw_want);
+        let mut pw_slabs = 0usize;
+        let mut pw_run = 0usize;
+        let mut prev_end = None;
+        for d in &pw_got {
+            let start = d.as_ptr() as usize;
+            if prev_end == Some(start) {
+                pw_run += d.len();
+            } else {
+                if pw_slabs > 0 {
+                    assert!(
+                        pw_run <= SLAB_MAX_BYTES,
+                        "PyroWave slab exceeded cap: {pw_run}"
+                    );
+                }
+                pw_slabs += 1;
+                pw_run = d.len();
+            }
+            prev_end = Some(start + d.len());
+        }
+        assert!(
+            pw_run <= SLAB_MAX_BYTES,
+            "final PyroWave slab exceeded cap: {pw_run}"
+        );
+        assert!(
+            pw_slabs <= 3,
+            "120 KB PyroWave frame should use <=3 slabs, got {pw_slabs}"
+        );
+
+        // Edge limits: max <= HEADER, 65,535 fragments (succeeds), 65,536 fragments (None,
+        // leaving pkt_seq unchanged).
+        let u_small = unit(5);
+        let (mut s1, mut s2) = (77u32, 77u32);
+        assert_eq!(
+            packetize(&u_small, &cfg, HEADER, &mut s1),
+            legacy_packetize(&u_small, &cfg, HEADER, &mut s2)
+        );
+        assert_eq!(s1, s2);
+
+        let u_max = unit(u16::MAX as usize);
+        let mut s_max = 10u32;
+        let got_max = packetize(&u_max, &cfg, HEADER + 1, &mut s_max).unwrap();
+        assert_eq!(got_max.len(), u16::MAX as usize);
+        assert_eq!(s_max, 10 + u16::MAX as u32);
+
+        let u_over = unit(u16::MAX as usize + 1);
+        let mut s_over = 999u32;
+        assert!(packetize(&u_over, &cfg, HEADER + 1, &mut s_over).is_none());
+        assert_eq!(s_over, 999, "pkt_seq must stay unchanged on None");
     }
 }

@@ -4594,8 +4594,8 @@ impl VideoQueue {
             self.bytes -= len;
             let seq = self.wire.to_le_bytes();
             if held.datagram.get(1..5) != Some(&seq[..]) {
-                // Renumbered only after audio overtook it; a fragment the retransmit store
-                // shares is copied, a FEC repair or `nack` answer is not.
+                // Renumbered only after audio overtook it; a fragment shared with the retransmit
+                // store or a datagram slab is copied, a standalone FEC repair or `nack` answer is not.
                 let mut d = held
                     .datagram
                     .try_into_mut()

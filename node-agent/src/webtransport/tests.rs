@@ -7180,7 +7180,7 @@ fn the_probe_fills_an_empty_quic_queue_once_per_frame_behind_video() {
             Bytes::from(d)
         })
         .collect();
-    let mut probe_frame = Some((frame.clone(), 0));
+    let mut probe_frame = Some((Arc::from(frame.as_slice()), 0));
     let mut fill = |log: &mut congestion::SendLog,
                     video: &mut congestion::VideoQueue,
                     queued: usize,
@@ -7278,7 +7278,7 @@ fn a_probe_repair_over_a_shrunk_datagram_size_ends_the_probe_not_the_stream() {
             Bytes::from(d)
         })
         .collect();
-    let mut probe_frame = Some((frame.clone(), 0));
+    let mut probe_frame = Some((Arc::from(frame.as_slice()), 0));
     log.probe_room(Some(20_000.0), at(0));
     for d in &frame {
         log.record(d, at(16_000), false);
@@ -7304,7 +7304,7 @@ fn a_probe_repair_over_a_shrunk_datagram_size_ends_the_probe_not_the_stream() {
     assert!(fill_probe(
         &mut log,
         Some(20_000.0),
-        &mut Some((frame.clone(), 0)),
+        &mut Some((Arc::from(frame.as_slice()), 0)),
         &mut video,
         1,
         at(16_750),
@@ -7314,7 +7314,7 @@ fn a_probe_repair_over_a_shrunk_datagram_size_ends_the_probe_not_the_stream() {
     let gone = fill_probe(
         &mut log,
         Some(20_000.0),
-        &mut Some((frame, 0)),
+        &mut Some((Arc::from(frame), 0)),
         &mut video,
         1,
         at(16_800),
@@ -7352,7 +7352,7 @@ async fn a_probe_repair_counts_as_handed_only_once_quic_takes_it() {
         let alive = fill_probe(
             &mut log,
             Some(50_000.0),
-            &mut Some((frame, 0)),
+            &mut Some((Arc::from(frame), 0)),
             &mut video,
             1,
             at(us + 16_700),

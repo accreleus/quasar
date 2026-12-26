@@ -2,6 +2,7 @@
 //! (`protocol/transport-webtransport.md` §NACK, §Loss recovery).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -52,7 +53,8 @@ impl NackBudget {
 struct Held {
     at: Instant,
     frame_seq: u16,
-    frags: Vec<Bytes>,
+    frags: Arc<[Bytes]>,
+    bytes: usize,
     resent: Vec<u8>,
 }
 
@@ -72,24 +74,39 @@ pub(crate) struct Answer {
 impl Retransmit {
     /// Hold a frame's datagrams, as sent. `window` is the hold time now: at least
     /// [`WINDOW`] and twice the smoothed RTT.
+    #[cfg(test)]
     pub(crate) fn keep(&mut self, frame_seq: u16, frags: &[Bytes], now: Instant, window: Duration) {
+        self.keep_shared(frame_seq, Arc::from(frags), now, window);
+    }
+
+    /// Hold a frame's datagrams by shared `Arc<[Bytes]>` so `Retransmit` and `probe_frame`
+    /// share one fragment slice without cloning the `Vec<Bytes>`.
+    pub(crate) fn keep_shared(
+        &mut self,
+        frame_seq: u16,
+        frags: Arc<[Bytes]>,
+        now: Instant,
+        window: Duration,
+    ) {
         self.expire(now, window);
         if frags.is_empty() {
             return;
         }
         let bytes = frags.iter().map(Bytes::len).sum::<usize>();
+        let len = frags.len();
         self.bytes += bytes;
         self.frames.push_back(Held {
             at: now,
             frame_seq,
-            frags: frags.to_vec(),
-            resent: vec![0; frags.len()],
+            frags,
+            bytes,
+            resent: vec![0; len],
         });
         while self.bytes > MAX_BYTES {
             let Some(old) = self.frames.pop_front() else {
                 break;
             };
-            self.bytes -= old.frags.iter().map(Bytes::len).sum::<usize>();
+            self.bytes -= old.bytes;
         }
     }
 
@@ -167,7 +184,7 @@ impl Retransmit {
             .front()
             .filter(|h| now.duration_since(h.at) > window)
         {
-            self.bytes -= old.frags.iter().map(Bytes::len).sum::<usize>();
+            self.bytes -= old.bytes;
             self.frames.pop_front();
         }
     }
@@ -380,5 +397,59 @@ mod tests {
         }
         assert!(!pyrowave.ignores(0));
         assert!(pyrowave.ignores(1) && pyrowave.ignores(64));
+    }
+
+    #[test]
+    fn shared_frame_slab_drops_on_expiry_and_resend_does_not_pin_slab() {
+        let now = Instant::now();
+        let mut pkt_seq = 0;
+        let mut rt = Retransmit::default();
+
+        // 208 KB frame (~186 datagrams backed by <= 4 slabs).
+        let shared: Arc<[Bytes]> = Arc::from(frame(42, 208_000, &mut pkt_seq));
+        let frag_ranges: Vec<(usize, usize)> = shared
+            .iter()
+            .map(|b| (b.as_ptr() as usize, b.as_ptr() as usize + b.len()))
+            .collect();
+        let weak = Arc::downgrade(&shared);
+        rt.keep_shared(42, Arc::clone(&shared), now, WINDOW);
+        let probe_frame = Arc::clone(&shared);
+        drop(shared);
+        assert_eq!(weak.strong_count(), 2, "held by Retransmit and probe_frame");
+
+        // NACK resend allocates a standalone datagram, never slicing the original frame slab.
+        // Prove both non-overlap with every live fragment and unique buffer ownership
+        // (try_into_mut succeeds iff refcount == 1; a slab slice would be shared with all
+        // sibling fragments still alive in `rt` and `probe_frame`).
+        let mut ans = rt.answer(42, &[[0, 0]], &mut pkt_seq, now, WINDOW);
+        assert_eq!(ans.resend.len(), 1);
+        let resend = ans.resend.pop().unwrap();
+        let resend_ptr = resend.as_ptr() as usize;
+        assert!(
+            frag_ranges
+                .iter()
+                .all(|&(start, end)| !(start..end).contains(&resend_ptr)),
+            "resend must not point into any live frame fragment buffer"
+        );
+        let resend_owned = resend.try_into_mut().expect(
+            "resend must uniquely own its own buffer so it cannot pin the frame's 64 KiB slab",
+        );
+
+        // Next frame replaces probe_frame; window expiry drops Retransmit's handle.
+        drop(probe_frame);
+        assert_eq!(weak.strong_count(), 1);
+        rt.keep_shared(
+            43,
+            Arc::from(frame(43, 1_000, &mut pkt_seq)),
+            now + WINDOW + Duration::from_millis(1),
+            WINDOW,
+        );
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "expired frame Arc (and its slabs) must drop even while resend is still alive"
+        );
+        // Keep `resend_owned` alive past the assertion to prove it does not hold the frame Arc.
+        assert_eq!(resend_owned[5] & FLAG_RETRANSMIT, FLAG_RETRANSMIT);
     }
 }
