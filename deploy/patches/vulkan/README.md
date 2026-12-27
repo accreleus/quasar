@@ -21,7 +21,7 @@
 > The **GStreamer** patches here (`vkh264enc-*`, `vulkanh265enc`, `gstreamer-vulkan-shared-queue-lock`)
 > ARE still applied at build time. Only the `gst-wayland-display-*` ones moved into the branch.
 
-These patches split across **two upstreams**: twenty-three apply to a from-source **GStreamer**
+These patches split across **two upstreams**: twenty-four apply to a from-source **GStreamer**
 `1.28.8` checkout (`gst-plugins-bad`), while the patches named `gst-wayland-display-*` apply to the
 **gst-wayland-display** compositor checkout itself (see their dedicated sections below). Both sets
 are applied inside `deploy/Dockerfile.vulkan`, each at its own upstream's build step.
@@ -57,6 +57,7 @@ The remaining GStreamer patches are **Quasar-authored** (not from gst-wayland-di
 - `vkenc-kbit-1000.patch` (#1715)
 - `gstreamer-nvenc-kbit-1000.patch` (not a Vulkan patch: the NVENC encoders, #1721)
 - `gstreamer-nvenc-h264-bitstream-restriction.patch` (not a Vulkan patch: `nvh264enc`, #1814)
+- `vkenc-explicit-feedback-flags.patch` (backport of upstream `ad4775afa2` / 1.28.10, #1783)
 - `vkh265enc-profile-template.patch` (**candidate — not applied**, see below)
 
 They are applied — **in this order** — to a from-source GStreamer `1.28.8`
@@ -102,9 +103,12 @@ above leave them.
 `gstreamer-nvenc-kbit-1000.patch` applies **twenty-second**: it touches only the three
 `sys/nvcodec/gstnv{h264,h265,av1}encoder.cpp` files, which no earlier patch edits, so its place is
 a convention.
-`gstreamer-nvenc-h264-bitstream-restriction.patch` applies **twenty-third (last)**: it edits
+`gstreamer-nvenc-h264-bitstream-restriction.patch` applies **twenty-third**: it edits
 `sys/nvcodec/gstnvh264encoder.cpp` on top of `gstreamer-nvenc-kbit-1000.patch`.
-None of the twenty-three are upstreamed into GStreamer itself yet.
+`vkenc-explicit-feedback-flags.patch` applies **twenty-fourth (last)**: it edits
+`gst-libs/gst/vulkan/gstvkencoder-private.c` on top of the earlier shared-encoder patches.
+Twenty-three are not upstreamed into GStreamer `1.28.8` yet; `vkenc-explicit-feedback-flags.patch`
+is a backport of upstream `ad4775afa2` (present in `1.28.10`) and drops out on any bump to `1.28.10`+.
 
 `vkh265enc-profile-template.patch` is a **candidate that is NOT wired into
 `deploy/Dockerfile.vulkan` and is therefore NOT applied to any image today.** It is a
@@ -1734,3 +1738,20 @@ carry the updated SPS. Hardware check: on the NVIDIA lab host with `QUASAR_ENCOD
 inspect the emitted SPS (`bitstream_restriction_flag = 1`, `max_num_reorder_frames = 0`,
 `max_dec_frame_buffering`) and verify Mac Chrome decode-in -> frame-out is under one frame
 interval on both WebTransport and WebRTC.
+
+### `vkenc-explicit-feedback-flags.patch`
+
+Backport of upstream GStreamer commit `ad4775afa2` (MR `!13188`, shipped in `1.28.10`) for #1783.
+Stock `1.28.8` `gst_vulkan_encoder_start()` set
+`VkQueryPoolVideoEncodeFeedbackCreateInfoKHR::encodeFeedbackFlags` to
+`supportedEncodeFeedbackFlags & (~VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_HAS_OVERRIDES_BIT_KHR)`. When a
+newer driver (such as NVIDIA `620.70.06` advertising `VK_KHR_video_encode_feedback2` flags) sets
+additional bits in `supportedEncodeFeedbackFlags`, GStreamer passes all of them to
+`vkCreateQueryPool` while `gst_vulkan_operation_enable_query()` allocates only
+`sizeof(GstVulkanEncodeQueryResult)` (12 bytes: `offset`, `data_size`, `status`) for
+`vkGetQueryPoolResults()`, corrupting adjacent heap chunks and aborting at teardown.
+
+The patch validates that `BUFFER_OFFSET` and `BYTES_WRITTEN` are supported and sets
+`encodeFeedbackFlags` to those two flags explicitly (matching the 12-byte result layout). Asserted on
+`libgstvulkan-1.0.so` in `deploy/image-contract.json`. **Drop this patch when `GST_VERSION` moves to
+`1.28.10` or later** (upstream already carries `ad4775afa2`).

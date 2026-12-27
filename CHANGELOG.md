@@ -24,6 +24,9 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Fixed
+- Backport upstream GStreamer `ad4775afa2` (1.28.10) so the Vulkan video encoders request only `BUFFER_OFFSET | BYTES_WRITTEN` encode feedback flags explicitly instead of passing unknown driver feedback bits that overflow the 12-byte query result buffer (#1783).
+
 ## 0.6.8 — 2026-12-25
 
 ### Upgrading

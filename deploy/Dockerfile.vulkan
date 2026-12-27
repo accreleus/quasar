@@ -319,7 +319,7 @@ ARG CARGO_C_VERSION
 RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
     && rm -rf /opt/cargo/registry/src
 
-# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-three vendored patches, applied in the order below; the
+# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-four vendored patches, applied in the order below; the
 # order is load-bearing (each was diffed against the tree with its predecessors applied) and is
 # documented per patch in deploy/patches/vulkan/README.md. The fifth (gst-wayland-display's own)
 # shares one GstVulkanQueue per VkQueue, so every submitter on a queue takes one submit lock.
@@ -337,7 +337,11 @@ RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
 # so its place is free); it goes after the Vulkan one, and its grep fails the build the same way.
 # gstreamer-nvenc-h264-bitstream-restriction.patch (#1814) sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::
 # bitstreamRestrictionFlag when there are no B-frames (sys/nvcodec/gstnvh264encoder.cpp only); it
-# applies last after gstreamer-nvenc-kbit-1000.patch.
+# applies after gstreamer-nvenc-kbit-1000.patch.
+# vkenc-explicit-feedback-flags.patch (#1783) backports upstream ad4775afa2 (1.28.10, MR !13188):
+# sets encodeFeedbackFlags to BUFFER_OFFSET | BYTES_WRITTEN explicitly instead of masking off
+# HAS_OVERRIDES on supportedEncodeFeedbackFlags, which passed unknown driver feedback bits to
+# vkCreateQueryPool and overflowed the 12-byte GstVulkanEncodeQueryResult buffer on NVIDIA 620.
 ARG GST_VERSION
 ARG GST_TESTS
 
@@ -380,6 +384,7 @@ RUN git clone --depth 1 --branch "${GST_VERSION}" \
     && git apply /tmp/gstreamer-nvenc-kbit-1000.patch \
     && ! grep -nE '(BitRate|vbvBufferSize) = .*\b1024\b' subprojects/gst-plugins-bad/sys/nvcodec/gstnv*encoder.cpp \
     && git apply /tmp/gstreamer-nvenc-h264-bitstream-restriction.patch \
+    && git apply /tmp/vkenc-explicit-feedback-flags.patch \
 # Upstream's docs/meson.build subdir_done() workaround (carried verbatim from
 # games-on-whales/gst-wayland-display's build recipe at the same pin) — with -Ddoc=disabled,
 # some subproject docs/meson.build files still probe for doc tooling before honoring the option;

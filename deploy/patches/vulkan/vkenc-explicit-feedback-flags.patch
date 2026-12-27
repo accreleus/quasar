@@ -1,0 +1,60 @@
+From: Backport of upstream GStreamer commit ad4775afa2 (MR !13188, shipped in 1.28.10)
+Subject: [PATCH] vulkan: validate and set required encode feedback flags explicitly
+
+Backport of upstream GStreamer commit ad4775afa2 ("vulkan: validate and set
+required encode feedback flags explicitly", MR !13188, present from 1.28.10)
+onto Quasar's patched GStreamer 1.28.8 tree (accreleus/quasar#1783).
+
+Stock 1.28.8 sets VkQueryPoolVideoEncodeFeedbackCreateInfoKHR.encodeFeedbackFlags
+to supportedEncodeFeedbackFlags & (~HAS_OVERRIDES). When a newer driver (such as
+NVIDIA 620.70.06 advertising VK_KHR_video_encode_feedback2 bits) sets additional
+bits in supportedEncodeFeedbackFlags, GStreamer passes all of those bits into
+vkCreateQueryPool while gst_vulkan_operation_enable_query() allocates only
+sizeof(GstVulkanEncodeQueryResult) == 12 bytes (offset, data_size, status) for
+vkGetQueryPoolResults(). Request only BUFFER_OFFSET | BYTES_WRITTEN explicitly
+after verifying both are supported.
+
+diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
+index b621dd5..9e2c4a1 100644
+--- a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
++++ b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
+@@ -817,6 +817,9 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
+   GArray *fmts;
+   GstVideoFormat format;
+   GError *query_err = NULL;
++  const VkVideoEncodeFeedbackFlagsKHR feedback_flags =
++      VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR |
++      VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR;
+ 
+   g_return_val_if_fail (GST_IS_VULKAN_ENCODER (self), FALSE);
+   g_return_val_if_fail (profile != NULL, FALSE);
+@@ -906,6 +909,14 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
+   }
+   g_array_unref (fmts);
+ 
++  if ((priv->caps.encoder.caps.supportedEncodeFeedbackFlags & feedback_flags) !=
++      feedback_flags) {
++    g_set_error (error, GST_VULKAN_ERROR, VK_ERROR_FEATURE_NOT_PRESENT,
++        "Driver does not support required encode feedback flags "
++        "(BUFFER_OFFSET and BYTES_WRITTEN)");
++    goto failed;
++  }
++
+   if (vk_format == VK_FORMAT_UNDEFINED) {
+     g_set_error (error, GST_VULKAN_ERROR, VK_ERROR_INITIALIZATION_FAILED,
+         "No valid input format found");
+@@ -917,13 +928,11 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
+   priv->exec = gst_vulkan_operation_new (cmd_pool);
+   gst_object_unref (cmd_pool);
+ 
+-  /* we don't want overridden parameters in queries */
+   /* *INDENT-OFF* */
+   query_create = (VkQueryPoolVideoEncodeFeedbackCreateInfoKHR) {
+     .sType = VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR,
+     .pNext = &profile->profile,
+-    .encodeFeedbackFlags = priv->caps.encoder.caps.supportedEncodeFeedbackFlags &
+-        (~VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_HAS_OVERRIDES_BIT_KHR),
++    .encodeFeedbackFlags = feedback_flags,
+   };
+   /* *INDENT-ON* */
+ 
