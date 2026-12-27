@@ -140,7 +140,7 @@ const streamProfileColsPrefixed = `sp.id, sp.display_name, sp.width, sp.height, 
 	       sp.nominal_bitrate_kbps, sp.min_offer_bandwidth_kbps, sp.recommended_offer_bandwidth_kbps,
 	       sp.headroom_factor, sp.abr_floor_kbps, sp.max_startup_rtt_ms, sp.min_decode_height,
 	       sp.high_refresh_display, sp.hardware_encoder_required, sp.browser_client, sp.playout0_ms,
-	       sp.visibility, sp.codecs, COALESCE(sp.codec, '')`
+	       sp.visibility, sp.codecs, COALESCE(sp.codec, ''), sp.xmin::text`
 
 // scanRungRow scans "<launch_profile_id>, <streamProfileColsPrefixed>".
 func scanRungRow(rows pgx.Rows, lpID *string) (profile.Profile, error) {
@@ -153,7 +153,7 @@ func scanRungRow(rows pgx.Rows, lpID *string) (profile.Profile, error) {
 		&p.NominalBitrateKbps, &p.MinOfferBandwidthKbps, &p.RecommendedOfferBandwidthKbps,
 		&p.HeadroomFactor, &p.ABRFloorKbps, &p.MaxStartupRTTMs, &p.MinDecodeHeight,
 		&highRefresh, &p.HardwareEncoderRequired, &browserClient, &p.Playout0Ms,
-		&visibility, &codecsRaw, &codec,
+		&visibility, &codecsRaw, &codec, &p.RowVersion,
 	); err != nil {
 		return profile.Profile{}, fmt.Errorf("scan rung: %w", err)
 	}
@@ -432,6 +432,9 @@ func insertRungs(ctx context.Context, tx pgx.Tx, lpID string, rungs []string) er
 			INSERT INTO launch_profile_rungs (launch_profile_id, stream_profile_id, position)
 			VALUES ($1, $2, $3)
 		`, lpID, rid, i+1); err != nil {
+			if isLaunchProfileRungFKViolation(err) {
+				return fmt.Errorf("unknown stream profile %q: %w", rid, ErrProfileUnknown)
+			}
 			return fmt.Errorf("insert launch profile rung %q: %w", rid, err)
 		}
 	}

@@ -3,7 +3,7 @@
 // StreamProfileWrite.id is required on POST (openapi.yaml — rung ids are
 // operator-chosen text) and the handler 400s without one.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as adminApi from "../../../api/admin";
 import { ApiError } from "../../../api/client";
 import type { CatalogCodec, StreamProfile, StreamProfileWrite } from "../../../api/types";
@@ -67,8 +67,13 @@ export function StreamProfileDrawer({
   const [error, setError] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
 
-  // Reset form when the target profile changes (switching which row is open).
+  // Reset form only when switching which row is open, not when a background
+  // poll refreshes used_by/session_count on the currently open profile.
+  const targetKey = profile?.id ?? null;
+  const prevTargetKey = useRef(targetKey);
   useEffect(() => {
+    if (prevTargetKey.current === targetKey) return;
+    prevTargetKey.current = targetKey;
     setId(profile?.id ?? "");
     setName(profile?.display_name ?? "");
     setCodec(profile?.codec ?? "h264");
@@ -81,7 +86,7 @@ export function StreamProfileDrawer({
     setBrowserClient(profile?.browser_client ?? "supported");
     setError(null);
     setValidationErrors({});
-  }, [profile]);
+  }, [targetKey, profile]);
 
   const hasError = (key: string) => validationErrors[key];
 

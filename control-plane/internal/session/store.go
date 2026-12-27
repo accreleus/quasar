@@ -283,8 +283,9 @@ type Session struct {
 	// legacy/tier/override/console launch. It answers "what did the user pick".
 	ProfileID *string
 	// StreamProfileID is the RUNG the launch resolved to (migration 0036), nil
-	// when none was resolved. It answers "what did they get", and since a rung
-	// carries its own resolution the two can legitimately disagree — the concrete
+	// when none was resolved or once a retired rung has been deleted after the
+	// session ended. It answers "what did they get", and since a rung carries its
+	// own resolution the two can legitimately disagree — the concrete
 	// Width/Height/FPS/BitrateKbps above are always the truth for a live session.
 	StreamProfileID *string
 	// CodecDecision (migration 0038) records HOW the rung above was resolved:
@@ -956,8 +957,8 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 }
 
 // SetStateDetail updates state_detail without changing the top-level state; a
-// swap rides as a detail within `running`. Applies only while non-terminal: a
-// terminal session is immutable.
+// swap rides as a detail within `running`. Applies only while non-terminal:
+// terminal session state transitions are final.
 func (s *Store) SetStateDetail(ctx context.Context, id, detail string) error {
 	if !isValidUUID(id) {
 		return nil // no such row to update; mirrors the 0-rows-affected no-op below

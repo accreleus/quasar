@@ -36,7 +36,7 @@ const streamProfileCols = `id, display_name, width, height, fps, h264_profile,
 	       nominal_bitrate_kbps, min_offer_bandwidth_kbps, recommended_offer_bandwidth_kbps,
 	       headroom_factor, abr_floor_kbps, max_startup_rtt_ms, min_decode_height,
 	       high_refresh_display, hardware_encoder_required, browser_client, playout0_ms,
-	       visibility, codecs, COALESCE(codec, '')`
+	       visibility, codecs, COALESCE(codec, ''), xmin::text`
 
 // ListRungs returns every stream profile with codec IS NOT NULL, the set the
 // admin surface edits. Legacy codec-less rows exist only for a code-level
@@ -68,8 +68,11 @@ func (s *Store) ListRungs(ctx context.Context) ([]profile.Profile, error) {
 func (s *Store) GetStreamProfile(ctx context.Context, id string) (profile.Profile, error) {
 	row := s.pool.QueryRow(ctx, `SELECT `+streamProfileCols+` FROM stream_profiles WHERE id = $1`, id)
 	p, err := scanStreamProfile(row)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return profile.Profile{}, ErrProfileUnknown
+	}
+	if err != nil {
+		return profile.Profile{}, fmt.Errorf("get stream profile: %w", err)
 	}
 	return p, nil
 }
@@ -126,6 +129,59 @@ func (s *Store) StreamProfileUsedBy(ctx context.Context, id string) ([]ProfileRe
 	return out, sessions, nil
 }
 
+// StreamProfilesUsage returns every rung's referencing launch profiles and
+// active (non-terminal) session count in two queries instead of N+1 scans.
+func (s *Store) StreamProfilesUsage(ctx context.Context) (map[string][]ProfileRef, map[string]int, error) {
+	usedBy := map[string][]ProfileRef{}
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.stream_profile_id, lp.id, lp.display_name
+		FROM launch_profile_rungs r
+		JOIN launch_profiles lp ON lp.id = r.launch_profile_id
+		ORDER BY lp.sort_order ASC, lp.id ASC
+	`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query stream profiles used_by: %w", err)
+	}
+	for rows.Next() {
+		var rungID string
+		var ref ProfileRef
+		if err := rows.Scan(&rungID, &ref.ID, &ref.DisplayName); err != nil {
+			rows.Close()
+			return nil, nil, fmt.Errorf("scan stream profiles used_by: %w", err)
+		}
+		usedBy[rungID] = append(usedBy[rungID], ref)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, fmt.Errorf("iterate stream profiles used_by: %w", err)
+	}
+	rows.Close()
+
+	sessions := map[string]int{}
+	srows, err := s.pool.Query(ctx, `
+		SELECT stream_profile_id, COUNT(*)
+		FROM sessions
+		WHERE stream_profile_id IS NOT NULL AND state NOT IN ('stopped', 'failed')
+		GROUP BY stream_profile_id
+	`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("count active sessions by rung: %w", err)
+	}
+	defer srows.Close()
+	for srows.Next() {
+		var rungID string
+		var count int
+		if err := srows.Scan(&rungID, &count); err != nil {
+			return nil, nil, fmt.Errorf("scan active session count: %w", err)
+		}
+		sessions[rungID] = count
+	}
+	if err := srows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate active session counts: %w", err)
+	}
+	return usedBy, sessions, nil
+}
+
 // ProfileRef is a minimal reference to a profile object, used in "used by" lists.
 type ProfileRef struct {
 	ID          string `json:"id"`
@@ -133,9 +189,17 @@ type ProfileRef struct {
 }
 
 // CreateStreamProfile inserts a new rung. `codec` is required and is what makes
-// the row a rung rather than a legacy carcass.
+// the row a rung rather than a legacy carcass. Any orphaned rung-keyed decode
+// failure history for the same id is purged atomically so recreating a retired
+// rung id starts clean.
 func (s *Store) CreateStreamProfile(ctx context.Context, p profile.Profile) (profile.Profile, error) {
-	row := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return profile.Profile{}, fmt.Errorf("begin create stream profile tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+
+	row := tx.QueryRow(ctx, `
 		INSERT INTO stream_profiles (
 		    id, display_name, width, height, fps, h264_profile,
 		    nominal_bitrate_kbps, min_offer_bandwidth_kbps, recommended_offer_bandwidth_kbps,
@@ -161,6 +225,16 @@ func (s *Store) CreateStreamProfile(ctx context.Context, p profile.Profile) (pro
 			return profile.Profile{}, ErrProfileExists
 		}
 		return profile.Profile{}, fmt.Errorf("insert stream profile: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM user_device_profile_history
+		WHERE profile_id = $1 AND codec <> ''
+		  AND NOT EXISTS (SELECT 1 FROM launch_profiles WHERE id = $1)
+	`, created.ID); err != nil {
+		return profile.Profile{}, fmt.Errorf("clear orphaned rung decode history: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return profile.Profile{}, fmt.Errorf("commit create stream profile tx: %w", err)
 	}
 	return created, nil
 }
@@ -196,8 +270,11 @@ func (s *Store) UpdateStreamProfile(ctx context.Context, p profile.Profile) (pro
 		string(p.HighRefreshDisplay), p.HardwareEncoderRequired, string(p.BrowserClient),
 		p.Playout0Ms, string(p.Visibility), string(p.Codec))
 	updated, err := scanStreamProfile(row)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return profile.Profile{}, ErrProfileUnknown
+	}
+	if err != nil {
+		return profile.Profile{}, fmt.Errorf("update stream profile: %w", err)
 	}
 	return updated, nil
 }
@@ -207,59 +284,113 @@ func (s *Store) UpdateStreamProfile(ctx context.Context, p profile.Profile) (pro
 // cleared in the same transaction (concrete stream columns and codec_decision
 // stay intact) so the NO ACTION FK never blocks deleting an unused rung.
 func (s *Store) DeleteStreamProfile(ctx context.Context, id string) error {
-	_, err := s.deleteStreamProfile(ctx, id)
+	_, _, err := s.deleteStreamProfile(ctx, id)
 	return err
 }
 
-func (s *Store) deleteStreamProfile(ctx context.Context, id string) (int64, error) {
+func (s *Store) deleteStreamProfile(ctx context.Context, id string) (profile.Profile, int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("begin delete stream profile tx: %w", err)
+		return profile.Profile{}, 0, fmt.Errorf("begin delete stream profile tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
-	// FOR UPDATE conflicts with Postgres's FOR KEY SHARE FK checks on child
-	// tables (launch_profile_rungs, sessions), serializing concurrent launches
-	// and chain edits against this delete.
-	var lockedID string
-	err = tx.QueryRow(ctx, `SELECT id FROM stream_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&lockedID)
+	// FOR UPDATE conflicts with FOR KEY SHARE on child FK checks and
+	// UpdateSessionStream, serializing concurrent launches and chain edits
+	// against this delete and capturing the exact deleted snapshot for audit.
+	deleted, err := scanStreamProfile(tx.QueryRow(ctx,
+		`SELECT `+streamProfileCols+` FROM stream_profiles WHERE id = $1 FOR UPDATE`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrProfileUnknown
+		return profile.Profile{}, 0, ErrProfileUnknown
 	}
 	if err != nil {
-		return 0, fmt.Errorf("lock stream profile: %w", err)
+		return profile.Profile{}, 0, fmt.Errorf("lock stream profile: %w", err)
 	}
 
-	var inUse int
+	// Check launch_profile_rungs first (indexed) so a listed rung never scans sessions.
+	var inChain bool
 	if err := tx.QueryRow(ctx,
-		`SELECT (SELECT COUNT(*) FROM launch_profile_rungs WHERE stream_profile_id = $1)
-		      + (SELECT COUNT(*) FROM sessions WHERE stream_profile_id = $1 AND state NOT IN ('stopped', 'failed'))`,
-		id).Scan(&inUse); err != nil {
-		return 0, fmt.Errorf("count references to rung: %w", err)
+		`SELECT EXISTS(SELECT 1 FROM launch_profile_rungs WHERE stream_profile_id = $1)`, id).Scan(&inChain); err != nil {
+		return profile.Profile{}, 0, fmt.Errorf("check launch profile references: %w", err)
 	}
-	if inUse > 0 {
-		return 0, ErrProfileInUse
+	if inChain {
+		return profile.Profile{}, 0, ErrProfileInUse
 	}
 
-	// Terminal states are final (CanTransition), so clearing their FK cannot
-	// race with a session returning to active.
-	tag, err := tx.Exec(ctx,
-		`UPDATE sessions SET stream_profile_id = NULL WHERE stream_profile_id = $1 AND state IN ('stopped', 'failed')`,
-		id)
+	// Single read of sessions for this rung: check for non-terminal rows without
+	// locking them (locking non-terminal rows here would invert lock order with
+	// warm_steam.endHeldPlay) and collect terminal IDs for ordered locking below.
+	rows, err := tx.Query(ctx,
+		`SELECT id::text, state FROM sessions WHERE stream_profile_id = $1 ORDER BY id`, id)
 	if err != nil {
-		return 0, fmt.Errorf("clear terminal session rung references: %w", err)
+		return profile.Profile{}, 0, fmt.Errorf("scan sessions using rung: %w", err)
+	}
+	var terminalIDs []string
+	var hasActive bool
+	for rows.Next() {
+		var sid, state string
+		if err := rows.Scan(&sid, &state); err != nil {
+			rows.Close()
+			return profile.Profile{}, 0, fmt.Errorf("scan session using rung: %w", err)
+		}
+		if !State(state).IsTerminal() {
+			hasActive = true
+			break
+		}
+		terminalIDs = append(terminalIDs, sid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return profile.Profile{}, 0, fmt.Errorf("iterate sessions using rung: %w", err)
+	}
+	rows.Close()
+	if hasActive {
+		return profile.Profile{}, 0, ErrProfileInUse
+	}
+
+	// Lock matching terminal rows in session-ID order (matching crud.deleteHost's
+	// ORDER BY id FOR UPDATE) by PK before clearing their FK. Terminal states are
+	// final (CanTransition), so clearing cannot race with a return to active.
+	var cleared int64
+	if len(terminalIDs) > 0 {
+		tag, err := tx.Exec(ctx, `
+			WITH locked AS (
+				SELECT id FROM sessions
+				WHERE id = ANY($1::uuid[]) AND stream_profile_id = $2 AND state IN ('stopped', 'failed')
+				ORDER BY id
+				FOR UPDATE
+			)
+			UPDATE sessions s SET stream_profile_id = NULL
+			FROM locked
+			WHERE s.id = locked.id
+		`, terminalIDs, id)
+		if err != nil {
+			return profile.Profile{}, 0, fmt.Errorf("clear terminal session rung references: %w", err)
+		}
+		cleared = tag.RowsAffected()
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM stream_profiles WHERE id = $1`, id); err != nil {
 		if isForeignKeyViolationErr(err) {
-			return 0, ErrProfileInUse
+			return profile.Profile{}, 0, ErrProfileInUse
 		}
-		return 0, fmt.Errorf("delete stream profile: %w", err)
+		return profile.Profile{}, 0, fmt.Errorf("delete stream profile: %w", err)
 	}
+
+	// Purge rung-keyed decode failures so recreating the same ID later cannot
+	// inherit bans from the retired rung.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM user_device_profile_history
+		WHERE profile_id = $1 AND codec <> ''
+		  AND NOT EXISTS (SELECT 1 FROM launch_profiles WHERE id = $1)
+	`, id); err != nil {
+		return profile.Profile{}, 0, fmt.Errorf("clear deleted rung decode history: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit delete stream profile tx: %w", err)
+		return profile.Profile{}, 0, fmt.Errorf("commit delete stream profile tx: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	return deleted, cleared, nil
 }
 
 func isForeignKeyViolationErr(err error) bool {
@@ -267,10 +398,10 @@ func isForeignKeyViolationErr(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
 }
 
-func isStreamProfileFKViolation(err error) bool {
+func isLaunchProfileRungFKViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23503" &&
-		pgErr.ConstraintName == "sessions_stream_profile_id_fkey"
+		pgErr.ConstraintName == "launch_profile_rungs_stream_profile_id_fkey"
 }
 
 type profileScanner interface {
@@ -286,7 +417,7 @@ func scanStreamProfile(row profileScanner) (profile.Profile, error) {
 		&p.NominalBitrateKbps, &p.MinOfferBandwidthKbps, &p.RecommendedOfferBandwidthKbps,
 		&p.HeadroomFactor, &p.ABRFloorKbps, &p.MaxStartupRTTMs, &p.MinDecodeHeight,
 		&highRefresh, &p.HardwareEncoderRequired, &browserClient, &p.Playout0Ms,
-		&visibility, &codecsRaw, &codec,
+		&visibility, &codecsRaw, &codec, &p.RowVersion,
 	); err != nil {
 		return profile.Profile{}, fmt.Errorf("scan stream profile: %w", err)
 	}

@@ -143,6 +143,10 @@ type Profile struct {
 
 	// Visibility controls whether the profile is user-facing or debug/internal.
 	Visibility Visibility
+
+	// RowVersion is the database row's transaction version (xmin::text), used to
+	// reject stale launch plans if a rung is edited or deleted and recreated.
+	RowVersion string `json:"-"`
 }
 
 // DefaultCodecs returns the standard codec-preference list: H.264 launchable

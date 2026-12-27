@@ -290,9 +290,10 @@ type sessionResp struct {
 	// The launch profile the session came from, null for a legacy/tier/override
 	// launch. Resolved values are in Stream; metadata at GET /v1/me/profiles.
 	ProfileID *string `json:"profile_id"`
-	// The RUNG the launch resolved to, null when none. profile_id is what the user
-	// picked, this is what they got, and since a rung carries its own resolution
-	// the two can legitimately disagree — `stream` below is always the truth.
+	// The RUNG the launch resolved to, null when none or once a retired rung has
+	// been deleted after the session ended. profile_id is what the user picked,
+	// this is what they got, and since a rung carries its own resolution the two
+	// can legitimately disagree — `stream` below is always the truth.
 	// control-api.md amendment A3; always serialized.
 	StreamProfileID *string    `json:"stream_profile_id"`
 	Stream          streamResp `json:"stream"`

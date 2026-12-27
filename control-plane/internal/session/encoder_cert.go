@@ -573,6 +573,11 @@ func (s *Store) EnsureBenchUser(ctx context.Context) (string, error) {
 	return id, nil
 }
 
+// ErrStreamProfileChanged is returned by UpdateSessionStream when the planned
+// rung was deleted, updated, or deleted and recreated before the session row
+// bound to it. Callers re-read the chain and re-plan against the live catalog.
+var ErrStreamProfileChanged = errors.New("stream profile changed or removed")
+
 // SessionStreamUpdate is the post-schedule stream write-back; UI-P4 widened it
 // to h264_profile/codec since a rung carries its own playout0_ms/h264_profile,
 // and omitting them would leave the session row disagreeing with the agent.
@@ -587,6 +592,11 @@ type SessionStreamUpdate struct {
 	Codec           string
 	ProfileID       string
 	StreamProfileID string
+	// StreamProfileVersion is the planned rung's RowVersion (xmin::text). When
+	// non-empty, UpdateSessionStream verifies the live row still has this version
+	// under FOR KEY SHARE so a deleted-and-recreated or edited rung never accepts
+	// a stale plan.
+	StreamProfileVersion string
 	// Playout0Ms leaves its column unchanged when <= 0.
 	Playout0Ms int32
 	// CodecDecision (UI-P6) rides on this write, not a second UPDATE, so the two
@@ -623,7 +633,7 @@ func (s *Store) UpdateSessionStream(ctx context.Context, sessionID string, u Ses
 	if len(u.PyroWave) > 0 {
 		pyrowaveArg = []byte(u.PyroWave)
 	}
-	_, err := s.pool.Exec(ctx, `
+	const updateSQL = `
 		UPDATE sessions
 		SET width             = $2,
 		    height            = $3,
@@ -640,13 +650,47 @@ func (s *Store) UpdateSessionStream(ctx context.Context, sessionID string, u Ses
 		    pyrowave_slot     = CASE WHEN $14::jsonb IS NULL THEN pyrowave_slot ELSE pyrowave_slot AND $15 END,
 		    pyrowave          = COALESCE($14::jsonb, pyrowave)
 		WHERE id::text = $1
-	`, sessionID, u.Width, u.Height, u.FPS, u.BitrateKbps,
+	`
+	args := []any{
+		sessionID, u.Width, u.Height, u.FPS, u.BitrateKbps,
 		nilIfEmpty(u.H264Profile), nilIfEmpty(u.Codec), playoutArg,
 		nilIfEmpty(u.ProfileID), nilIfEmpty(u.StreamProfileID), decisionArg,
 		nilIfEmpty(u.Transport), nilIfEmpty(u.TransportReason),
-		pyrowaveArg, u.KeepPyroWaveSlot)
+		pyrowaveArg, u.KeepPyroWaveSlot,
+	}
+
+	if u.StreamProfileID == "" {
+		if _, err := s.pool.Exec(ctx, updateSQL, args...); err != nil {
+			return fmt.Errorf("update session stream: %w", err)
+		}
+		return nil
+	}
+
+	// Lock the rung FOR KEY SHARE in the same transaction as the session update
+	// so it serializes with deleteStreamProfile's FOR UPDATE and validates the
+	// rung's row version before binding.
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
+		return fmt.Errorf("begin update session stream tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+
+	var rowVersion string
+	err = tx.QueryRow(ctx, `SELECT xmin::text FROM stream_profiles WHERE id = $1 FOR KEY SHARE`, u.StreamProfileID).Scan(&rowVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStreamProfileChanged
+	}
+	if err != nil {
+		return fmt.Errorf("lock stream profile: %w", err)
+	}
+	if u.StreamProfileVersion != "" && rowVersion != u.StreamProfileVersion {
+		return ErrStreamProfileChanged
+	}
+	if _, err := tx.Exec(ctx, updateSQL, args...); err != nil {
 		return fmt.Errorf("update session stream: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit update session stream tx: %w", err)
 	}
 	return nil
 }

@@ -3,8 +3,8 @@
 // confirm, toast copy); the load/cancel/poll races behind it are covered
 // once in lib/resource/core.test.ts.
 
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen, act, within } from "@testing-library/react";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, act, within, fireEvent } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { ProfilesTab } from "./ProfilesTab";
 import { ToastProvider } from "../../../components/Toast";
@@ -51,6 +51,10 @@ function renderPage() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocked.listStreamProfiles.mockResolvedValue({ items: [profile()] });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("ProfilesTab", () => {
@@ -238,5 +242,52 @@ describe("ProfilesTab", () => {
     const modal = screen.getByRole("dialog");
     expect(modal).toHaveTextContent(/Finished sessions keep their recorded settings/);
     expect(modal).toHaveTextContent(/active sessions using it prevent deletion/);
+  });
+
+  it("refreshes session counts in place and enables Delete in both the table and an open drawer without wiping edits", async () => {
+    vi.useFakeTimers();
+    mocked.listStreamProfiles
+      .mockResolvedValueOnce({ items: [profile({ session_count: 1 })] })
+      .mockResolvedValue({ items: [profile({ session_count: 0 })] });
+
+    renderPage();
+    await act(async () => {});
+
+    expect(screen.getByText("0 profiles · 1 active session")).toBeInTheDocument();
+
+    // Open the editor drawer while blocked by the active session.
+    await act(async () => {
+      screen.getByRole("button", { name: "Actions for 1080p60 H.264" }).click();
+    });
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeDisabled();
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Edit" }).click();
+    });
+
+    const drawer = screen.getByRole("dialog", { name: "1080p60 H.264" });
+    expect(within(drawer).getByRole("button", { name: "Delete" })).toBeDisabled();
+
+    // Edit a form field to verify the poll does not discard unsaved input.
+    const nameInput = within(drawer).getByLabelText("Name") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "Unsaved Draft Name" } });
+    expect(nameInput.value).toBe("Unsaved Draft Name");
+
+    // Advance one poll interval: active session ended, Delete unlocks in place.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    expect(within(drawer).getByRole("button", { name: "Delete" })).toBeEnabled();
+    expect(nameInput.value).toBe("Unsaved Draft Name");
+
+    // Close the drawer and verify the table row and its menu updated too.
+    await act(async () => {
+      within(drawer).getByRole("button", { name: "Cancel" }).click();
+    });
+    expect(screen.getByText("0 profiles")).toBeInTheDocument();
+    await act(async () => {
+      screen.getByRole("button", { name: "Actions for 1080p60 H.264" }).click();
+    });
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeEnabled();
   });
 });

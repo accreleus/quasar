@@ -421,14 +421,16 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 					"session_id", sess.ID, "err", err)
 			}
 			claimStream = claimWithoutSlot(claimStream, again, err)
-			placed = claimStream
 			if claimStream.plan != nil {
 				c.log.Info("warm steam: claim re-planned without a PyroWave slot",
 					"session_id", sess.ID, "transport", claimStream.plan.Update.Transport)
 			}
 		}
-		c.persistPlacedStream(ctx, &sess, claimStream)
-	} else if placed, err = c.applyPostPlacement(ctx, &sess, launchProfile, lp, ov, env, source); err != nil {
+		placed, err = c.persistOrReplanPlacedStream(ctx, &sess, claimStream, launchProfile, lp, ov, env, source, p.claim)
+	} else {
+		placed, err = c.applyPostPlacement(ctx, &sess, launchProfile, lp, ov, env, source)
+	}
+	if err != nil {
 		// The codec constraint pre-empts both codec refusals; this stays the
 		// backstop. Fail the session, releasing its reservation, rather than
 		// dispatching a doomed assignment.
@@ -601,8 +603,95 @@ func (c *Coordinator) applyPostPlacement(
 	if err != nil {
 		return placedStream{}, err
 	}
-	c.persistPlacedStream(ctx, sess, ps)
-	return ps, nil
+	return c.persistOrReplanPlacedStream(ctx, sess, ps, launchProfile, lp, ov, env, source, nil)
+}
+
+// beforePersistPlacedStream runs immediately before persistPlacedStream in
+// persistOrReplanPlacedStream. Test-only; nil in production.
+var beforePersistPlacedStream func(sess *Session, ps placedStream)
+
+// persistOrReplanPlacedStream persists ps and applies it to sess. If the
+// planned rung was deleted or changed before binding (ErrStreamProfileChanged),
+// it re-reads the launch profile chain and re-plans once (including warm-claim
+// check 4) so the launch always persists and dispatches the exact live rung it
+// resolved, or fails cleanly if no rung remains.
+func (c *Coordinator) persistOrReplanPlacedStream(
+	ctx context.Context,
+	sess *Session,
+	ps placedStream,
+	launchProfile profile.LaunchProfile,
+	lp LaunchParams,
+	ov StreamOverride,
+	env ProbeEnvelope,
+	source string,
+	claim *parkedClaim,
+) (placedStream, error) {
+	if beforePersistPlacedStream != nil {
+		beforePersistPlacedStream(sess, ps)
+	}
+	err := c.persistPlacedStream(ctx, sess, ps)
+	if !errors.Is(err, ErrStreamProfileChanged) {
+		return ps, err
+	}
+
+	c.log.Info("post-placement rung changed before binding, re-reading chain and re-planning",
+		"session_id", sess.ID, "launch_profile", launchProfile.ID, "stale_rung", ps.plan.RungID)
+
+	freshChain, err := c.store.GetLaunchProfile(ctx, launchProfile.ID)
+	if err != nil {
+		if errors.Is(err, ErrLaunchProfileUnknown) {
+			return placedStream{}, ErrLaunchProfileEmpty
+		}
+		return placedStream{}, err
+	}
+	freshChain = c.resolveChainTransport(ctx, freshChain)
+	if len(freshChain.Rungs) == 0 {
+		return placedStream{}, ErrLaunchProfileEmpty
+	}
+
+	again, err := c.planPostPlacement(ctx, sess, freshChain, lp, ov, env, source)
+	if err != nil {
+		return placedStream{}, err
+	}
+	if claim != nil {
+		parkedSess, err := c.store.Get(ctx, claim.id)
+		if err != nil {
+			return placedStream{}, &ParkedClaimRefusedError{HolderID: claim.id}
+		}
+		candidate := *sess
+		again.applyTo(&candidate)
+		cause, restream := claimCheck4(
+			sessionClaimStream(parkedSess),
+			sessionClaimStream(candidate),
+			claim.restream,
+			claim.restreamTransport,
+			false,
+		)
+		if cause != "" {
+			return placedStream{}, &ParkedClaimRefusedError{HolderID: claim.id, Cause: cause}
+		}
+		sess.restream = restream
+	}
+	if err := c.persistPlacedStream(ctx, sess, again); err != nil {
+		if errors.Is(err, ErrStreamProfileChanged) {
+			return placedStream{}, ErrLaunchProfileEmpty
+		}
+		return placedStream{}, err
+	}
+	return again, nil
+}
+
+func sessionClaimStream(s Session) claimStream {
+	return claimStream{
+		Width:       s.Width,
+		Height:      s.Height,
+		FPS:         s.FPS,
+		BitrateKbps: s.BitrateKbps,
+		Codec:       s.Codec,
+		H264Profile: s.H264Profile,
+		Mic:         s.Mic,
+		Transport:   transportOrWebRTC(s.Transport),
+	}
 }
 
 // planPostPlacement is applyPostPlacement's decision with no write: the rung
@@ -644,34 +733,18 @@ func (c *Coordinator) planPostPlacement(
 	return placedStream{plan: &plan}, nil
 }
 
-// persistPlacedStream writes a placed stream and applies it to sess. A failed
-// write is non-fatal: the session keeps the values it was inserted with, and
-// sess must NOT be mutated, or the dispatched spec and the persisted row diverge.
-func (c *Coordinator) persistPlacedStream(ctx context.Context, sess *Session, ps placedStream) {
+// persistPlacedStream writes a placed stream and applies it to sess. If the
+// planned rung vanished or changed before binding, it returns
+// ErrStreamProfileChanged without mutating sess so the caller can re-plan.
+func (c *Coordinator) persistPlacedStream(ctx context.Context, sess *Session, ps placedStream) error {
 	if ps.plan != nil {
-		err := c.store.UpdateSessionStream(ctx, sess.ID, ps.plan.Update)
-		if err != nil && ps.plan.Update.StreamProfileID != "" && isStreamProfileFKViolation(err) {
-			// Concurrent DeleteStreamProfile removed the rung after this launch
-			// planned against it; persist the concrete stream params without a
-			// dangling stream_profile_id.
-			deletedRung := ps.plan.Update.StreamProfileID
-			u := ps.plan.Update
-			u.StreamProfileID = ""
-			if retryErr := c.store.UpdateSessionStream(ctx, sess.ID, u); retryErr != nil {
-				c.log.Warn("post-placement stream update failed after clearing deleted rung, dispatching the pre-schedule values",
-					"session_id", sess.ID, "launch_profile", ps.plan.ChainID, "rung", deletedRung, "err", retryErr)
-				return
+		if err := c.store.UpdateSessionStream(ctx, sess.ID, ps.plan.Update); err != nil {
+			if errors.Is(err, ErrStreamProfileChanged) {
+				return err
 			}
-			plan := *ps.plan
-			plan.RungID = ""
-			plan.Update = u
-			ps.plan = &plan
-			c.log.Info("post-placement stream update cleared concurrently deleted rung reference",
-				"session_id", sess.ID, "launch_profile", plan.ChainID, "deleted_rung", deletedRung)
-		} else if err != nil {
 			c.log.Warn("post-placement stream update failed, dispatching the pre-schedule values",
 				"session_id", sess.ID, "launch_profile", ps.plan.ChainID, "rung", ps.plan.RungID, "err", err)
-			return
+			return nil
 		}
 	} else if ps.codec != "" && ps.codec != sess.Codec {
 		if err := c.store.UpdateSessionCodec(ctx, sess.ID, ps.codec); err != nil {
@@ -679,10 +752,11 @@ func (c *Coordinator) persistPlacedStream(ctx context.Context, sess *Session, ps
 			// stream spec stay consistent.
 			c.log.Warn("codec persist failed, keeping h264 floor",
 				"session_id", sess.ID, "resolved_codec", ps.codec, "err", err)
-			return
+			return nil
 		}
 	}
 	ps.applyTo(sess)
+	return nil
 }
 
 // afterParkedRead runs between the launch's parked-session read and its

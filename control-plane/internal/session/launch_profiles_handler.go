@@ -276,6 +276,10 @@ func (h *Handler) handleAdminCreateLaunchProfile(w http.ResponseWriter, r *http.
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "a launch profile with that id already exists")
 		return
 	}
+	if errors.Is(err, ErrProfileUnknown) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, err.Error())
+		return
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not create launch profile")
 		return
@@ -334,6 +338,10 @@ func (h *Handler) handleAdminPatchLaunchProfile(w http.ResponseWriter, r *http.R
 	updated, err := h.store.UpdateLaunchProfile(r.Context(), id, write)
 	if errors.Is(err, ErrLaunchProfileUnknown) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "launch profile not found")
+		return
+	}
+	if errors.Is(err, ErrProfileUnknown) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, err.Error())
 		return
 	}
 	if err != nil {

@@ -34,16 +34,7 @@ func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, l
 	if err != nil {
 		return profile.LaunchProfile{}, ErrProfileUnknown
 	}
-	// The one read of the instance default per launch: every later step sees the effective
-	// transport. A failed read plans WebRTC, which every host and client can do.
-	if p.Transport == transportDefault {
-		def, err := c.store.DefaultTransport(ctx)
-		if err != nil {
-			c.log.Warn("transport: instance default load failed, planning WebRTC", "err", err)
-			def = transportWebRTC
-		}
-		p.Transport, p.TransportInherited = def, true
-	}
+	p = c.resolveChainTransport(ctx, p)
 	if lp.IsAdmin || lp.Override.any() {
 		return p, nil // operator override — skip the eligibility gate
 	}
@@ -78,6 +69,20 @@ func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, l
 		return profile.LaunchProfile{}, ErrProfileIneligible
 	}
 	return p, nil
+}
+
+// resolveChainTransport expands a chain's "default" transport against
+// instance_settings.default_transport. A failed read plans WebRTC.
+func (c *Coordinator) resolveChainTransport(ctx context.Context, p profile.LaunchProfile) profile.LaunchProfile {
+	if p.Transport == transportDefault {
+		def, err := c.store.DefaultTransport(ctx)
+		if err != nil {
+			c.log.Warn("transport: instance default load failed, planning WebRTC", "err", err)
+			def = transportWebRTC
+		}
+		p.Transport, p.TransportInherited = def, true
+	}
+	return p
 }
 
 // probeEvalInput builds the eligibility input from the launching device's probe,

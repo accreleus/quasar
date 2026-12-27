@@ -110,20 +110,29 @@ function CodecCard({
   );
 }
 
+const POLL_MS = 5000;
+
 export function ProfilesTab() {
   const { token } = useAuth();
   const { addToast } = useToast();
 
   const resource = useResource({
     label: "stream profiles",
+    pollMs: POLL_MS,
     initialData: [] as StreamProfile[],
     fetch: async (ctx) => (await adminApi.listStreamProfiles(ctx.token)).items,
   });
   const rows = resource.data ?? [];
 
-  // null = closed, "new" = empty drawer, a StreamProfile = editing that row.
-  const [editorTarget, setEditorTarget] = useState<StreamProfile | "new" | null>(null);
+  // null = closed, "new" = empty drawer, string = editing the live row with that id
+  // so background polls refresh used_by and session_count inside an open drawer.
+  const [editorTargetId, setEditorTargetId] = useState<string | "new" | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<StreamProfile | null>(null);
+
+  const editorProfile =
+    editorTargetId !== null && editorTargetId !== "new"
+      ? rows.find((p) => p.id === editorTargetId) ?? null
+      : null;
 
   const del = useAdminAction<[StreamProfile], void>(
     (profile) =>
@@ -136,7 +145,7 @@ export function ProfilesTab() {
       failure: "could not delete stream profile",
       onSuccess: (_result, profile) => {
         setDeleteTarget(null);
-        if (editorTarget !== "new" && editorTarget?.id === profile.id) setEditorTarget(null);
+        if (editorTargetId === profile.id) setEditorTargetId(null);
       },
     },
   );
@@ -147,7 +156,7 @@ export function ProfilesTab() {
   useSectionHead({
     sub: "The encode rungs themselves, grouped by codec",
     actions: (
-      <Button variant="primary" onClick={() => setEditorTarget("new")}>
+      <Button variant="primary" onClick={() => setEditorTargetId("new")}>
         <IconPlus />
         New stream profile
       </Button>
@@ -172,7 +181,7 @@ export function ProfilesTab() {
             key={codec}
             codec={codec}
             profiles={group}
-            onEdit={(p) => setEditorTarget(p)}
+            onEdit={(p) => setEditorTargetId(p.id)}
             onDeleteClick={(p) => setDeleteTarget(p)}
           />
         );
@@ -202,11 +211,11 @@ export function ProfilesTab() {
       )}
 
       {/* Editor drawer */}
-      {editorTarget && (
+      {(editorTargetId === "new" || editorProfile !== null) && (
         <StreamProfileDrawer
-          profile={editorTarget === "new" ? null : editorTarget}
+          profile={editorTargetId === "new" ? null : editorProfile}
           token={token!}
-          onClose={() => setEditorTarget(null)}
+          onClose={() => setEditorTargetId(null)}
           onSaved={(saved) => {
             resource.setData((prev) => {
               const exists = prev.some((p) => p.id === saved.id);
@@ -222,7 +231,7 @@ export function ProfilesTab() {
                   )
                 : [...prev, saved];
             });
-            setEditorTarget(null);
+            setEditorTargetId(null);
             addToast({ variant: "success", title: `"${saved.display_name}" saved` });
           }}
           onRequestDelete={(p) => setDeleteTarget(p)}

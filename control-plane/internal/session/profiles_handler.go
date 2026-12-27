@@ -254,13 +254,17 @@ func (h *Handler) handleAdminListStreamProfiles(w http.ResponseWriter, r *http.R
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list stream profiles")
 		return
 	}
+	usedBy, activeSessions, usageErr := h.store.StreamProfilesUsage(r.Context())
 	items := make([]profileJSON, 0, len(profiles))
 	for _, p := range profiles {
 		j := toProfileJSON(p)
-		// Shown in the editor too: editing a shared rung changes every consumer.
-		if usedBy, sessions, err := h.store.StreamProfileUsedBy(r.Context(), p.ID); err == nil {
-			j.UsedBy = usedBy
-			j.SessionCount = sessions
+		if usageErr == nil {
+			refs := usedBy[p.ID]
+			if refs == nil {
+				refs = []ProfileRef{}
+			}
+			j.UsedBy = refs
+			j.SessionCount = activeSessions[p.ID]
 		}
 		items = append(items, j)
 	}
@@ -440,6 +444,10 @@ func (h *Handler) handleAdminPatchStreamProfile(w http.ResponseWriter, r *http.R
 	}
 
 	updated, err := h.store.UpdateStreamProfile(r.Context(), current)
+	if errors.Is(err, ErrProfileUnknown) {
+		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "stream profile not found")
+		return
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not save stream profile")
 		return
@@ -530,34 +538,22 @@ func plural(n int, one, many string) string {
 // button is UX only; the server check and FK backstop enforce it.
 func (h *Handler) handleAdminDeleteStreamProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	// Snapshot before delete (nothing left to read after); a failed read just
-	// drops the snapshot fields. Same pattern as handleAdminDeleteLaunchProfile.
-	var existing profile.Profile
-	haveExisting := false
-	if p, getErr := h.store.GetStreamProfile(r.Context(), id); getErr == nil {
-		existing = p
-		haveExisting = true
-	}
-	clearedSessions, err := h.store.deleteStreamProfile(r.Context(), id)
+	deleted, clearedSessions, err := h.store.deleteStreamProfile(r.Context(), id)
 	switch {
 	case err == nil:
-		details := map[string]any{}
-		if haveExisting {
-			if existing.DisplayName != "" {
-				audit.CapText(details, "name", existing.DisplayName)
-			}
-			details["codec"] = string(existing.Codec)
-			details["width"] = existing.Width
-			details["height"] = existing.Height
-			details["fps"] = existing.FPS
-			details["nominal_bitrate_kbps"] = existing.NominalBitrateKbps
-			details["abr_floor_kbps"] = existing.ABRFloorKbps
+		details := map[string]any{
+			"codec":                string(deleted.Codec),
+			"width":                deleted.Width,
+			"height":               deleted.Height,
+			"fps":                  deleted.FPS,
+			"nominal_bitrate_kbps": deleted.NominalBitrateKbps,
+			"abr_floor_kbps":       deleted.ABRFloorKbps,
+		}
+		if deleted.DisplayName != "" {
+			audit.CapText(details, "name", deleted.DisplayName)
 		}
 		if clearedSessions > 0 {
 			details["cleared_terminal_sessions"] = clearedSessions
-		}
-		if len(details) == 0 {
-			details = nil
 		}
 		h.recordActivity(r.Context(), actorFromRequest(r), "stream_profile.delete", "stream_profile", id, details)
 		w.WriteHeader(http.StatusNoContent)

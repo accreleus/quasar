@@ -263,11 +263,12 @@ func planStream(in StreamInputs) (StreamPlan, error) {
 		// The H.264 profile follows the session, not the rung: the row's value
 		// already encodes the browser floor and the native lift, and neither is
 		// revisited post-placement.
-		H264Profile:     in.H264Profile,
-		Codec:           codec,
-		Playout0Ms:      stream.playout0Ms,
-		ProfileID:       chain.ID,
-		StreamProfileID: rung.ID,
+		H264Profile:          in.H264Profile,
+		Codec:                codec,
+		Playout0Ms:           stream.playout0Ms,
+		ProfileID:            chain.ID,
+		StreamProfileID:      rung.ID,
+		StreamProfileVersion: rung.RowVersion,
 		// The decision rides on THIS write because it describes the values this
 		// write persists; splitting them lets record and row disagree on a failure.
 		CodecDecision: marshalCodecDecision(decision),

@@ -652,6 +652,16 @@ func (c *Coordinator) finalizeCertCell(
 	defer c.teardownCertSession(sessionID)
 	prof := target.Rung
 
+	// Guard against the rung being deleted and recreated with different encode
+	// parameters while the bench session ran.
+	if sess, err := c.store.Get(ctx, sessionID); err == nil {
+		wire, _ := catalogToWire(prof.Codec)
+		if sess.Width != prof.Width || sess.Height != prof.Height || sess.FPS != prof.FPS || sess.Codec != wire {
+			return "", nil, fmt.Errorf("cert target rung %s changed since bench session %s launched (%dx%d@%d %s vs %dx%d@%d %s)",
+				prof.ID, sessionID, sess.Width, sess.Height, sess.FPS, sess.Codec, prof.Width, prof.Height, prof.FPS, wire)
+		}
+	}
+
 	m, aggErr := c.store.AggregateMetricsForSessionWindow(ctx, sessionID, certWarmupMs)
 	if aggErr != nil {
 		return "", nil, fmt.Errorf("metrics aggregation failed: %w", aggErr)
