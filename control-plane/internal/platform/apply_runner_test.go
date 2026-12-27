@@ -35,6 +35,9 @@ type fakeStore struct {
 	nextReq  int
 	counts   int     // how many times the session count was read
 	actor    *string // hosts.recovery_actor_source_commit
+	// respectCtx makes HostStatus fail when its context is already done,
+	// like the real store does.
+	respectCtx bool
 }
 
 func newFakeStore(a Attempt) *fakeStore {
@@ -63,9 +66,12 @@ func (f *fakeStore) setSessions(n int) {
 	f.mu.Unlock()
 }
 
-func (f *fakeStore) HostStatus(context.Context, string) (string, error) {
+func (f *fakeStore) HostStatus(ctx context.Context, _ string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.respectCtx && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	return f.status, nil
 }
 
@@ -882,4 +888,22 @@ func TestRestoredWithoutAPreviousDigestRecordsNothing(t *testing.T) {
 	if n := len(store.autoReverts()); n != 0 {
 		t.Fatalf("auto_revert rows = %d, want none", n)
 	}
+}
+
+// An attempt adopted after its deadline (a long control-plane outage, or a
+// database restored from a dump) still gets one short window to ask the host
+// what really happened instead of being marked unreachable at once.
+func TestAttemptAdoptedPastDeadlineStillAsksTheHost(t *testing.T) {
+	a := queuedAttempt(false)
+	past := time.Now().Add(-time.Hour)
+	a.StartedAt = &past
+	store := newFakeStore(a)
+	store.respectCtx = true
+	agent := &fakeAgent{ack: Ack{OK: true}}
+	r := testRunner(store, agent.deps())
+	r.Deadline = 40 * time.Millisecond
+	defer r.Close()
+
+	r.Start(a)
+	waitFor(t, "the release_apply to be sent after the expired deadline", func() bool { return agent.sentCount() == 1 })
 }
