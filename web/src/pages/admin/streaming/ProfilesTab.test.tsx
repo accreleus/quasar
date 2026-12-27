@@ -290,4 +290,48 @@ describe("ProfilesTab", () => {
     });
     expect(screen.getByRole("menuitem", { name: "Delete" })).toBeEnabled();
   });
+
+  it("opens the edit drawer for a rung whose literal id is 'new'", async () => {
+    mocked.listStreamProfiles.mockResolvedValue({
+      items: [profile({ id: "new", display_name: "Literal New Rung" })],
+    });
+    renderPage();
+    await act(async () => {});
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Actions for Literal New Rung" }).click();
+    });
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Edit" }).click();
+    });
+
+    const drawer = screen.getByRole("dialog", { name: "Literal New Rung" });
+    expect(within(drawer).getByLabelText("Name")).toHaveValue("Literal New Rung");
+    expect(within(drawer).queryByLabelText("Profile ID")).toBeNull();
+  });
+
+  it("toasts and closes the open drawer if a poll no longer lists that rung", async () => {
+    vi.useFakeTimers();
+    mocked.listStreamProfiles
+      .mockResolvedValueOnce({ items: [profile({ id: "sp-gone", display_name: "Vanishing Rung" })] })
+      .mockResolvedValue({ items: [] });
+
+    renderPage();
+    await act(async () => {});
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Actions for Vanishing Rung" }).click();
+    });
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Edit" }).click();
+    });
+    expect(screen.getByRole("dialog", { name: "Vanishing Rung" })).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    expect(screen.queryByRole("dialog", { name: "Vanishing Rung" })).toBeNull();
+    expect(screen.getByText('"Vanishing Rung" was deleted')).toBeInTheDocument();
+  });
 });

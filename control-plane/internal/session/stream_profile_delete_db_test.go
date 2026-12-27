@@ -99,7 +99,8 @@ func waitForLockWait(t *testing.T, pool *pgxpool.Pool, querySubstr string) {
 		err := conn.QueryRow(context.Background(), `
 			SELECT EXISTS (
 				SELECT 1 FROM pg_stat_activity
-				WHERE pid <> pg_backend_pid()
+				WHERE datname = current_database()
+				  AND pid <> pg_backend_pid()
 				  AND wait_event_type = 'Lock'
 				  AND query ILIKE '%' || $1 || '%'
 			)`, querySubstr).Scan(&waiting)
@@ -1245,4 +1246,156 @@ func TestDeleteStreamProfileAuditSnapshotIsAtomic(t *testing.T) {
 	if details["abr_floor_kbps"] != float64(2750) {
 		t.Errorf("audit abr_floor_kbps = %v, want 2750 (details=%s)", details["abr_floor_kbps"], string(detailsRaw))
 	}
+}
+
+// TestLaunchReplanRespectsAdmittedCapacityCeiling verifies that a mid-launch
+// re-plan may keep or lower stream demand, while a rung edited to a larger
+// size/fps/bitrate than placement admitted is refused cleanly with
+// ErrCapacityExhausted leaving no active session or GPU reservation behind.
+func TestLaunchReplanRespectsAdmittedCapacityCeiling(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("smaller or equal re-plan launches", func(t *testing.T) {
+		pool := testDB(t)
+		s := seed(t, pool, 1)
+		_, _, coord, store, disp := newAuditedAdminServer(t, pool)
+
+		const (
+			chainID = "lp-cap-fit"
+			rungID  = "cap-fit-h264"
+		)
+		seedCustomRung(t, pool, rungID, profile.CodecH264, 1920, 1080, 60, 10000, 3500)
+		seedTestLaunchChain(t, pool, chainID, []string{rungID})
+
+		edited := false
+		beforePersistPlacedStream = func(_ *Session, _ placedStream) {
+			if edited {
+				return
+			}
+			edited = true
+			// Shrink the rung mid-launch (changes xmin so re-plan triggers).
+			r, err := store.GetStreamProfile(ctx, rungID)
+			if err != nil {
+				t.Errorf("get rung: %v", err)
+				return
+			}
+			r.Width = 1280
+			r.Height = 720
+			r.NominalBitrateKbps = 6000
+			r.ABRFloorKbps = 2200
+			if _, err := store.UpdateStreamProfile(ctx, r); err != nil {
+				t.Errorf("shrink rung: %v", err)
+			}
+		}
+		t.Cleanup(func() { beforePersistPlacedStream = nil })
+
+		res, err := coord.LaunchByProfile(ctx, s.userID, LaunchParams{
+			AppID:     s.appID,
+			ProfileID: chainID,
+			IsAdmin:   true,
+		})
+		if err != nil {
+			t.Fatalf("smaller re-plan failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `UPDATE sessions SET state = 'stopped', ended_at = now() WHERE id = $1::uuid`, res.Session.ID)
+		})
+
+		got, err := store.Get(ctx, res.Session.ID)
+		if err != nil {
+			t.Fatalf("reload session: %v", err)
+		}
+		if got.Width != 1280 || got.Height != 720 || got.BitrateKbps != 6000 {
+			t.Errorf("re-planned smaller stream = %dx%d %dkbps, want 1280x720 6000kbps", got.Width, got.Height, got.BitrateKbps)
+		}
+		select {
+		case <-disp.sawAssign:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for session_assign dispatch")
+		}
+		disp.mu.Lock()
+		assign := disp.lastAssign
+		disp.mu.Unlock()
+		if assign == nil || assign.Stream.Width != 1280 || assign.Stream.AbrFloorKbps != 2200 {
+			t.Fatalf("dispatched session_assign = %+v, want 1280x720 floor 2200", assign)
+		}
+	})
+
+	t.Run("bigger re-plan refuses cleanly leaving no active session or reservation behind", func(t *testing.T) {
+		pool := testDB(t)
+		// Single encode slot on the GPU proves the reservation is genuinely freed.
+		s := seed(t, pool, 1)
+		_, _, coord, store, disp := newAuditedAdminServer(t, pool)
+
+		const (
+			chainID = "lp-cap-grow"
+			rungID  = "cap-grow-h264"
+		)
+		seedCustomRung(t, pool, rungID, profile.CodecH264, 1920, 1080, 60, 8000, 3000)
+		seedTestLaunchChain(t, pool, chainID, []string{rungID})
+
+		edited := false
+		beforePersistPlacedStream = func(_ *Session, _ placedStream) {
+			if edited {
+				return
+			}
+			edited = true
+			// Grow the rung to 4K 25 Mbps mid-launch (exceeds admitted 1080p 8 Mbps).
+			r, err := store.GetStreamProfile(ctx, rungID)
+			if err != nil {
+				t.Errorf("get rung: %v", err)
+				return
+			}
+			r.Width = 3840
+			r.Height = 2160
+			r.NominalBitrateKbps = 25000
+			r.ABRFloorKbps = 8000
+			if _, err := store.UpdateStreamProfile(ctx, r); err != nil {
+				t.Errorf("grow rung: %v", err)
+			}
+		}
+		t.Cleanup(func() { beforePersistPlacedStream = nil })
+
+		_, err := coord.LaunchByProfile(ctx, s.userID, LaunchParams{
+			AppID:     s.appID,
+			ProfileID: chainID,
+			IsAdmin:   true,
+		})
+		if !errors.Is(err, ErrCapacityExhausted) {
+			t.Fatalf("bigger re-plan err = %v, want ErrCapacityExhausted", err)
+		}
+
+		disp.mu.Lock()
+		assign := disp.lastAssign
+		disp.mu.Unlock()
+		if assign != nil {
+			t.Fatalf("expected no session_assign dispatch on refused bigger re-plan, got %+v", assign)
+		}
+
+		var activeCount, reservedSlots int
+		must(t, pool.QueryRow(ctx, `
+			SELECT COUNT(*), COALESCE(SUM(reserved_encode_slots), 0)
+			FROM sessions
+			WHERE gpu_id = $1::uuid AND state NOT IN ('stopped', 'failed')`, s.gpuID).Scan(&activeCount, &reservedSlots))
+		if activeCount != 0 || reservedSlots != 0 {
+			t.Fatalf("leaked reservation after bigger re-plan refusal: active=%d reserved_slots=%d", activeCount, reservedSlots)
+		}
+
+		// A fresh launch on the same 1-slot GPU now admits cleanly at the new 4K ceiling.
+		beforePersistPlacedStream = nil
+		fresh, err := coord.LaunchByProfile(ctx, s.userID, LaunchParams{
+			AppID:     s.appID,
+			ProfileID: chainID,
+			IsAdmin:   true,
+		})
+		if err != nil {
+			t.Fatalf("fresh launch after freed reservation failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `UPDATE sessions SET state = 'stopped', ended_at = now() WHERE id = $1::uuid`, fresh.Session.ID)
+		})
+		if fresh.Session.Width != 3840 || fresh.Session.BitrateKbps != 25000 {
+			t.Errorf("fresh launch stream = %dx%d %dkbps, want 3840x2160 25000kbps", fresh.Session.Width, fresh.Session.Height, fresh.Session.BitrateKbps)
+		}
+	})
 }

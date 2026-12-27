@@ -72,12 +72,17 @@ const throughputMargin = 1.0
 // big, and an override that GROWS a launch to 2160p60 must clamp even though the
 // rung says 124. dispatchDims (stream_plan.go) is the single source of the three
 // numbers, shared with rungStream, so the clamp and the dispatch cannot disagree.
-func rungPixelRateMpixS(r profile.Profile, ov StreamOverride) float64 {
-	w, h, fps := dispatchDims(r, ov)
+// streamPixelRateMpixS computes encoder pixel throughput demand in Mpix/s.
+func streamPixelRateMpixS(w, h, fps int32) float64 {
 	if w <= 0 || h <= 0 || fps <= 0 {
 		return 0
 	}
 	return float64(w) * float64(h) * float64(fps) / 1e6
+}
+
+func rungPixelRateMpixS(r profile.Profile, ov StreamOverride) float64 {
+	w, h, fps := dispatchDims(r, ov)
+	return streamPixelRateMpixS(w, h, fps)
 }
 
 // encoderTooSlow is clamp 6. It abstains (false) whenever anything is unknown:

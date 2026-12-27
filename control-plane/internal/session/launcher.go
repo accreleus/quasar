@@ -672,6 +672,15 @@ func (c *Coordinator) persistOrReplanPlacedStream(
 		}
 		sess.restream = restream
 	}
+	if again.plan != nil && exceedsAdmittedStream(*sess, again.plan.Update) {
+		c.log.Info("post-placement re-plan exceeds admitted stream ceiling, refusing launch",
+			"session_id", sess.ID,
+			"admitted_width", sess.Width, "admitted_height", sess.Height,
+			"admitted_fps", sess.FPS, "admitted_bitrate_kbps", sess.BitrateKbps,
+			"replanned_width", again.plan.Update.Width, "replanned_height", again.plan.Update.Height,
+			"replanned_fps", again.plan.Update.FPS, "replanned_bitrate_kbps", again.plan.Update.BitrateKbps)
+		return placedStream{}, fmt.Errorf("re-planned rung exceeds admitted stream ceiling: %w", ErrCapacityExhausted)
+	}
 	if err := c.persistPlacedStream(ctx, sess, again); err != nil {
 		if errors.Is(err, ErrStreamProfileChanged) {
 			return placedStream{}, ErrLaunchProfileEmpty
@@ -679,6 +688,20 @@ func (c *Coordinator) persistOrReplanPlacedStream(
 		return placedStream{}, err
 	}
 	return again, nil
+}
+
+// exceedsAdmittedStream reports whether a re-planned stream demands more than
+// placement admitted (larger dimensions, higher fps/pixel rate, or higher
+// bitrate). Falling through post-placement may only keep or lower demand; a
+// catalog edit that grows a rung mid-launch must re-enter admission cleanly.
+func exceedsAdmittedStream(admitted Session, u SessionStreamUpdate) bool {
+	if u.Width > admitted.Width || u.Height > admitted.Height || u.FPS > admitted.FPS {
+		return true
+	}
+	if u.BitrateKbps > admitted.BitrateKbps {
+		return true
+	}
+	return streamPixelRateMpixS(u.Width, u.Height, u.FPS) > streamPixelRateMpixS(admitted.Width, admitted.Height, admitted.FPS)
 }
 
 func sessionClaimStream(s Session) claimStream {

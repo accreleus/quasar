@@ -2,7 +2,7 @@
 // encode rungs, grouped by codec — one codec per rung, chained by launch
 // profiles. Authorization is server-enforced; UX only (invariant #6).
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as adminApi from "../../../api/admin";
 import type { CatalogCodec, StreamProfile } from "../../../api/types";
 import { useAuth } from "../../../auth/context";
@@ -111,6 +111,12 @@ function CodecCard({
 }
 
 const POLL_MS = 5000;
+const EMPTY_PROFILES: StreamProfile[] = [];
+
+type EditorTarget =
+  | { mode: "new" }
+  | { mode: "edit"; id: string; displayName: string }
+  | null;
 
 export function ProfilesTab() {
   const { token } = useAuth();
@@ -122,30 +128,49 @@ export function ProfilesTab() {
     initialData: [] as StreamProfile[],
     fetch: async (ctx) => (await adminApi.listStreamProfiles(ctx.token)).items,
   });
-  const rows = resource.data ?? [];
+  const rows = resource.data ?? EMPTY_PROFILES;
 
-  // null = closed, "new" = empty drawer, string = editing the live row with that id
-  // so background polls refresh used_by and session_count inside an open drawer.
-  const [editorTargetId, setEditorTargetId] = useState<string | "new" | null>(null);
+  // Discriminated union keeps creating ("new") separate from editing a rung
+  // whose literal id is "new", while resolving live row updates on poll.
+  const [editorTarget, setEditorTarget] = useState<EditorTarget>(null);
   const [deleteTarget, setDeleteTarget] = useState<StreamProfile | null>(null);
+  const selfDeletedIdRef = useRef<string | null>(null);
 
   const editorProfile =
-    editorTargetId !== null && editorTargetId !== "new"
-      ? rows.find((p) => p.id === editorTargetId) ?? null
+    editorTarget?.mode === "edit"
+      ? rows.find((p) => p.id === editorTarget.id) ?? null
       : null;
+
+  useEffect(() => {
+    if (editorTarget?.mode !== "edit" || resource.loading) return;
+    if (rows.some((p) => p.id === editorTarget.id)) return;
+    setEditorTarget(null);
+    if (selfDeletedIdRef.current === editorTarget.id) {
+      selfDeletedIdRef.current = null;
+      return;
+    }
+    addToast({
+      variant: "info",
+      title: `"${editorTarget.displayName}" was deleted`,
+      body: "Closed the editor because this stream profile no longer exists.",
+    });
+  }, [editorTarget, rows, resource.loading, addToast]);
 
   const del = useAdminAction<[StreamProfile], void>(
     (profile) =>
       resource.mutate(
         (ctx) => adminApi.deleteStreamProfile(ctx.token, profile.id),
-        (items) => items.filter((p) => p.id !== profile.id),
+        (items) => {
+          selfDeletedIdRef.current = profile.id;
+          return items.filter((p) => p.id !== profile.id);
+        },
       ),
     {
       success: (_result, profile) => `"${profile.display_name}" deleted`,
       failure: "could not delete stream profile",
       onSuccess: (_result, profile) => {
         setDeleteTarget(null);
-        if (editorTargetId === profile.id) setEditorTargetId(null);
+        if (editorTarget?.mode === "edit" && editorTarget.id === profile.id) setEditorTarget(null);
       },
     },
   );
@@ -156,7 +181,7 @@ export function ProfilesTab() {
   useSectionHead({
     sub: "The encode rungs themselves, grouped by codec",
     actions: (
-      <Button variant="primary" onClick={() => setEditorTargetId("new")}>
+      <Button variant="primary" onClick={() => setEditorTarget({ mode: "new" })}>
         <IconPlus />
         New stream profile
       </Button>
@@ -181,7 +206,7 @@ export function ProfilesTab() {
             key={codec}
             codec={codec}
             profiles={group}
-            onEdit={(p) => setEditorTargetId(p.id)}
+            onEdit={(p) => setEditorTarget({ mode: "edit", id: p.id, displayName: p.display_name })}
             onDeleteClick={(p) => setDeleteTarget(p)}
           />
         );
@@ -211,11 +236,11 @@ export function ProfilesTab() {
       )}
 
       {/* Editor drawer */}
-      {(editorTargetId === "new" || editorProfile !== null) && (
+      {(editorTarget?.mode === "new" || editorProfile !== null) && (
         <StreamProfileDrawer
-          profile={editorTargetId === "new" ? null : editorProfile}
+          profile={editorTarget?.mode === "new" ? null : editorProfile}
           token={token!}
-          onClose={() => setEditorTargetId(null)}
+          onClose={() => setEditorTarget(null)}
           onSaved={(saved) => {
             resource.setData((prev) => {
               const exists = prev.some((p) => p.id === saved.id);
@@ -231,7 +256,7 @@ export function ProfilesTab() {
                   )
                 : [...prev, saved];
             });
-            setEditorTargetId(null);
+            setEditorTarget(null);
             addToast({ variant: "success", title: `"${saved.display_name}" saved` });
           }}
           onRequestDelete={(p) => setDeleteTarget(p)}
