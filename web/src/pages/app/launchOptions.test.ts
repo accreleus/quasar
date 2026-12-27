@@ -440,3 +440,87 @@ describe("pyrowaveTargetKbps", () => {
     expect(pyrowaveTargetKbps(2160, 240)).toBe(1_000_000);
   });
 });
+
+describe("lower rungs and 720p30 (#1938)", () => {
+  it("offers 720p30 on both Auto and H.264 when it is a launch profile's only rung", () => {
+    const p720 = profile("720p30", [rung("720p30-h264", "h264", 1280, 720, 30, 1, 2500)]);
+    const space = buildOptionSpace([p720], ALL_CODECS, "720p30");
+
+    expect(fpsUniverse(space)).toEqual([30]);
+    expect(availableResolutions(space, "auto", 30)).toMatchObject([
+      { height: 720, available: true, selectable: true, profileId: "720p30" },
+    ]);
+    expect(availableResolutions(space, "h264", 30)).toMatchObject([
+      { height: 720, available: true, selectable: true, profileId: "720p30" },
+    ]);
+    expect(resolveSelection(space, { codec: "auto", fps: 30, height: 720 })).toMatchObject({
+      profileId: "720p30",
+      codec: null,
+      height: 720,
+      fps: 30,
+    });
+    expect(resolveSelection(space, { codec: "h264", fps: 30, height: 720 })).toMatchObject({
+      profileId: "720p30",
+      codec: "h264",
+      height: 720,
+      fps: 30,
+    });
+  });
+
+  it("offers 720p30 on both Auto and H.264 when it is a launch profile's top rung", () => {
+    const p720 = profile("720p30", [
+      rung("720p30-av1", "av1", 1280, 720, 30, 1, 2000),
+      rung("720p30-h264", "h264", 1280, 720, 30, 2, 2500),
+    ]);
+    const space = buildOptionSpace([p720], ALL_CODECS, "720p30");
+
+    expect(availableResolutions(space, "auto", 30)).toMatchObject([
+      { height: 720, available: true, selectable: true, profileId: "720p30" },
+    ]);
+    expect(availableResolutions(space, "h264", 30)).toMatchObject([
+      { height: 720, available: true, selectable: true, profileId: "720p30" },
+    ]);
+  });
+
+  it("keeps a lower H.264 rung behind another H.264 rung non-selectable while surfacing its fps in the universe", () => {
+    const p60 = profile("720p60", [
+      rung("720p60-h264", "h264", 1280, 720, 60, 1, 4500),
+      rung("720p30-h264", "h264", 1280, 720, 30, 2, 2500),
+    ]);
+    const space = buildOptionSpace([p60], ALL_CODECS, "720p60");
+
+    // 30 fps appears in fpsUniverse so the panel can explain why it can't be picked directly,
+    // while never becoming selectable (neither Auto nor H.264 can ask the server for rung 2).
+    expect(fpsUniverse(space)).toEqual([30, 60]);
+    expect(availableFps(space, "auto")).toEqual([60]);
+    expect(availableFps(space, "h264")).toEqual([60]);
+    expect(availableResolutions(space, "auto", 30)[0]).toMatchObject({ available: false, selectable: false });
+    expect(availableResolutions(space, "h264", 30)[0]).toMatchObject({ available: false, selectable: false });
+    expect(normalizeDraft(space, { codec: "auto", fps: 30, height: 720 })).toEqual({
+      codec: "auto",
+      fps: 60,
+      height: 720,
+    });
+    expect(defaultDraft(space, "720p60")).toEqual({ codec: "auto", fps: 60, height: 720 });
+  });
+
+  it("offers a lower H.264 rung on H.264 (clamp 0) but not on Auto when it is the first H.264 rung of a 60 fps profile", () => {
+    const p60 = profile("720p60", [
+      rung("720p60-av1", "av1", 1280, 720, 60, 1, 3500),
+      rung("720p30-h264", "h264", 1280, 720, 30, 2, 2500),
+    ]);
+    const space = buildOptionSpace([p60], ALL_CODECS, "720p60");
+
+    expect(availableFps(space, "auto")).toEqual([60]);
+    expect(availableFps(space, "h264")).toEqual([30]);
+    expect(availableResolutions(space, "h264", 30)).toMatchObject([
+      { height: 720, available: true, selectable: true, profileId: "720p60", bitrateKbps: 2500 },
+    ]);
+    expect(resolveSelection(space, { codec: "h264", fps: 30, height: 720 })).toMatchObject({
+      profileId: "720p60",
+      codec: "h264",
+      height: 720,
+      fps: 30,
+    });
+  });
+});
