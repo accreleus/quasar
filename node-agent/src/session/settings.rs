@@ -167,7 +167,7 @@ enum EncoderReason {
     Env,
     EnvUnrecognized,
     Detected(GpuVendor, DetectSource),
-    /// NVIDIA detected, but its driver is excluded from Vulkan encode (#1783).
+    /// NVIDIA detected, but its driver is excluded from Vulkan encode (#1793).
     VulkanDriverExcluded(DetectSource),
     NoGpu,
 }
@@ -245,7 +245,7 @@ pub(crate) fn resolve_encoder_choice_with(
             tracing::warn!(
                 token = "encoder-vulkan-driver-excluded",
                 driver = nvidia_driver.as_deref().unwrap_or_default(),
-                "NVIDIA driver excludes Vulkan encode (#1783); the automatic encoder is nvenc"
+                "NVIDIA driver excludes Vulkan encode; the automatic encoder is nvenc"
             );
         }
         let (vendor, source) = match reason {
@@ -1230,16 +1230,16 @@ mod tests {
         );
     }
 
-    /// #1783: the automatic default on NVIDIA 620.70.06 is NVENC; every other driver
-    /// keeps Vulkan, and an explicit vulkan setting is never replaced (the probe refuses it).
+    /// #1783 (lifted on GStreamer 1.28.10): NVIDIA 620.70.06 now resolves Automatic
+    /// to Vulkan like other NVIDIA drivers, while explicit overrides stay untouched.
     #[test]
-    fn excluded_nvidia_driver_defaults_to_nvenc_and_keeps_explicit_vulkan() {
+    fn nvidia_620_70_06_defaults_to_vulkan_and_keeps_explicit_overrides() {
         let nvidia = Some((GpuVendor::Nvidia, DetectSource::NvidiaDev));
         assert_eq!(
             resolve_encoder_from("", nvidia, Some("620.70.06\n")),
             (
-                EncoderChoice::Nvenc,
-                EncoderReason::VulkanDriverExcluded(DetectSource::NvidiaDev)
+                EncoderChoice::Vulkan,
+                EncoderReason::Detected(GpuVendor::Nvidia, DetectSource::NvidiaDev)
             )
         );
         for driver in [Some("615.78.08"), Some("620.70.07"), Some("620.70"), None] {
@@ -1249,10 +1249,14 @@ mod tests {
                 "{driver:?}"
             );
         }
-        for raw in ["vulkan", "VULKAN"] {
+        for (raw, want) in [
+            ("vulkan", EncoderChoice::Vulkan),
+            ("VULKAN", EncoderChoice::Vulkan),
+            ("nvenc", EncoderChoice::Nvenc),
+        ] {
             assert_eq!(
                 resolve_encoder_from(raw, nvidia, Some("620.70.06")),
-                (EncoderChoice::Vulkan, EncoderReason::Env)
+                (want, EncoderReason::Env)
             );
         }
         // An AMD host whose container also sees the NVIDIA module keeps its own default.
