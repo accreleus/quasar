@@ -215,7 +215,7 @@ Before you restore, note which host settings changed since the dump.
 **Only the control plane goes back.** Agents and recovery actors stay on the newer release:
 revert each host from Fleet afterwards ("Reverting an agent" below).
 
-**After a restore, the database is older than the hosts' agents.** From 0.6.10 on, the control
+**After a restore, the database is older than the hosts' agents.** From 0.6.9 on, the control
 plane handles both things that follow:
 
 - **Setting changes.** An agent refuses a change numbered lower than one it already took. When
@@ -239,10 +239,10 @@ plane handles both things that follow:
     host and adding it again does not help: the agent keeps its journal on the machine, and the
     re-added host stays held.
 
-**Both need the version you go back to to be 0.6.10 or later**, because the control plane that
+**Both need the version you go back to to be 0.6.9 or later**, because the control plane that
 runs after a restore is the older one. A restore back to 0.6.8 or earlier has neither: there a
 held host stays held (uncordoning it or restarting the control plane does not clear it) until
-that control plane is updated to 0.6.10 or later again, and setting changes are refused until
+that control plane is updated to 0.6.9 or later again, and setting changes are refused until
 enough later edits pass the agent's numbering.
 
 After a restore, **Apply history** shows an update that had worked as failed: "The update worked
@@ -250,8 +250,8 @@ and was then rolled back", reason `rolled_back` in the API. The dump holds that 
 progress, so the restored control plane asks the recovery actor how it ended. The actor is not
 part of the restore and stays on the newer release, so what counts is **its** version:
 
-- **Going back from 0.6.10 or later**, to any release: the history is right. A console older than
-  0.6.10 has no text of its own for this and words it "Failed · not restored". Nothing more to
+- **Going back from 0.6.9 or later**, to any release: the history is right. A console older than
+  0.6.9 has no text of its own for this and words it "Failed · not restored". Nothing more to
   do; do not run the restore again.
 - **Going back from 0.6.8 or older**: the history still says the update succeeded. The version
   shown for the control plane is right in every case.
@@ -410,7 +410,7 @@ leaves running depends on how far the update got:
 
 - **The update had not begun to stop the old service.** The update ends `failed` with `interrupted` and the old
   service keeps running, untouched, whether or not the update migrates the database. A previous
-  actor from 0.6.10 or older that you start again after the newer one is gone does not have this
+  actor from 0.6.9 or older that you start again after the newer one is gone does not have this
   rule: it goes on with the update.
 - **The old service was already being stopped.** The older actor carries the update on: the new
   service runs once it verifies, and otherwise the old one is put back (a control plane whose
