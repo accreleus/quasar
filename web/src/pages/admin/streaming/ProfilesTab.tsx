@@ -67,7 +67,7 @@ function CodecCard({
       render: (p) => {
         const n = p.used_by?.length ?? 0;
         const sessions = p.session_count ?? 0;
-        return `${n} profile${n === 1 ? "" : "s"}${sessions > 0 ? ` · ${sessions} session${sessions === 1 ? "" : "s"}` : ""}`;
+        return `${n} profile${n === 1 ? "" : "s"}${sessions > 0 ? ` · ${sessions} active session${sessions === 1 ? "" : "s"}` : ""}`;
       },
     },
     {
@@ -83,7 +83,7 @@ function CodecCard({
             variant: "danger",
             onClick: () => onDeleteClick(p),
             disabled: inUse,
-            title: inUse ? deleteDisabledTitle(p.session_count ?? 0) : undefined,
+            title: inUse ? deleteDisabledTitle(p.used_by?.length ?? 0, p.session_count ?? 0) : undefined,
           },
         ];
         return <ActionsMenu label={`Actions for ${p.display_name}`} items={items} />;
@@ -195,8 +195,8 @@ export function ProfilesTab() {
         >
           <p className="sec">
             This permanently removes <strong>{deleteTarget.display_name}</strong>. This cannot be
-            undone. Launch profiles still listing it must drop it first. The server refuses the
-            delete while any do.
+            undone. Finished sessions keep their recorded settings, while launch profiles still
+            listing it or active sessions using it prevent deletion.
           </p>
         </Modal>
       )}

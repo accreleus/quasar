@@ -153,7 +153,7 @@ export function StreamProfileDrawer({
           <Button
             variant="danger"
             disabled={isNew || inUse}
-            title={inUse ? deleteDisabledTitle(sessionCount) : undefined}
+            title={inUse ? deleteDisabledTitle(usedBy.length, sessionCount) : undefined}
             onClick={() => profile && onRequestDelete(profile)}
           >
             Delete
@@ -312,12 +312,12 @@ export function StreamProfileDrawer({
       <div className="fsec">
         <div className="fs-label">
           <h4>Used by</h4>
-          <p>Launch profiles listing this rung, and the sessions that ran on it.</p>
+          <p>Launch profiles listing this rung, and active sessions currently using it.</p>
         </div>
         <div className="fs-fields">
           <div className="used-by">
             {usedBy.length === 0 && sessionCount === 0 ? (
-              <span className="muted">Not used by any launch profile yet.</span>
+              <span className="muted">Not used by any launch profile or active session.</span>
             ) : (
               <>
                 {usedBy.map((lp) => (
@@ -325,16 +325,16 @@ export function StreamProfileDrawer({
                 ))}
                 {sessionCount > 0 && (
                   <Chip variant="neutral">
-                    {sessionCount} {sessionCount === 1 ? "session" : "sessions"}
+                    {sessionCount} active {sessionCount === 1 ? "session" : "sessions"}
                   </Chip>
                 )}
               </>
             )}
           </div>
           <span className="hint">
-            {sessionCount > 0
-              ? "Past sessions recorded this rung as the one they resolved to, so it can no longer be deleted. That history is what makes a session's settings explainable."
-              : "A rung in use cannot be deleted."}
+            {inUse
+              ? deleteDisabledTitle(usedBy.length, sessionCount)
+              : "A rung in use by a launch profile or active session cannot be deleted."}
           </span>
         </div>
       </div>

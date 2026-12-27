@@ -649,7 +649,26 @@ func (c *Coordinator) planPostPlacement(
 // sess must NOT be mutated, or the dispatched spec and the persisted row diverge.
 func (c *Coordinator) persistPlacedStream(ctx context.Context, sess *Session, ps placedStream) {
 	if ps.plan != nil {
-		if err := c.store.UpdateSessionStream(ctx, sess.ID, ps.plan.Update); err != nil {
+		err := c.store.UpdateSessionStream(ctx, sess.ID, ps.plan.Update)
+		if err != nil && ps.plan.Update.StreamProfileID != "" && isStreamProfileFKViolation(err) {
+			// Concurrent DeleteStreamProfile removed the rung after this launch
+			// planned against it; persist the concrete stream params without a
+			// dangling stream_profile_id.
+			deletedRung := ps.plan.Update.StreamProfileID
+			u := ps.plan.Update
+			u.StreamProfileID = ""
+			if retryErr := c.store.UpdateSessionStream(ctx, sess.ID, u); retryErr != nil {
+				c.log.Warn("post-placement stream update failed after clearing deleted rung, dispatching the pre-schedule values",
+					"session_id", sess.ID, "launch_profile", ps.plan.ChainID, "rung", deletedRung, "err", retryErr)
+				return
+			}
+			plan := *ps.plan
+			plan.RungID = ""
+			plan.Update = u
+			ps.plan = &plan
+			c.log.Info("post-placement stream update cleared concurrently deleted rung reference",
+				"session_id", sess.ID, "launch_profile", plan.ChainID, "deleted_rung", deletedRung)
+		} else if err != nil {
 			c.log.Warn("post-placement stream update failed, dispatching the pre-schedule values",
 				"session_id", sess.ID, "launch_profile", ps.plan.ChainID, "rung", ps.plan.RungID, "err", err)
 			return

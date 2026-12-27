@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
@@ -89,12 +90,9 @@ func (s *Store) RungABRFloor(ctx context.Context, rungID string) (int32, error) 
 }
 
 // StreamProfileUsedBy lists the launch profiles listing this rung and the
-// number of sessions that resolved to it; DeleteStreamProfile's 409 is the
-// actual rule. The session count is not decoration:
-// sessions.stream_profile_id is a NO ACTION FK, so one historical session is a
-// hard reference that fails the DELETE at the database with a 500 unless it's
-// counted here too. Not ON DELETE SET NULL: that would lose which rung a
-// historical session got.
+// number of non-terminal sessions currently using it; DeleteStreamProfile's
+// 409 enforces the same predicate server-side. Terminal sessions are detached
+// in the delete transaction so finished history never blocks deletion.
 func (s *Store) StreamProfileUsedBy(ctx context.Context, id string) ([]ProfileRef, int, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT lp.id, lp.display_name
@@ -122,8 +120,8 @@ func (s *Store) StreamProfileUsedBy(ctx context.Context, id string) ([]ProfileRe
 
 	var sessions int
 	if err := s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM sessions WHERE stream_profile_id = $1`, id).Scan(&sessions); err != nil {
-		return nil, 0, fmt.Errorf("count sessions using rung: %w", err)
+		`SELECT COUNT(*) FROM sessions WHERE stream_profile_id = $1 AND state NOT IN ('stopped', 'failed')`, id).Scan(&sessions); err != nil {
+		return nil, 0, fmt.Errorf("count active sessions using rung: %w", err)
 	}
 	return out, sessions, nil
 }
@@ -204,40 +202,75 @@ func (s *Store) UpdateStreamProfile(ctx context.Context, p profile.Profile) (pro
 	return updated, nil
 }
 
-// DeleteStreamProfile refuses while any launch profile lists it or any session
-// resolved to it. Existence and in-use checks run in one transaction so a
-// concurrent edit cannot slip in a reference. Both dimensions must be counted:
-// sessions.stream_profile_id is a NO ACTION FK, so a historical session alone
-// would otherwise turn this into a 500 instead of the actionable 409.
+// DeleteStreamProfile refuses while any launch profile lists it or any
+// non-terminal session uses it. Terminal sessions have their stream_profile_id
+// cleared in the same transaction (concrete stream columns and codec_decision
+// stay intact) so the NO ACTION FK never blocks deleting an unused rung.
 func (s *Store) DeleteStreamProfile(ctx context.Context, id string) error {
+	_, err := s.deleteStreamProfile(ctx, id)
+	return err
+}
+
+func (s *Store) deleteStreamProfile(ctx context.Context, id string) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin delete stream profile tx: %w", err)
+		return 0, fmt.Errorf("begin delete stream profile tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM stream_profiles WHERE id = $1)`, id).Scan(&exists); err != nil {
-		return fmt.Errorf("check stream profile exists: %w", err)
+	// FOR UPDATE conflicts with Postgres's FOR KEY SHARE FK checks on child
+	// tables (launch_profile_rungs, sessions), serializing concurrent launches
+	// and chain edits against this delete.
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT id FROM stream_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrProfileUnknown
 	}
-	if !exists {
-		return ErrProfileUnknown
+	if err != nil {
+		return 0, fmt.Errorf("lock stream profile: %w", err)
 	}
 
 	var inUse int
 	if err := tx.QueryRow(ctx,
 		`SELECT (SELECT COUNT(*) FROM launch_profile_rungs WHERE stream_profile_id = $1)
-		      + (SELECT COUNT(*) FROM sessions WHERE stream_profile_id = $1)`, id).Scan(&inUse); err != nil {
-		return fmt.Errorf("count references to rung: %w", err)
+		      + (SELECT COUNT(*) FROM sessions WHERE stream_profile_id = $1 AND state NOT IN ('stopped', 'failed'))`,
+		id).Scan(&inUse); err != nil {
+		return 0, fmt.Errorf("count references to rung: %w", err)
 	}
 	if inUse > 0 {
-		return ErrProfileInUse
+		return 0, ErrProfileInUse
+	}
+
+	// Terminal states are final (CanTransition), so clearing their FK cannot
+	// race with a session returning to active.
+	tag, err := tx.Exec(ctx,
+		`UPDATE sessions SET stream_profile_id = NULL WHERE stream_profile_id = $1 AND state IN ('stopped', 'failed')`,
+		id)
+	if err != nil {
+		return 0, fmt.Errorf("clear terminal session rung references: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM stream_profiles WHERE id = $1`, id); err != nil {
-		return fmt.Errorf("delete stream profile: %w", err)
+		if isForeignKeyViolationErr(err) {
+			return 0, ErrProfileInUse
+		}
+		return 0, fmt.Errorf("delete stream profile: %w", err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit delete stream profile tx: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func isForeignKeyViolationErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+func isStreamProfileFKViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503" &&
+		pgErr.ConstraintName == "sessions_stream_profile_id_fkey"
 }
 
 type profileScanner interface {

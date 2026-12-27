@@ -41,8 +41,7 @@ type profileJSON struct {
 	Playout0Ms                    int32        `json:"playout0_ms"`
 	Visibility                    string       `json:"visibility"`
 	UsedBy                        []ProfileRef `json:"used_by,omitempty"`
-	// SessionCount: how many sessions resolved to this rung. sessions.stream_profile_id
-	// is a NO ACTION FK, so any historical session blocks delete; omitted when zero.
+	// SessionCount: non-terminal sessions currently using this rung; omitted when zero.
 	SessionCount int `json:"session_count,omitempty"`
 	// Warnings reuses the launch-profile writeWarning shape (launch_profiles_handler.go),
 	// same {code,message} key. omitempty: only the admin codec-change PATCH populates it.
@@ -527,23 +526,38 @@ func plural(n int, one, many string) string {
 }
 
 // handleAdminDeleteStreamProfile removes a rung. Refuse-if-in-use: 409 while any
-// launch profile lists it or any session resolved to it. The disabled UI button
-// is UX only; the FK backstop (launch_profile_rungs RESTRICT, sessions NO ACTION)
-// turns a miss here into a 500, not this 409.
+// launch profile lists it or any non-terminal session uses it. The disabled UI
+// button is UX only; the server check and FK backstop enforce it.
 func (h *Handler) handleAdminDeleteStreamProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	// Read the name before delete (nothing left to name after); a failed read just
-	// drops the detail. Same pattern as handleAdminDeleteLaunchProfile.
-	var name string
-	if existing, getErr := h.store.GetStreamProfile(r.Context(), id); getErr == nil {
-		name = existing.DisplayName
+	// Snapshot before delete (nothing left to read after); a failed read just
+	// drops the snapshot fields. Same pattern as handleAdminDeleteLaunchProfile.
+	var existing profile.Profile
+	haveExisting := false
+	if p, getErr := h.store.GetStreamProfile(r.Context(), id); getErr == nil {
+		existing = p
+		haveExisting = true
 	}
-	err := h.store.DeleteStreamProfile(r.Context(), id)
+	clearedSessions, err := h.store.deleteStreamProfile(r.Context(), id)
 	switch {
 	case err == nil:
-		var details map[string]any
-		if name != "" {
-			details = map[string]any{"name": name}
+		details := map[string]any{}
+		if haveExisting {
+			if existing.DisplayName != "" {
+				audit.CapText(details, "name", existing.DisplayName)
+			}
+			details["codec"] = string(existing.Codec)
+			details["width"] = existing.Width
+			details["height"] = existing.Height
+			details["fps"] = existing.FPS
+			details["nominal_bitrate_kbps"] = existing.NominalBitrateKbps
+			details["abr_floor_kbps"] = existing.ABRFloorKbps
+		}
+		if clearedSessions > 0 {
+			details["cleared_terminal_sessions"] = clearedSessions
+		}
+		if len(details) == 0 {
+			details = nil
 		}
 		h.recordActivity(r.Context(), actorFromRequest(r), "stream_profile.delete", "stream_profile", id, details)
 		w.WriteHeader(http.StatusNoContent)
@@ -551,10 +565,8 @@ func (h *Handler) handleAdminDeleteStreamProfile(w http.ResponseWriter, r *http.
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "stream profile not found")
 	case errors.Is(err, ErrProfileInUse):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict,
-			"stream profile is still referenced: it is listed by a launch profile, or past sessions "+
-				"recorded it as the rung they resolved to. Remove it from every launch profile; a rung "+
-				"named by session history can never be deleted, because that history records what each "+
-				"session actually got.")
+			"stream profile is still in use: it is listed by a launch profile or used by an active session. "+
+				"Remove it from every launch profile and wait for active sessions using it to end before deleting.")
 	default:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not delete stream profile")
 	}

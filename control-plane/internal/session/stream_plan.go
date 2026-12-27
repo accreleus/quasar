@@ -475,7 +475,11 @@ func (p StreamPlan) applyTo(sess *Session) {
 	sess.Codec = p.Update.Codec
 	chainID, rungID := p.ChainID, p.RungID
 	sess.ProfileID = &chainID
-	sess.StreamProfileID = &rungID
+	if rungID != "" {
+		sess.StreamProfileID = &rungID
+	} else {
+		sess.StreamProfileID = nil
+	}
 	sess.CodecDecision = p.Update.CodecDecision
 	sess.Transport = p.Update.Transport
 	pyrowave := p.PyroWave

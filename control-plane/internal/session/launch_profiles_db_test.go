@@ -273,21 +273,9 @@ func TestDeleteStreamProfileInUseIs409(t *testing.T) {
 }
 
 // TestDeleteStreamProfileReferencedBySessionIs409 covers the SECOND reference
-// dimension, which the first cut of the gate missed entirely.
-//
-// `sessions.stream_profile_id` (migration 0036) is a plain FK with NO `ON DELETE`
-// clause, i.e. NO ACTION. Counting only `launch_profile_rungs` therefore produced
-// an empty `used_by`, an ENABLED Delete button, and — the moment the operator
-// clicked it on a rung that any session had ever resolved to — a raw
-// `sessions_stream_profile_id_fkey` violation mapped to `500 internal`. gpu-test
-// carries 823 session rows, so this was reachable as soon as anyone did the
-// per-rung tuning the restructure exists to enable.
-//
-// The FK is deliberately NOT `ON DELETE SET NULL`: that would erase which rung a
-// historical session actually got, which is the whole reason for the column. So
-// a rung named by session history is genuinely permanent, and the correct answer
-// is an actionable 409 that says so — never a 500, and never a silent history
-// wipe.
+// dimension: a non-terminal session referencing a rung blocks deletion with
+// ErrProfileInUse (409), and once that session terminates the rung becomes
+// deletable while the session row survives with stream_profile_id cleared.
 func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 	t.Parallel()
 	pool := testDB(t)
@@ -295,8 +283,7 @@ func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 	s := seed(t, pool, 4)
 	ctx := context.Background()
 
-	// A rung that NO launch profile lists — so the old, launch-profile-only count
-	// is zero and the row looks freely deletable.
+	// A rung that NO launch profile lists — so the launch-profile count is zero.
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO stream_profiles (
 		    id, display_name, width, height, fps, h264_profile,
@@ -317,29 +304,29 @@ func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 		t.Fatalf("fresh orphan rung used_by = %v / sessions = %d, want empty/0", usedBy, sessions)
 	}
 
-	// One ENDED session that resolved to it — history, not a live reference.
-	if _, err := pool.Exec(ctx, `
+	// One ACTIVE (running) session that resolved to it.
+	var sessID string
+	if err := pool.QueryRow(ctx, `
 		INSERT INTO sessions (user_id, app_id, host_id, gpu_id, state,
 		    width, height, fps, bitrate_kbps, h264_profile,
 		    profile_id, stream_profile_id, playout0_ms, reserved_encode_slots)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'stopped',
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running',
 		        1920, 1080, 60, 12000, 'constrained-baseline',
-		        '1080p60', 'orphan-h264', 50, 0)`,
-		s.userID, s.appID, s.hostID, s.gpuID); err != nil {
+		        '1080p60', 'orphan-h264', 50, 0)
+		RETURNING id::text`,
+		s.userID, s.appID, s.hostID, s.gpuID).Scan(&sessID); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 
-	// (a) the gate refuses with a 409-shaped error, NOT an FK error mapped to 500.
+	// (a) the gate refuses while active with ErrProfileInUse, NOT an FK 500.
 	if err := store.DeleteStreamProfile(ctx, "orphan-h264"); err != ErrProfileInUse {
-		t.Fatalf("delete a rung named by session history: got %v, want ErrProfileInUse "+
-			"(anything else is the raw sessions_stream_profile_id_fkey violation → 500)", err)
+		t.Fatalf("delete a rung used by an active session: got %v, want ErrProfileInUse", err)
 	}
 
-	// (b) used_by must SURFACE that dimension, or the admin UI keeps Delete enabled
-	//     and the operator only discovers the refusal by clicking it.
+	// (b) used_by surfaces the active session count.
 	usedBy, sessions, err = store.StreamProfileUsedBy(ctx, "orphan-h264")
 	if err != nil {
-		t.Fatalf("used_by after seeding a session: %v", err)
+		t.Fatalf("used_by after seeding an active session: %v", err)
 	}
 	if len(usedBy) != 0 {
 		t.Errorf("used_by launch profiles = %v, want none — no chain lists this rung", usedBy)
@@ -348,13 +335,23 @@ func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 		t.Errorf("used_by session count = %d, want 1", sessions)
 	}
 
-	// (c) the session history is the ONLY thing holding it: clear it and the delete
-	//     succeeds, proving the 409 was about the reference and not an undeletable row.
-	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE stream_profile_id = 'orphan-h264'`); err != nil {
-		t.Fatalf("clear session history: %v", err)
+	// (c) once the session stops, used_by drops to 0, delete succeeds, and the
+	//     session row survives with stream_profile_id cleared.
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET state = 'stopped', ended_at = now() WHERE id = $1::uuid`, sessID); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	if _, sessions, err := store.StreamProfileUsedBy(ctx, "orphan-h264"); err != nil || sessions != 0 {
+		t.Fatalf("used_by after stop = %d (err %v), want 0", sessions, err)
 	}
 	if err := store.DeleteStreamProfile(ctx, "orphan-h264"); err != nil {
-		t.Fatalf("delete an unreferenced rung: %v", err)
+		t.Fatalf("delete rung with only terminal session history: %v", err)
+	}
+	got, err := store.Get(ctx, sessID)
+	if err != nil {
+		t.Fatalf("terminal session must survive rung deletion: %v", err)
+	}
+	if got.StreamProfileID != nil {
+		t.Errorf("terminal session stream_profile_id = %v, want nil", *got.StreamProfileID)
 	}
 }
 

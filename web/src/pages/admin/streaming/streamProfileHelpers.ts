@@ -32,20 +32,23 @@ export function codecFallbackLabel(codec: CatalogCodec): string {
 
 /**
  * UX half of delete-while-in-use (the server 409s regardless; ON DELETE
- * RESTRICT is the backstop). Both dimensions matter: `session_count` too,
- * because sessions.stream_profile_id has no ON DELETE clause — used_by alone
- * left Delete enabled on rungs whose delete would raw-FK-violate.
+ * RESTRICT and the active-session check are enforced server-side).
+ * `session_count` counts non-terminal sessions currently using this rung.
  */
 export function isStreamProfileInUse(profile: Pick<StreamProfile, "used_by" | "session_count">): boolean {
   return (profile.used_by?.length ?? 0) > 0 || (profile.session_count ?? 0) > 0;
 }
 
-/** Delete-disabled title: session-recorded rungs never free up; an in-use
- *  rung frees up once every launch profile drops it. */
-export function deleteDisabledTitle(sessionCount: number): string {
-  return sessionCount > 0
-    ? "Recorded by past sessions as the rung they resolved to. It can no longer be deleted."
-    : "In use. Remove it from every launch profile first.";
+/** Delete-disabled title: explains whether launch profiles, active sessions, or
+ *  both currently hold this rung. */
+export function deleteDisabledTitle(usedByCount: number, sessionCount: number): string {
+  if (usedByCount > 0 && sessionCount > 0) {
+    return "In use by launch profiles and active sessions. Remove it from every launch profile and wait for active sessions to end first.";
+  }
+  if (sessionCount > 0) {
+    return "In use by active sessions. Wait for them to end before deleting.";
+  }
+  return "In use. Remove it from every launch profile first.";
 }
 
 /** Group profiles by codec, preserving the server's within-group order and

@@ -181,7 +181,7 @@ describe("ProfilesTab", () => {
     expect(deleteItem).toHaveAttribute("title", "In use. Remove it from every launch profile first.");
   });
 
-  it("disables Delete with the session-recorded reason once sessions reference the rung", async () => {
+  it("disables Delete with the active-session reason while non-terminal sessions use the rung", async () => {
     mocked.listStreamProfiles.mockResolvedValue({
       items: [profile({ session_count: 3 })],
     });
@@ -195,17 +195,48 @@ describe("ProfilesTab", () => {
     expect(deleteItem).toBeDisabled();
     expect(deleteItem).toHaveAttribute(
       "title",
-      "Recorded by past sessions as the rung they resolved to. It can no longer be deleted.",
+      "In use by active sessions. Wait for them to end before deleting.",
     );
   });
 
-  it("appends the session count to the Used by cell once sessions reference the rung", async () => {
+  it("shows active sessions in Used by and names both blockers in the Delete title and drawer", async () => {
     mocked.listStreamProfiles.mockResolvedValue({
       items: [profile({ used_by: [{ id: "lp1", display_name: "Balanced" }], session_count: 2 })],
     });
     renderPage();
     await act(async () => {});
 
-    expect(screen.getByText("1 profile · 2 sessions")).toBeInTheDocument();
+    expect(screen.getByText("1 profile · 2 active sessions")).toBeInTheDocument();
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Actions for 1080p60 H.264" }).click();
+    });
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toHaveAttribute(
+      "title",
+      "In use by launch profiles and active sessions. Remove it from every launch profile and wait for active sessions to end first.",
+    );
+
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Edit" }).click();
+    });
+    const drawer = screen.getByRole("dialog", { name: "1080p60 H.264" });
+    expect(within(drawer).getByText("2 active sessions")).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(within(drawer).queryByText(/can no longer be deleted/i)).toBeNull();
+  });
+
+  it("explains in the delete confirm modal that finished sessions keep their recorded settings", async () => {
+    renderPage();
+    await act(async () => {});
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Actions for 1080p60 H.264" }).click();
+    });
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Delete" }).click();
+    });
+    const modal = screen.getByRole("dialog");
+    expect(modal).toHaveTextContent(/Finished sessions keep their recorded settings/);
+    expect(modal).toHaveTextContent(/active sessions using it prevent deletion/);
   });
 });
