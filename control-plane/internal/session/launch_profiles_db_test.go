@@ -382,6 +382,15 @@ func TestCertFinalizeSurvivesRetiredRung(t *testing.T) {
 	if got.Rung.ID != rung || got.LaunchProfileID != "1080p60" {
 		t.Errorf("finalize target = %s in %q, want %s in 1080p60", got.Rung.ID, got.LaunchProfileID, rung)
 	}
+
+	// Another unlisted rung is not what this session measured.
+	const other = "720p60-h264"
+	if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = $1`, other); err != nil {
+		t.Fatalf("detach %s: %v", other, err)
+	}
+	if _, err := store.ResolveFinalizeTarget(ctx, sessionID, "", other); !errors.Is(err, ErrCertTargetOrphanRung) {
+		t.Errorf("finalize with a mixed-up rung: got %v, want ErrCertTargetOrphanRung", err)
+	}
 }
 
 // TestRetireAndChainWriteSerialize holds each side open in turn. Without the

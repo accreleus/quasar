@@ -400,6 +400,12 @@ func (s *Store) ResolveFinalizeTarget(ctx context.Context, sessionID, profileID,
 	if err != nil {
 		return CertTarget{}, err
 	}
+	// The caller names the rung, so check it is what this session encoded: a mixed-up
+	// id would file one cell's metrics under another rung.
+	if wire, _ := catalogToWire(rung.Codec); sess.Width != rung.Width || sess.Height != rung.Height ||
+		sess.FPS != rung.FPS || sess.Codec != wire {
+		return CertTarget{}, fmt.Errorf("%w: session %s did not run at rung %s", ErrCertTargetOrphanRung, sessionID, rungID)
+	}
 	target = CertTarget{Rung: rung}
 	if sess.ProfileID != nil {
 		target.LaunchProfileID = *sess.ProfileID
