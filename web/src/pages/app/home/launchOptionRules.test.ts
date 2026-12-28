@@ -120,7 +120,7 @@ describe("optionColumns", () => {
     const cols = optionColumns(spaceOf(MIXED_FPS), draft({ height: 1440 }));
     expect(cols.fps.some((r) => !r.enabled)).toBe(true);
     expect(cols.fpsHint).toBe(
-      "A frame rate this codec cannot reach is shown but cannot be picked.",
+      "A frame rate only available on a specific codec is shown; switch Codec to pick it.",
     );
   });
 
@@ -145,12 +145,12 @@ describe("optionColumns", () => {
     ]);
   });
 
-  it("blames the frame rate, not Auto, when no codec has been chosen", () => {
+  it("names the codec that offers a frame rate Auto itself cannot pick", () => {
     const cols = optionColumns(spaceOf(MIXED_FPS), draft({ height: 1440 }));
     const at120 = cols.fps.find((r) => r.value === 120)!;
     expect(at120.enabled).toBe(false);
-    expect(at120.title).toBe("Not available at 120 fps on this device");
-    expect(at120.sub).toBe("Not available on this device");
+    expect(at120.title).toBe("Available with H.264. Switch Codec to H.264 to pick it.");
+    expect(at120.sub).toBe("Only with H.264");
   });
 
   it("blames the resolution, not Auto, on a dead resolution row", () => {
@@ -702,5 +702,135 @@ describe("the footer line for a PyroWave pick", () => {
 
   it("leaves the standard codecs' sentence alone", () => {
     expect(verdict(spaceOf(withBlock(block({ auto_reason: "link_too_slow" }))), draft()).text).toMatch(/room to spare/);
+  });
+});
+
+describe("lower rungs and 720p30 honesty (#1938)", () => {
+  it("explains a lower fallback-only 720p30 rung in a 60 fps profile instead of claiming it is unavailable", () => {
+    const res = {
+      recommended_id: "1080p60",
+      confidence: "high",
+      notes: [],
+      profiles: [
+        profile("1080p60", [
+          rung("av1", 1920, 1080, 60, 4500),
+          rung("h264", 1920, 1080, 60, 8000, "eligible", [], 2),
+        ]),
+        profile("1080p30", [
+          rung("av1", 1920, 1080, 30, 3000),
+          rung("h264", 1920, 1080, 30, 4000, "eligible", [], 2),
+        ]),
+        {
+          ...profile("720p60", [
+            rung("h264", 1280, 720, 60, 4500),
+            rung("h264", 1280, 720, 30, 2500, "eligible", [], 2),
+          ]),
+          display_name: "720p · 60 FPS",
+        },
+      ],
+    } as unknown as ProfilesResponse;
+
+    const space = spaceOf(res);
+    // On Auto at 30 fps: 720p stays disabled (cannot be asked for directly) and says why.
+    const autoCols = optionColumns(space, { codec: "auto", fps: 30, height: 1080 });
+    const auto720 = autoCols.resolution.find((r) => r.value === 720)!;
+    expect(auto720.enabled).toBe(false);
+    expect(auto720.sub).toBe("1280×720 · fallback rung in 720p · 60 FPS");
+    expect(auto720.title).toMatch(/own launch profile/i);
+    expect(autoCols.resolutionHint).toMatch(/own launch profile/i);
+
+    // On H.264 at 30 fps: still disabled (720p60-h264 is first H.264 rung) and says why.
+    const h264Cols = optionColumns(space, { codec: "h264", fps: 30, height: 1080 });
+    const h264_720 = h264Cols.resolution.find((r) => r.value === 720)!;
+    expect(h264_720.enabled).toBe(false);
+    expect(h264_720.sub).toBe("1280×720 · fallback rung in 720p · 60 FPS");
+    expect(h264Cols.resolutionHint).toMatch(/own launch profile/i);
+
+    // Verdict for a draft pointing at it stays off and explains what to do.
+    const v = verdict(space, { codec: "auto", fps: 30, height: 720 });
+    expect(v.tone).toBe("off");
+    expect(v.text).toMatch(/fallback rung in 720p · 60 FPS/i);
+    expect(v.text).toMatch(/own launch profile/i);
+  });
+
+  it("explains a 30 fps fallback-only rung in the Frame rate column when no launch profile has 30 fps at top", () => {
+    const res = {
+      recommended_id: "720p60",
+      confidence: "high",
+      notes: [],
+      profiles: [
+        {
+          ...profile("720p60", [
+            rung("h264", 1280, 720, 60, 4500),
+            rung("h264", 1280, 720, 30, 2500, "eligible", [], 2),
+          ]),
+          display_name: "720p · 60 FPS",
+        },
+      ],
+    } as unknown as ProfilesResponse;
+
+    const space = spaceOf(res);
+    for (const codec of ["auto", "h264"] as const) {
+      const cols = optionColumns(space, { codec, fps: 60, height: 720 });
+      const at30 = cols.fps.find((r) => r.value === 30)!;
+      expect(at30.enabled).toBe(false);
+      expect(at30.sub).toBe("Fallback rung in 720p · 60 FPS");
+      expect(at30.title).toMatch(/own launch profile/i);
+      expect(cols.fpsHint).toMatch(/own launch profile/i);
+    }
+  });
+
+  it("points Auto users to H.264 when a lower 720p30 rung is selectable on the H.264 tab", () => {
+    const res = {
+      recommended_id: "1080p30",
+      confidence: "high",
+      notes: [],
+      profiles: [
+        profile("1080p30", [
+          rung("av1", 1920, 1080, 30, 3000),
+          rung("h264", 1280, 720, 30, 2500, "eligible", [], 2),
+        ]),
+      ],
+    } as unknown as ProfilesResponse;
+
+    const space = spaceOf(res);
+    const autoCols = optionColumns(space, { codec: "auto", fps: 30, height: 1080 });
+    const auto720 = autoCols.resolution.find((r) => r.value === 720)!;
+    expect(auto720.enabled).toBe(false);
+    expect(auto720.sub).toBe("1280×720 · only with H.264 at 30 fps");
+    expect(auto720.title).toMatch(/Switch Codec to H\.264/);
+
+    const h264Cols = optionColumns(space, { codec: "h264", fps: 30, height: 720 });
+    expect(h264Cols.resolution.find((r) => r.value === 720)).toMatchObject({
+      enabled: true,
+      selected: true,
+      sub: "1280×720 · 2.5 Mbps at 30 fps",
+    });
+
+    const v = verdict(space, { codec: "auto", fps: 30, height: 720 });
+    expect(v.tone).toBe("off");
+    expect(v.text).toMatch(/only available with H\.264/i);
+  });
+
+  it("makes 720p30 selectable on both Auto and H.264 when it is its own launch profile (only or top rung)", () => {
+    const res = {
+      recommended_id: "1080p60",
+      confidence: "high",
+      notes: [],
+      profiles: [
+        profile("1080p60", [rung("h264", 1920, 1080, 60, 8000)]),
+        profile("720p30", [rung("h264", 1280, 720, 30, 2500)]),
+      ],
+    } as unknown as ProfilesResponse;
+
+    const space = spaceOf(res);
+    for (const codec of ["auto", "h264"] as const) {
+      const cols = optionColumns(space, { codec, fps: 30, height: 720 });
+      expect(cols.resolution.find((r) => r.value === 720)).toMatchObject({
+        enabled: true,
+        selected: true,
+        sub: "1280×720 · 2.5 Mbps at 30 fps",
+      });
+    }
   });
 });
