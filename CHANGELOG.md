@@ -24,6 +24,9 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Fixed
+- Host settings distinguish changed restart-class overrides from existing saved ones, and show a pending restart only for a saved value that has not reached the agent or a server-reported pending restart (#1929).
+
 ## 0.6.8 — 2026-12-25
 
 ### Upgrading
