@@ -380,6 +380,39 @@ func (s *Store) ResolveCertTarget(ctx context.Context, profileID, rungID string)
 	return s.certTargetForRung(ctx, profileID, "")
 }
 
+// ResolveFinalizeTarget is ResolveCertTarget for a cell that already ran. Its rung
+// may have left every launch profile since (and been retired), which must not lose
+// the verdict or leave the bench session running, so the session's own launch
+// profile stands in.
+func (s *Store) ResolveFinalizeTarget(ctx context.Context, sessionID, profileID, rungID string) (CertTarget, error) {
+	target, err := s.ResolveCertTarget(ctx, profileID, rungID)
+	if !errors.Is(err, ErrCertTargetOrphanRung) {
+		return target, err
+	}
+	sess, err := s.Get(ctx, sessionID)
+	if err != nil {
+		return CertTarget{}, fmt.Errorf("read cert session: %w", err)
+	}
+	if rungID == "" {
+		rungID = profileID
+	}
+	rung, err := s.GetStreamProfile(ctx, rungID)
+	if err != nil {
+		return CertTarget{}, err
+	}
+	// The caller names the rung, so check it is what this session encoded: a mixed-up
+	// id would file one cell's metrics under another rung.
+	if wire, _ := catalogToWire(rung.Codec); sess.Width != rung.Width || sess.Height != rung.Height ||
+		sess.FPS != rung.FPS || sess.Codec != wire {
+		return CertTarget{}, fmt.Errorf("%w: session %s did not run at rung %s", ErrCertTargetOrphanRung, sessionID, rungID)
+	}
+	target = CertTarget{Rung: rung}
+	if sess.ProfileID != nil {
+		target.LaunchProfileID = *sess.ProfileID
+	}
+	return target, nil
+}
+
 // certTargetForRung validates a rung id and resolves the launch profile to
 // record it under: preferredLP if it lists the rung, else the lowest-sorted
 // chain that does.

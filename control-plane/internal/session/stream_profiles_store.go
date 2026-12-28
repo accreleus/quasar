@@ -22,8 +22,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
-// ErrProfileInUse: refuse-if-in-use, 409; the FK's ON DELETE RESTRICT
-// (migration 0036) is the backstop, not this gate.
+// ErrProfileInUse: a launch profile still lists the rung, 409.
 var ErrProfileInUse = errors.New("stream profile is in use")
 
 // ErrProfileExists is returned when creating a stream profile whose id is taken.
@@ -39,11 +38,11 @@ const streamProfileCols = `id, display_name, width, height, fps, h264_profile,
 
 // ListRungs returns every stream profile with codec IS NOT NULL, the set the
 // admin surface edits. Legacy codec-less rows exist only for a code-level
-// revert and are excluded here.
+// revert and are excluded here, as are retired rungs.
 func (s *Store) ListRungs(ctx context.Context) ([]profile.Profile, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+streamProfileCols+`
 		FROM stream_profiles
-		WHERE codec IS NOT NULL
+		WHERE codec IS NOT NULL AND retired_at IS NULL
 		ORDER BY sort_order ASC, height DESC, fps DESC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query rungs: %w", err)
@@ -64,6 +63,9 @@ func (s *Store) ListRungs(ctx context.Context) ([]profile.Profile, error) {
 	return out, nil
 }
 
+// GetStreamProfile reads a rung by a stored reference, so it also returns a
+// retired one: a session keeps the rung it resolved to. The admin catalog and
+// chain writes use GetLiveStreamProfile.
 func (s *Store) GetStreamProfile(ctx context.Context, id string) (profile.Profile, error) {
 	row := s.pool.QueryRow(ctx, `SELECT `+streamProfileCols+` FROM stream_profiles WHERE id = $1`, id)
 	p, err := scanStreamProfile(row)
@@ -71,6 +73,17 @@ func (s *Store) GetStreamProfile(ctx context.Context, id string) (profile.Profil
 		return profile.Profile{}, ErrProfileUnknown
 	}
 	return p, nil
+}
+
+// GetLiveStreamProfile is GetStreamProfile minus retired rungs.
+func (s *Store) GetLiveStreamProfile(ctx context.Context, id string) (profile.Profile, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+streamProfileCols+`
+		FROM stream_profiles WHERE id = $1 AND retired_at IS NULL`, id)
+	p, err := scanStreamProfile(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return profile.Profile{}, ErrProfileUnknown
+	}
+	return p, err
 }
 
 // RungABRFloor returns the ABR floor (kbps) of the rung a session actually
@@ -88,13 +101,8 @@ func (s *Store) RungABRFloor(ctx context.Context, rungID string) (int32, error) 
 	return floor, nil
 }
 
-// StreamProfileUsedBy lists the launch profiles listing this rung and the
-// number of sessions that resolved to it; DeleteStreamProfile's 409 is the
-// actual rule. The session count is not decoration:
-// sessions.stream_profile_id is a NO ACTION FK, so one historical session is a
-// hard reference that fails the DELETE at the database with a 500 unless it's
-// counted here too. Not ON DELETE SET NULL: that would lose which rung a
-// historical session got.
+// StreamProfileUsedBy lists the launch profiles listing this rung, which block its
+// delete, and the number of sessions that resolved to it, which does not.
 func (s *Store) StreamProfileUsedBy(ctx context.Context, id string) ([]ProfileRef, int, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT lp.id, lp.display_name
@@ -190,7 +198,7 @@ func (s *Store) UpdateStreamProfile(ctx context.Context, p profile.Profile) (pro
 		    playout0_ms = $17,
 		    visibility = $18,
 		    codec = NULLIF($19, '')
-		WHERE id = $1
+		WHERE id = $1 AND retired_at IS NULL
 		RETURNING `+streamProfileCols,
 		p.ID, p.DisplayName, p.Width, p.Height, p.FPS, p.H264Profile,
 		p.NominalBitrateKbps, p.MinOfferBandwidthKbps, p.RecommendedOfferBandwidthKbps,
@@ -198,17 +206,20 @@ func (s *Store) UpdateStreamProfile(ctx context.Context, p profile.Profile) (pro
 		string(p.HighRefreshDisplay), p.HardwareEncoderRequired, string(p.BrowserClient),
 		p.Playout0Ms, string(p.Visibility), string(p.Codec))
 	updated, err := scanStreamProfile(row)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return profile.Profile{}, ErrProfileUnknown
+	}
+	if err != nil {
+		return profile.Profile{}, fmt.Errorf("update stream profile: %w", err)
 	}
 	return updated, nil
 }
 
-// DeleteStreamProfile refuses while any launch profile lists it or any session
-// resolved to it. Existence and in-use checks run in one transaction so a
-// concurrent edit cannot slip in a reference. Both dimensions must be counted:
-// sessions.stream_profile_id is a NO ACTION FK, so a historical session alone
-// would otherwise turn this into a 500 instead of the actionable 409.
+// DeleteStreamProfile retires a rung, refusing while any launch profile lists it.
+// The row stays (amendment 144), so past and running sessions keep the rung they
+// resolved to and the id is never reused. FOR UPDATE conflicts with insertRungs'
+// FOR SHARE: a chain write either commits first and is counted here, or waits and
+// then finds the rung retired.
 func (s *Store) DeleteStreamProfile(ctx context.Context, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -216,26 +227,27 @@ func (s *Store) DeleteStreamProfile(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM stream_profiles WHERE id = $1)`, id).Scan(&exists); err != nil {
-		return fmt.Errorf("check stream profile exists: %w", err)
-	}
-	if !exists {
+	var one int
+	err = tx.QueryRow(ctx,
+		`SELECT 1 FROM stream_profiles WHERE id = $1 AND retired_at IS NULL FOR UPDATE`, id).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrProfileUnknown
 	}
-
-	var inUse int
-	if err := tx.QueryRow(ctx,
-		`SELECT (SELECT COUNT(*) FROM launch_profile_rungs WHERE stream_profile_id = $1)
-		      + (SELECT COUNT(*) FROM sessions WHERE stream_profile_id = $1)`, id).Scan(&inUse); err != nil {
-		return fmt.Errorf("count references to rung: %w", err)
+	if err != nil {
+		return fmt.Errorf("lock stream profile: %w", err)
 	}
-	if inUse > 0 {
+
+	var listed bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM launch_profile_rungs WHERE stream_profile_id = $1)`, id).Scan(&listed); err != nil {
+		return fmt.Errorf("check launch profiles listing rung: %w", err)
+	}
+	if listed {
 		return ErrProfileInUse
 	}
 
-	if _, err := tx.Exec(ctx, `DELETE FROM stream_profiles WHERE id = $1`, id); err != nil {
-		return fmt.Errorf("delete stream profile: %w", err)
+	if _, err := tx.Exec(ctx, `UPDATE stream_profiles SET retired_at = now() WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("retire stream profile: %w", err)
 	}
 	return tx.Commit(ctx)
 }

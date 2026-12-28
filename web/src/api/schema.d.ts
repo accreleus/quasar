@@ -8333,11 +8333,12 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * UI-P4: delete an encode rung. 409 while any launch profile lists it.
-         * @description REFUSE-IF-IN-USE. 409 conflict while the rung appears in any launch_profile_rungs row. The
-         *     admin UI's disabled Delete button is a UX affordance, NEVER the enforcement - the same
-         *     posture as DELETE /v1/apps/{id} and DELETE /v1/admin/runtime-presets/{id}. The FK
-         *     (ON DELETE RESTRICT) is the backstop under this check, not the gate.
+         * UI-P4: retire an encode rung. 409 while any launch profile lists it.
+         * @description REFUSE-IF-LISTED. 409 conflict while the rung appears in any launch_profile_rungs row.
+         *     Sessions never block it. The row is kept and marked retired (Amendment 144, signed 2026-12-28 by the owner, accreleus/quasar#1936):
+         *     it leaves the list, PATCH and DELETE on it answer 404, a launch-profile write that lists it
+         *     is 400, and its id stays taken (POST with it is 409). The admin UI's disabled Delete button
+         *     is a UX affordance, NEVER the enforcement.
          */
         delete: {
             parameters: {
@@ -8350,7 +8351,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Rung removed. */
+                /** @description Rung retired. */
                 204: {
                     headers: {
                         [name: string]: unknown;
@@ -13029,7 +13030,7 @@ export interface components {
             visibility: "user" | "debug" | "internal";
             /** @description Admin read only: the launch profiles listing this rung. Shown inside the editor as well as the list, because editing a shared object changes every consumer. */
             used_by?: components["schemas"]["ProfileRef"][];
-            /** @description Admin read only, ADDITIVE, omitted when zero: how many session rows record this rung as the one they resolved to. This is the SECOND "used by" dimension and it also blocks DELETE - sessions.stream_profile_id is a plain foreign key with no ON DELETE clause (NO ACTION on purpose: ON DELETE SET NULL would erase which rung a historical session actually got, which is the entire reason the column exists), so one historical session refuses the delete at the database. A client must treat a non-zero session_count exactly like a non-empty used_by when deciding whether to offer Delete. */
+            /** @description Admin read only, ADDITIVE, omitted when zero: how many session rows record this rung as the one they resolved to. Information only (Amendment 144, signed 2026-12-28 by the owner, accreleus/quasar#1936): it does not block DELETE, and a client must not disable Delete because of it. */
             session_count?: number;
         };
         /** @description A minimal reference to a profile object, used in 'used by' lists. */

@@ -10,8 +10,11 @@ package session
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/profile"
@@ -272,90 +275,194 @@ func TestDeleteStreamProfileInUseIs409(t *testing.T) {
 	}
 }
 
-// TestDeleteStreamProfileReferencedBySessionIs409 covers the SECOND reference
-// dimension, which the first cut of the gate missed entirely.
-//
-// `sessions.stream_profile_id` (migration 0036) is a plain FK with NO `ON DELETE`
-// clause, i.e. NO ACTION. Counting only `launch_profile_rungs` therefore produced
-// an empty `used_by`, an ENABLED Delete button, and — the moment the operator
-// clicked it on a rung that any session had ever resolved to — a raw
-// `sessions_stream_profile_id_fkey` violation mapped to `500 internal`. gpu-test
-// carries 823 session rows, so this was reachable as soon as anyone did the
-// per-rung tuning the restructure exists to enable.
-//
-// The FK is deliberately NOT `ON DELETE SET NULL`: that would erase which rung a
-// historical session actually got, which is the whole reason for the column. So
-// a rung named by session history is genuinely permanent, and the correct answer
-// is an actionable 409 that says so — never a 500, and never a silent history
-// wipe.
-func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
+// TestDeleteStreamProfileUsedBySessionRetiresIt (#1936, amendment 144): sessions
+// never block a delete. The rung leaves the catalog, the session keeps its link, and
+// the id is neither editable, listable nor reusable.
+func TestDeleteStreamProfileUsedBySessionRetiresIt(t *testing.T) {
 	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
 	ctx := context.Background()
+	const rung = "1080p60-h264"
 
-	// A rung that NO launch profile lists — so the old, launch-profile-only count
-	// is zero and the row looks freely deletable.
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO stream_profiles (
-		    id, display_name, width, height, fps, h264_profile,
-		    nominal_bitrate_kbps, min_offer_bandwidth_kbps, recommended_offer_bandwidth_kbps,
-		    headroom_factor, abr_floor_kbps, max_startup_rtt_ms, min_decode_height,
-		    high_refresh_display, hardware_encoder_required, browser_client, playout0_ms,
-		    visibility, sort_order, codec)
-		VALUES ('orphan-h264','H.264 · Orphan', 1920, 1080, 60, 'high',
-		        12000, 15000, 18000, 1.5, 4000, 0, 1080,
-		        'none', false, 'recommended', 50, 'internal', 5, 'h264')`); err != nil {
-		t.Fatalf("seed orphan rung: %v", err)
+	for _, state := range []string{"stopped", "running"} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO sessions (user_id, app_id, host_id, gpu_id, state,
+			    width, height, fps, bitrate_kbps, h264_profile,
+			    profile_id, stream_profile_id, playout0_ms, reserved_encode_slots)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5,
+			        1920, 1080, 60, 12000, 'constrained-baseline',
+			        '1080p60', $6, 50, 0)`,
+			s.userID, s.appID, s.hostID, s.gpuID, state, rung); err != nil {
+			t.Fatalf("seed %s session: %v", state, err)
+		}
 	}
-	usedBy, sessions, err := store.StreamProfileUsedBy(ctx, "orphan-h264")
+	if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = $1`, rung); err != nil {
+		t.Fatalf("detach: %v", err)
+	}
+	if _, sessions, err := store.StreamProfileUsedBy(ctx, rung); err != nil || sessions != 2 {
+		t.Fatalf("session count = %d (err %v), want 2", sessions, err)
+	}
+	live, err := store.GetLiveStreamProfile(ctx, rung)
 	if err != nil {
-		t.Fatalf("used_by: %v", err)
+		t.Fatalf("read live rung: %v", err)
 	}
-	if len(usedBy) != 0 || sessions != 0 {
-		t.Fatalf("fresh orphan rung used_by = %v / sessions = %d, want empty/0", usedBy, sessions)
+	if err := store.DeleteStreamProfile(ctx, rung); err != nil {
+		t.Fatalf("delete a rung only sessions used: %v", err)
 	}
 
-	// One ENDED session that resolved to it — history, not a live reference.
-	if _, err := pool.Exec(ctx, `
+	var linked int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE stream_profile_id = $1`, rung).Scan(&linked); err != nil || linked != 2 {
+		t.Errorf("sessions still naming the rung = %d (err %v), want 2", linked, err)
+	}
+	if _, err := store.GetStreamProfile(ctx, rung); err != nil {
+		t.Errorf("read through a stored reference: %v", err)
+	}
+	if floor, err := store.RungABRFloor(ctx, rung); err != nil || floor != live.ABRFloorKbps {
+		t.Errorf("abr floor = %d (err %v), want %d", floor, err, live.ABRFloorKbps)
+	}
+	listed, err := store.ListRungs(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, p := range listed {
+		if p.ID == rung {
+			t.Error("a retired rung is still listed")
+		}
+	}
+	if _, err := store.UpdateStreamProfile(ctx, live); err != ErrProfileUnknown {
+		t.Errorf("edit a retired rung: got %v, want ErrProfileUnknown", err)
+	}
+	if _, err := store.CreateStreamProfile(ctx, live); err != ErrProfileExists {
+		t.Errorf("reuse a retired id: got %v, want ErrProfileExists", err)
+	}
+	name := "x"
+	if _, err := store.CreateLaunchProfile(ctx, LaunchProfileWrite{ID: "x", DisplayName: &name, Rungs: []string{rung}}); err != ErrProfileUnknown {
+		t.Errorf("list a retired rung in a chain: got %v, want ErrProfileUnknown", err)
+	}
+	if ok, err := store.LaunchProfileExists(ctx, "x"); err != nil || ok {
+		t.Errorf("refused chain write left a launch profile behind (exists %v, err %v)", ok, err)
+	}
+}
+
+// TestCertFinalizeSurvivesRetiredRung: a cell started before its rung was retired
+// still resolves, while a new cell on that rung is refused.
+func TestCertFinalizeSurvivesRetiredRung(t *testing.T) {
+	t.Parallel()
+	pool := testDB(t)
+	store := NewStore(pool)
+	s := seed(t, pool, 4)
+	ctx := context.Background()
+	const rung = "1080p60-h264"
+
+	var sessionID string
+	if err := pool.QueryRow(ctx, `
 		INSERT INTO sessions (user_id, app_id, host_id, gpu_id, state,
-		    width, height, fps, bitrate_kbps, h264_profile,
-		    profile_id, stream_profile_id, playout0_ms, reserved_encode_slots)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'stopped',
-		        1920, 1080, 60, 12000, 'constrained-baseline',
-		        '1080p60', 'orphan-h264', 50, 0)`,
-		s.userID, s.appID, s.hostID, s.gpuID); err != nil {
-		t.Fatalf("seed session: %v", err)
+		    width, height, fps, bitrate_kbps, h264_profile, profile_id, reserved_encode_slots)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running',
+		        1920, 1080, 60, 12000, 'constrained-baseline', '1080p60', 0)
+		RETURNING id::text`, s.userID, s.appID, s.hostID, s.gpuID).Scan(&sessionID); err != nil {
+		t.Fatalf("seed cell session: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = $1`, rung); err != nil {
+		t.Fatalf("detach: %v", err)
+	}
+	if err := store.DeleteStreamProfile(ctx, rung); err != nil {
+		t.Fatalf("retire: %v", err)
 	}
 
-	// (a) the gate refuses with a 409-shaped error, NOT an FK error mapped to 500.
-	if err := store.DeleteStreamProfile(ctx, "orphan-h264"); err != ErrProfileInUse {
-		t.Fatalf("delete a rung named by session history: got %v, want ErrProfileInUse "+
-			"(anything else is the raw sessions_stream_profile_id_fkey violation → 500)", err)
+	if _, err := store.ResolveCertTarget(ctx, "", rung); !errors.Is(err, ErrCertTargetOrphanRung) {
+		t.Errorf("new cell on a retired rung: got %v, want ErrCertTargetOrphanRung", err)
 	}
-
-	// (b) used_by must SURFACE that dimension, or the admin UI keeps Delete enabled
-	//     and the operator only discovers the refusal by clicking it.
-	usedBy, sessions, err = store.StreamProfileUsedBy(ctx, "orphan-h264")
+	got, err := store.ResolveFinalizeTarget(ctx, sessionID, "", rung)
 	if err != nil {
-		t.Fatalf("used_by after seeding a session: %v", err)
+		t.Fatalf("finalize target: %v", err)
 	}
-	if len(usedBy) != 0 {
-		t.Errorf("used_by launch profiles = %v, want none — no chain lists this rung", usedBy)
-	}
-	if sessions != 1 {
-		t.Errorf("used_by session count = %d, want 1", sessions)
+	if got.Rung.ID != rung || got.LaunchProfileID != "1080p60" {
+		t.Errorf("finalize target = %s in %q, want %s in 1080p60", got.Rung.ID, got.LaunchProfileID, rung)
 	}
 
-	// (c) the session history is the ONLY thing holding it: clear it and the delete
-	//     succeeds, proving the 409 was about the reference and not an undeletable row.
-	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE stream_profile_id = 'orphan-h264'`); err != nil {
-		t.Fatalf("clear session history: %v", err)
+	// Another unlisted rung is not what this session measured.
+	const other = "720p60-h264"
+	if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = $1`, other); err != nil {
+		t.Fatalf("detach %s: %v", other, err)
 	}
-	if err := store.DeleteStreamProfile(ctx, "orphan-h264"); err != nil {
-		t.Fatalf("delete an unreferenced rung: %v", err)
+	if _, err := store.ResolveFinalizeTarget(ctx, sessionID, "", other); !errors.Is(err, ErrCertTargetOrphanRung) {
+		t.Errorf("finalize with a mixed-up rung: got %v, want ErrCertTargetOrphanRung", err)
 	}
+}
+
+// TestRetireAndChainWriteSerialize holds each side open in turn. Without the
+// FOR SHARE in insertRungs the first case lists a retired rung.
+func TestRetireAndChainWriteSerialize(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const rung = "1080p60-h264"
+	waitBlocked := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			var n int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&n); err != nil {
+				t.Fatalf("read waiters: %v", err)
+			}
+			if n > 0 {
+				return
+			}
+		}
+		t.Fatal("the second writer never waited for the first")
+	}
+	setup := func(t *testing.T) (*pgxpool.Pool, *Store, pgx.Tx) {
+		pool := testDB(t)
+		if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = $1`, rung); err != nil {
+			t.Fatalf("detach: %v", err)
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(ctx) })
+		return pool, NewStore(pool), tx
+	}
+
+	t.Run("retire first", func(t *testing.T) {
+		pool, store, tx := setup(t)
+		if _, err := tx.Exec(ctx, `UPDATE stream_profiles SET retired_at = now() WHERE id = $1`, rung); err != nil {
+			t.Fatalf("retire: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := store.UpdateLaunchProfile(ctx, "1080p60", LaunchProfileWrite{Rungs: []string{rung}})
+			done <- err
+		}()
+		waitBlocked(t, pool)
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		if err := <-done; err != ErrProfileUnknown {
+			t.Fatalf("chain write after a retire: got %v, want ErrProfileUnknown", err)
+		}
+	})
+
+	t.Run("chain write first", func(t *testing.T) {
+		pool, store, tx := setup(t)
+		if _, err := tx.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE launch_profile_id = '720p60'`); err != nil {
+			t.Fatalf("clear chain: %v", err)
+		}
+		if err := insertRungs(ctx, tx, "720p60", []string{rung}); err != nil {
+			t.Fatalf("insert rungs: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- store.DeleteStreamProfile(ctx, rung) }()
+		waitBlocked(t, pool)
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		if err := <-done; err != ErrProfileInUse {
+			t.Fatalf("delete after a chain write: got %v, want ErrProfileInUse", err)
+		}
+	})
 }
 
 // TestDeleteLaunchProfileInUseIs409 covers all THREE reference dimensions: an

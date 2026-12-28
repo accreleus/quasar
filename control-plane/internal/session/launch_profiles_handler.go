@@ -276,6 +276,10 @@ func (h *Handler) handleAdminCreateLaunchProfile(w http.ResponseWriter, r *http.
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "a launch profile with that id already exists")
 		return
 	}
+	if errors.Is(err, ErrProfileUnknown) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, errRungDeletedMeanwhile)
+		return
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not create launch profile")
 		return
@@ -334,6 +338,10 @@ func (h *Handler) handleAdminPatchLaunchProfile(w http.ResponseWriter, r *http.R
 	updated, err := h.store.UpdateLaunchProfile(r.Context(), id, write)
 	if errors.Is(err, ErrLaunchProfileUnknown) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "launch profile not found")
+		return
+	}
+	if errors.Is(err, ErrProfileUnknown) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, errRungDeletedMeanwhile)
 		return
 	}
 	if err != nil {
@@ -424,7 +432,7 @@ func (h *Handler) resolveRungWrite(r *http.Request, ids []string) ([]profile.Pro
 			return nil, errProfileValidation("a stream profile may appear at most once in a launch profile: " + id)
 		}
 		seen[id] = true
-		p, err := h.store.GetStreamProfile(r.Context(), id)
+		p, err := h.store.GetLiveStreamProfile(r.Context(), id)
 		if err != nil {
 			// Caught at write time so it's never an FK error surfacing at launch.
 			return nil, errProfileValidation("unknown stream profile id: " + id)
@@ -442,6 +450,9 @@ func (h *Handler) resolveRungWrite(r *http.Request, ids []string) ([]profile.Pro
 	}
 	return out, nil
 }
+
+// errRungDeletedMeanwhile: a listed rung was deleted between validation and write.
+const errRungDeletedMeanwhile = "a listed stream profile was deleted while this was being saved; reload and try again"
 
 // errNoH264Floor is the single wording of the floor rejection, shared by the two
 // call sites so an operator gets the same sentence whichever way they broke it.

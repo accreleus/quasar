@@ -17,7 +17,7 @@ import { useToast } from "../../../components/Toast";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
 import { formatMbps } from "./launchProfileHelpers";
-import { CODEC_GROUPS, CODEC_GROUP_LABEL, CODEC_GROUP_NOTE, codecFallbackLabel, deleteDisabledTitle, groupByCodec, isStreamProfileInUse } from "./streamProfileHelpers";
+import { CODEC_GROUPS, CODEC_GROUP_LABEL, CODEC_GROUP_NOTE, DELETE_DISABLED_TITLE, codecFallbackLabel, groupByCodec, isStreamProfileInUse } from "./streamProfileHelpers";
 import { StreamProfileDrawer } from "./StreamProfileDrawer";
 import { useSectionHead } from "../../../components/shell/sectionHead";
 
@@ -83,7 +83,7 @@ function CodecCard({
             variant: "danger",
             onClick: () => onDeleteClick(p),
             disabled: inUse,
-            title: inUse ? deleteDisabledTitle(p.session_count ?? 0) : undefined,
+            title: inUse ? DELETE_DISABLED_TITLE : undefined,
           },
         ];
         return <ActionsMenu label={`Actions for ${p.display_name}`} items={items} />;
@@ -194,9 +194,9 @@ export function ProfilesTab() {
           }
         >
           <p className="sec">
-            This permanently removes <strong>{deleteTarget.display_name}</strong>. This cannot be
-            undone. Launch profiles still listing it must drop it first. The server refuses the
-            delete while any do.
+            This removes <strong>{deleteTarget.display_name}</strong> from the catalog. This cannot
+            be undone, and its id <strong>{deleteTarget.id}</strong> cannot be used again. Past
+            sessions keep it in their history.
           </p>
         </Modal>
       )}

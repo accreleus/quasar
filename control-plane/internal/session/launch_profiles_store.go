@@ -426,7 +426,20 @@ func (s *Store) UpdateLaunchProfile(ctx context.Context, id string, w LaunchProf
 	return s.GetLaunchProfile(ctx, id)
 }
 
+// insertRungs writes a chain. The caller validated the rungs before this
+// transaction, so one may have been retired since: FOR SHARE waits for a retire in
+// progress (the FK's own FOR KEY SHARE does not) and then no longer sees the row.
 func insertRungs(ctx context.Context, tx pgx.Tx, lpID string, rungs []string) error {
+	tag, err := tx.Exec(ctx, `
+		SELECT id FROM stream_profiles
+		WHERE id = ANY($1) AND retired_at IS NULL
+		ORDER BY id FOR SHARE`, rungs)
+	if err != nil {
+		return fmt.Errorf("lock launch profile rungs: %w", err)
+	}
+	if int(tag.RowsAffected()) != len(rungs) {
+		return ErrProfileUnknown
+	}
 	for i, rid := range rungs {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO launch_profile_rungs (launch_profile_id, stream_profile_id, position)
