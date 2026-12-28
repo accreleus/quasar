@@ -10,6 +10,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -342,6 +343,44 @@ func TestDeleteStreamProfileUsedBySessionRetiresIt(t *testing.T) {
 	}
 	if ok, err := store.LaunchProfileExists(ctx, "x"); err != nil || ok {
 		t.Errorf("refused chain write left a launch profile behind (exists %v, err %v)", ok, err)
+	}
+}
+
+// TestCertFinalizeSurvivesRetiredRung: a cell started before its rung was retired
+// still resolves, while a new cell on that rung is refused.
+func TestCertFinalizeSurvivesRetiredRung(t *testing.T) {
+	t.Parallel()
+	pool := testDB(t)
+	store := NewStore(pool)
+	s := seed(t, pool, 4)
+	ctx := context.Background()
+	const rung = "1080p60-h264"
+
+	var sessionID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO sessions (user_id, app_id, host_id, gpu_id, state,
+		    width, height, fps, bitrate_kbps, h264_profile, profile_id, reserved_encode_slots)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running',
+		        1920, 1080, 60, 12000, 'constrained-baseline', '1080p60', 0)
+		RETURNING id::text`, s.userID, s.appID, s.hostID, s.gpuID).Scan(&sessionID); err != nil {
+		t.Fatalf("seed cell session: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = $1`, rung); err != nil {
+		t.Fatalf("detach: %v", err)
+	}
+	if err := store.DeleteStreamProfile(ctx, rung); err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+
+	if _, err := store.ResolveCertTarget(ctx, "", rung); !errors.Is(err, ErrCertTargetOrphanRung) {
+		t.Errorf("new cell on a retired rung: got %v, want ErrCertTargetOrphanRung", err)
+	}
+	got, err := store.ResolveFinalizeTarget(ctx, sessionID, "", rung)
+	if err != nil {
+		t.Fatalf("finalize target: %v", err)
+	}
+	if got.Rung.ID != rung || got.LaunchProfileID != "1080p60" {
+		t.Errorf("finalize target = %s in %q, want %s in 1080p60", got.Rung.ID, got.LaunchProfileID, rung)
 	}
 }
 
