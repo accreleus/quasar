@@ -327,6 +327,7 @@ func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
 		waitFor(t, func() bool {
 			return reg.IsConnected(hostID) && reg.SupportsAdoptRestreamTransport(hostID) == restreamTransport
 		})
+		waitForSavedCapacity(t, pool, hostID)
 		return conn, hostID, secret
 	}
 
@@ -961,6 +962,19 @@ func TestNoManagedHomeDeclinedAdoptionImmediateStopAcrossRestart(t *testing.T) {
 	}
 }
 
+// waitForSavedCapacity waits until the agent's capacity message (cpu_cores 8, no
+// GPUs) is saved. Saving it deletes the host's unreferenced GPUs, so a test that
+// seeds one earlier can lose it.
+func waitForSavedCapacity(t *testing.T, pool *pgxpool.Pool, hostID string) {
+	t.Helper()
+	waitFor(t, func() bool {
+		var saved bool
+		err := pool.QueryRow(context.Background(),
+			`SELECT cpu_cores = 8 FROM hosts WHERE id = $1::uuid`, hostID).Scan(&saved)
+		return err == nil && saved
+	})
+}
+
 // #1214 round 5 (M2): verify sendAdoptedRuntimeStop runs inside a real
 // agentws.Handler session_state callback (holding Registry.withCurrent) without
 // deadlocking and delivers session_stop{k1} on the reporting connection.
@@ -1017,6 +1031,7 @@ func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("write capacity: %v", err)
 	}
 	waitFor(t, func() bool { return reg.IsConnected(hostID) })
+	waitForSavedCapacity(t, pool, hostID)
 
 	var userID, gpuID, appID, k1, p1 string
 	must(t, pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash, role)
