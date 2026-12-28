@@ -222,7 +222,7 @@ func checkEnabledCount(ctx context.Context, tx Querier, appID, hostID, except st
 // it is not over, its host has not said it finished ending it (teardown_held), it is an ended
 // adopter that owes its own cleanup proof (adopter_stop_pending), or a cleanup hold names it.
 // Durable columns only, so a control-plane restart changes no answer. Twin: the checks of
-// migrations/0132_library_drives.down.sql.
+// migrations/0133_library_drives.down.sql.
 const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held OR s.adopter_stop_pending
 		OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id))`
 
