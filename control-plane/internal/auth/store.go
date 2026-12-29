@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -264,11 +265,12 @@ type tokenFacts struct {
 }
 
 // authenticate validates a token hash and returns the owning user plus the
-// token's facts. Every
-// invalid case (missing, revoked, expired, user disabled) is ErrUserNotFound;
-// the caller maps it to 401 without distinction. last_used_at is touched only
-// when NULL or older than lastUsedAtThrottle (#421), so the common case is one
-// round trip.
+// token's facts. Every invalid case (missing, revoked, expired, user disabled)
+// is ErrUserNotFound; the caller maps it to 401 without distinction. Any other
+// error is a store failure (mapped to 503 by RequireAuth). last_used_at is
+// touched only when NULL or older than lastUsedAtThrottle (#421), so the common
+// case is one round trip; because it is advisory, a touch failure is logged and
+// never fails authentication.
 func (s *store) authenticate(ctx context.Context, tokenHash string) (User, tokenFacts, error) {
 	var u User
 	var deviceID *string
@@ -297,7 +299,7 @@ func (s *store) authenticate(ctx context.Context, tokenHash string) (User, token
 		if _, err := s.pool.Exec(ctx, `
 			UPDATE auth_tokens SET last_used_at = now() WHERE token_hash = $1
 		`, tokenHash); err != nil {
-			return User{}, tokenFacts{}, fmt.Errorf("touch token last_used_at: %w", err)
+			slog.WarnContext(ctx, "auth: touch token last_used_at failed", "token_id", f.id, "err", err)
 		}
 	}
 

@@ -448,8 +448,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 // recheckEventsAuth runs the request's own auth middleware again (token, user,
 // client-version floor) and then the GET's access check; "" when still allowed.
-// The middleware answers a store error 401, so a database blip closes the stream
-// and the client polls; a transient session read keeps it open.
+// A transient failure on either check (503 from the auth middleware or a
+// non-ErrNotFound session read error) keeps the stream open rather than telling
+// the client its sign-in ended.
 func (h *Handler) recheckEventsAuth(r *http.Request, id string) (code, msg string) {
 	var user auth.User
 	var authed bool
@@ -458,6 +459,9 @@ func (h *Handler) recheckEventsAuth(r *http.Request, id string) (code, msg strin
 		user, authed = auth.UserFromContext(r2.Context())
 	})).ServeHTTP(rec, r)
 	if !authed {
+		if rec.status == http.StatusServiceUnavailable {
+			return "", ""
+		}
 		if rec.status == http.StatusUpgradeRequired {
 			return httpx.CodeClientTooOld, "client version is below the minimum supported version"
 		}
