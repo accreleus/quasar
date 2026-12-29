@@ -25,7 +25,7 @@ own; the two do not move together, and that is deliberate.
 ## Unreleased
 
 ### Upgrading
-- **This release changes the database (migrations 0126, 0127, 0129 and 0130), so there is no going back below it.** Once applied, an older control plane will not start against that database; rolling the control plane back below 0130 is not supported, so restore the pre-upgrade dump instead (take a backup first if you use your own database and may need to return to 0.6.8). Coming from 0.6.7 or older, 0.6.8's migrations run as well: read its "Upgrading" notes below, 0125 deletes data.
+- **This release changes the database (migrations 0126, 0127, 0129, 0130 and 0131), so there is no going back below it.** Once applied, an older control plane will not start against that database; rolling the control plane back below 0131 is not supported, so restore the pre-upgrade dump instead (take a backup first if you use your own database and may need to return to 0.6.8). Coming from 0.6.7 or older, 0.6.8's migrations run as well: read its "Upgrading" notes below, 0125 deletes data.
 - **Rollback warning.** If the agent was killed during a Steam library scan, the scan's journal file stays. An agent from 0.6.7 or older cannot read it and refuses every GPU, app and audio probe as busy until the file is gone. Before rolling a host back below 0.6.8, start the newer agent once so it finishes the leftover scan. Or, with the agent stopped, remove the `library-scan-*` helper container and delete the scan's journal: in `node-secret.runtime-images/helpers/`, next to the agent's node secret (`NODE_SECRET_PATH`), it is the file whose text contains `LibraryScan`. 0.6.8 reads it, and leftover `.lock` files there are harmless (#1832).
 
 ### Added
@@ -69,7 +69,7 @@ own; the two do not move together, and that is deliberate.
 - **Classic layout is gone (#857).** It was deprecated in 0.5.1. If you still had it on, you now get the current library, game page, search and single account page, with nothing to do; the Account ▸ Appearance section, which held only its switch, went with it, and a bookmark to it opens the account page. The stored choice is ignored.
 
 ### Fixed
-- **A stream profile that sessions have used can now be deleted (#1936).** Remove it from every launch profile first. Past sessions keep it in their history, so its id cannot be used again.
+- **A stream profile that sessions have used can now be deleted (#1936).** Remove it from every launch profile first. Past sessions keep it in their history, so its id cannot be used again. Adds migration 0131 (one nullable column, `stream_profiles.retired_at`).
 - The launch options panel now explains when a resolution or frame rate belongs only to a lower fallback rung (put it first in its own launch profile to pick it directly) or is only reachable by switching Codec, instead of claiming it is unavailable (#1938).
 - **A page left open or reopened with Back follows a sign-out.** Signing out in one tab now signs out the others in that browser, and a stream running in one of them ends. The same happens when another person signs in with **Keep me signed in on this device**. Signing in again as the same person with that box ticked, without signing out first, leaves a running stream alone.
 - **A wrong current password no longer signs you out (#1919).** Entering it wrong when changing your password in the web client now shows the error on the form, and you stay signed in.
