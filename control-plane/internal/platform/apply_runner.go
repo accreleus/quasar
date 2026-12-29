@@ -315,11 +315,14 @@ func (r *Runner) drive(ctx context.Context, a Attempt) {
 		started = *a.StartedAt
 	}
 	deadline := started.Add(r.Deadline)
-	if !time.Now().Before(deadline) {
-		// An attempt adopted after its deadline (a long control-plane outage,
-		// or a database restored from a dump) still gets one short window to
-		// ask the host what really happened before it is marked unreachable,
-		// the same grace the control plane's own attempts get.
+	if !time.Now().Before(deadline) &&
+		a.State != AttemptQueued && a.State != AttemptWaitingSessions {
+		// A sent attempt adopted after its deadline (a long control-plane
+		// outage, or a database restored from a dump) still gets one short
+		// window to ask the host what really happened before it is marked
+		// unreachable, the same grace the control plane's own attempts get.
+		// An unsent attempt gets no grace: an old update must not go out
+		// after a long outage, forced or not.
 		deadline = time.Now().Add(DefaultVerdictSilence)
 	}
 	dctx, cancelDeadline := context.WithDeadline(ctx, deadline)
