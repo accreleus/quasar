@@ -2,9 +2,12 @@ package session
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
 
 // stuckWriter is a client that stopped reading: a write blocks until its deadline.
@@ -121,5 +124,33 @@ func TestEventHubHoldIsCounted(t *testing.T) {
 	h.Close()
 	if _, _, ok := h.subscribe("abc", "u"); ok {
 		t.Fatal("subscribed after close")
+	}
+}
+
+func TestRecheckEventsAuthTreats503AsTransient(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		wantCode string
+	}{
+		{"store error 503 keeps stream open", http.StatusServiceUnavailable, ""},
+		{"client version floor 426", http.StatusUpgradeRequired, httpx.CodeClientTooOld},
+		{"auth rejection 401", http.StatusUnauthorized, httpx.CodeUnauthorized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{
+				requireAuth: func(http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(tc.status)
+					})
+				},
+			}
+			req := httptest.NewRequest(http.MethodGet, "/v1/sessions/s1/events", nil)
+			code, _ := h.recheckEventsAuth(req, "s1")
+			if code != tc.wantCode {
+				t.Fatalf("status %d: recheckEventsAuth code = %q, want %q", tc.status, code, tc.wantCode)
+			}
+		})
 	}
 }

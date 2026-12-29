@@ -1,11 +1,16 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestWriteClientTooOldBody pins the 426 body shape shared by the login gate
@@ -105,5 +110,54 @@ func TestRequireAdminWithoutUserIs401(t *testing.T) {
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("missing user: want 401, got %d", rr.Code)
+	}
+}
+
+// TestRequireAuthStoreErrorReturns503 proves that a non-ErrUserNotFound error
+// from store.authenticate yields 503 with Retry-After rather than 401 (which
+// would sign out every active client during a brief database fault). Runs
+// without TEST_DATABASE_URL by closing a lazy pgxpool so QueryRow fails
+// immediately with "closed pool".
+func TestRequireAuthStoreErrorReturns503(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://127.0.0.1:1/unused")
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	pool.Close()
+
+	var logged bytes.Buffer
+	h := NewHandler(&Service{store: &store{pool: pool}}).
+		WithLogger(slog.New(slog.NewTextHandler(&logged, nil)))
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next must not be called when token verification fails")
+	})
+
+	const rawToken = "secret-bearer-token-must-not-be-logged"
+	req := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	rr := httptest.NewRecorder()
+
+	h.RequireAuth(next).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("store error: want 503, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if ra := rr.Header().Get("Retry-After"); ra != authUnavailableRetryAfterSeconds {
+		t.Fatalf("Retry-After = %q, want %q", ra, authUnavailableRetryAfterSeconds)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if errCode(body) != "internal" {
+		t.Fatalf("error.code = %q, want internal (%v)", errCode(body), body)
+	}
+	logOut := logged.String()
+	if !strings.Contains(logOut, "token verification failed") {
+		t.Errorf("expected warning log for failed token verification, got %q", logOut)
+	}
+	if strings.Contains(logOut, rawToken) || strings.Contains(logOut, hashToken(rawToken)) {
+		t.Errorf("token material leaked into log: %q", logOut)
 	}
 }
