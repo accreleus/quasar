@@ -1176,13 +1176,20 @@ pub(super) fn enable_abr(
         bwe.connect_notify(Some("estimated-bitrate"), move |bwe, _pspec| {
             // `estimated-bitrate` is bits/s; the governor works in kbps.
             let est_bps: u32 = bwe.property("estimated-bitrate");
-            notify_loop.observe(
+            let lowered = notify_loop.observe(
                 est_bps as f64 / 1000.0,
                 0.0,
                 false,
                 true,
                 std::time::Instant::now(),
             );
+            if lowered && notify_loop.mode == AbrMode::Smooth {
+                let bwe = bwe.downgrade();
+                reobserve_later(&notify_loop, move || {
+                    let est_bps: u32 = bwe.upgrade()?.property("estimated-bitrate");
+                    Some(est_bps as f64 / 1000.0)
+                });
+            }
         });
         // Weak ref inside the deferred starter so holding it on `encoder_gate` before an
         // answer accepts video never cycles with `webrtcbin` (its parent bin).
@@ -1219,6 +1226,29 @@ pub(super) fn enable_abr(
         Some(bwe.to_value())
     });
     Some(loop_id)
+}
+
+/// Feed the governor `estimate()` again once [`abr::CONFIRM_AFTER`] has passed since a step
+/// down: an estimator pinned at its floor notifies nobody, and the next drain tick can be 5 s
+/// away (#1810). Runs on the system clock's thread and holds the loop weakly, so a session
+/// that ends first leaves nothing behind.
+fn reobserve_later(
+    abr_loop: &Arc<AbrLoop>,
+    estimate: impl FnOnce() -> Option<f64> + Send + 'static,
+) {
+    let clock = gst::SystemClock::obtain();
+    let wait = gst::ClockTime::try_from(abr::CONFIRM_AFTER).expect("one second");
+    let abr_loop = Arc::downgrade(abr_loop);
+    let scheduled = clock
+        .new_single_shot_id(clock.time() + wait)
+        .wait_async(move |_, _, _| {
+            if let (Some(abr_loop), Some(est)) = (abr_loop.upgrade(), estimate()) {
+                abr_loop.observe(est, 0.0, false, false, std::time::Instant::now());
+            }
+        });
+    if let Err(e) = scheduled {
+        tracing::debug!("ABR re-observe not scheduled ({e:?}); the drain tick covers it");
+    }
 }
 
 /// The resolution/fps rungs' lever, config and sizes, when either rung is armed.
@@ -3298,6 +3328,57 @@ mod tests {
             "the floor in effect AFTER the step"
         );
         assert_eq!(steps[0].payload["setpoint_kbps"], 1306);
+    }
+
+    /// #1810: an estimator pinned at its floor says nothing more, so the second look at a
+    /// limited step down must come from the clock, well before the ~5 s drain tick (which
+    /// this test never runs).
+    #[test]
+    fn a_limited_step_down_is_looked_at_again_without_another_estimate() {
+        init();
+        let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+        let (tx, _traces) = tokio::sync::mpsc::channel(64);
+        let trace =
+            crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+        let mut settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
+        settings.encoder = EncoderChoice::Openh264;
+        settings.abr_mode = AbrMode::Smooth;
+        settings.abr_governor.min_interval_ms = 1;
+        let stream = crate::session::StreamParams {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 8_000,
+            h264_profile: "constrained-baseline".to_string(),
+            codec: Codec::H264,
+            abr_floor_kbps: 3_000,
+            mic: false,
+        };
+        let cfg = SessionConfig::for_assignment_with(&settings, stream, None);
+        let encoder = gst::ElementFactory::make("openh264enc").build().unwrap();
+        let (abr_loop, plan) = arm(
+            &encoder,
+            &cfg,
+            metrics.clone(),
+            trace,
+            "s".into(),
+            None,
+            RTPGCCBWE,
+        )
+        .expect("openh264enc takes live writes");
+        start(&abr_loop, &plan, Box::new(|| 3_000.0), Claim::Take);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(abr_loop.observe(3_000.0, 0.0, false, true, std::time::Instant::now()));
+        let setpoint = || abr_loop.governor.lock().unwrap().setpoint_kbps();
+        assert_eq!(setpoint(), 7_000, "the first step is limited");
+
+        reobserve_later(&abr_loop, || Some(3_000.0));
+        let t0 = std::time::Instant::now();
+        while setpoint() != 3_000 && t0.elapsed() < std::time::Duration::from_secs(4) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(setpoint(), 3_000);
+        assert_eq!(encoder.property::<u32>("bitrate"), 3_000_000);
     }
 
     // ---- #1376: the per-report loop on WebTransport, replayed ----
