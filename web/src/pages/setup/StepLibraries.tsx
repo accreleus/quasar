@@ -32,7 +32,7 @@ import type { CatalogImage, ProviderEntitlementMode } from "../../api/types";
 import { Button } from "../../components/Button";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import { StatusChip, type StatusChipConfig } from "../../components/StatusChip";
-import { Switch } from "../../components/TextField";
+import { Switch } from "../../components/Switch";
 import { dominantInFlightState, HOST_STATE_COPY } from "../admin/library/imageStatus";
 import { imageFailure } from "../admin/library/imageRollout";
 

@@ -412,7 +412,7 @@ func (h *Handler) handleCertCellFinalize(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	target, targetErr := h.store.ResolveCertTarget(r.Context(), req.ProfileID, req.StreamProfileID)
+	target, targetErr := h.store.ResolveFinalizeTarget(r.Context(), sessionID, req.ProfileID, req.StreamProfileID)
 	if targetErr != nil {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed,
 			"unresolvable certification target: "+targetErr.Error())

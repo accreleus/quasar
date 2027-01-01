@@ -92,6 +92,7 @@ func launchHTTP(t *testing.T, srv, token, appID string) (*http.Response, derived
 }
 
 func TestLaunchHomeConflict409KeepsLocationsPrivate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newDerived409Server(t, pool)
 	ctx := context.Background()
@@ -141,6 +142,7 @@ func registerUser(t *testing.T, ctx context.Context, authSvc *auth.Service, emai
 // app is in the way; without the session id in the body the client can only
 // render a generic error toast, which reads as a bug.
 func TestLaunchHomeInUse409CarriesTheSessionID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newDerived409Server(t, pool)
 	ctx := context.Background()
@@ -186,6 +188,7 @@ func TestLaunchHomeInUse409CarriesTheSessionID(t *testing.T) {
 // review". It is the retryable home_in_use, naming the session and saying it is
 // shutting down rather than asking the user to stop it.
 func TestLaunchHomeInUse409DuringTeardownCarriesTheSessionID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newDerived409Server(t, pool)
 	ctx := context.Background()
@@ -229,6 +232,7 @@ func TestLaunchHomeInUse409DuringTeardownCarriesTheSessionID(t *testing.T) {
 // ErrHomeInUse is exercised through the swap guard, which returns the sentinel
 // when it has no id to give.
 func TestLaunchHomeInUse409OmitsAnUnknownSessionID(t *testing.T) {
+	t.Parallel()
 	w := httptest.NewRecorder()
 	writeHomeInUse(w, ErrHomeInUse, "generic")
 
@@ -254,6 +258,7 @@ func TestLaunchHomeInUse409OmitsAnUnknownSessionID(t *testing.T) {
 // created a home here, mounted an empty directory, and let the session reach
 // `running` looking perfectly healthy with the game absent.
 func TestLaunchHomeNotProvisioned409(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newDerived409Server(t, pool)
 	ctx := context.Background()
@@ -297,6 +302,7 @@ func TestLaunchHomeNotProvisioned409(t *testing.T) {
 // mapping it fell through to 500 internal and reported that as a server fault.
 // The sentinel always survived swapper.Swap's %w wrap; only the case was missing.
 func TestSwapIntoATileWithNoHomeIs409NotA500(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newDerived409Server(t, pool)
 	ctx := context.Background()
@@ -359,6 +365,7 @@ func TestSwapIntoATileWithNoHomeIs409NotA500(t *testing.T) {
 // succeeds, exactly as it did before Phase 3. RequireHome's refusal must be
 // reachable ONLY from a derived tile.
 func TestLaunchingTheParentStillWorksWithNoTiles(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newDerived409Server(t, pool)
 	ctx := context.Background()

@@ -35,7 +35,7 @@ func buildWebRoot(t *testing.T) string {
 // The installer must come back as itself: index.html here would be piped into
 // `sh` on the new host.
 func TestSPAHandler_EnrollHostScriptServedVerbatim(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/enroll-host.sh")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -64,7 +64,7 @@ func do(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 }
 
 func TestSPAHandler_AssetHit(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/assets/main-abc123.js")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -76,7 +76,7 @@ func TestSPAHandler_AssetHit(t *testing.T) {
 }
 
 func TestSPAHandler_AssetMiss(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/assets/nonexistent-xyz.js")
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("want 404, got %d", rr.Code)
@@ -89,7 +89,7 @@ func TestSPAHandler_AssetMiss(t *testing.T) {
 }
 
 func TestSPAHandler_IndexRoot(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -101,7 +101,7 @@ func TestSPAHandler_IndexRoot(t *testing.T) {
 }
 
 func TestSPAHandler_SPARouteApp(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/app/games")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200 for SPA route /app/games, got %d", rr.Code)
@@ -113,7 +113,7 @@ func TestSPAHandler_SPARouteApp(t *testing.T) {
 }
 
 func TestSPAHandler_SPARouteAdmin(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/admin/users")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200 for SPA route /admin/users, got %d", rr.Code)
@@ -125,7 +125,7 @@ func TestSPAHandler_SPARouteAdmin(t *testing.T) {
 }
 
 func TestSPAHandler_UnmatchedAPIPath404(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	// An unregistered /v1/* path (e.g. a method/route the mux never matched)
 	// must 404, NOT fall through to the SPA index.html with 200 — otherwise a
 	// call to a nonexistent endpoint looks like it succeeded.
@@ -144,7 +144,7 @@ func TestSPAHandler_UnmatchedAPIPath404(t *testing.T) {
 // index.html with 200, so a mis-copied manifest would look like it was served
 // while actually handing the browser HTML.
 func TestSPAHandler_ManifestAndIcons(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	for _, tc := range []struct{ path, want string }{
 		{"/manifest.webmanifest", `{"name":"Quasar"}`},
 		{"/icons/icon-192.png", "\x89PNG"},
@@ -163,9 +163,88 @@ func TestSPAHandler_ManifestAndIcons(t *testing.T) {
 }
 
 func TestSPAHandler_RealStaticFile(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t), true, testConnectSrc)
+	h := httpx.SPAHandler(buildWebRoot(t), true, true, testConnectSrc)
 	rr := do(t, h, "/favicon.ico")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200 for favicon.ico, got %d", rr.Code)
+	}
+}
+
+func TestSPAHandler_PrecompressedAssetsWithoutPlay(t *testing.T) {
+	root := buildWebRoot(t)
+	// A body > 1400 B so Compress() would live-gzip it if prepareStatic didn't
+	// already set Content-Encoding.
+	rawJS := make([]byte, 4096)
+	for i := range rawJS {
+		rawJS[i] = 'a'
+	}
+	must(t, os.WriteFile(filepath.Join(root, "assets", "app-xyz.js"), rawJS, 0o644))
+	must(t, os.WriteFile(filepath.Join(root, "assets", "app-xyz.js.br"), []byte("precompressed-br"), 0o644))
+	must(t, os.WriteFile(filepath.Join(root, "assets", "app-xyz.js.gz"), []byte("precompressed-gz"), 0o644))
+
+	// Behind Compress(), just like the production mux.
+	h := httpx.Compress(httpx.SPAHandler(root, true, true, testConnectSrc))
+
+	for _, tc := range []struct {
+		name, path, accept, wantEnc, wantBody string
+	}{
+		{"prefers br over gzip", "/assets/app-xyz.js", "gzip, deflate, br", "br", "precompressed-br"},
+		{"serves gz when client lacks br", "/assets/app-xyz.js", "gzip", "gzip", "precompressed-gz"},
+		{"serves identity when client accepts none", "/assets/app-xyz.js", "", "", string(rawJS)},
+		{"bandwidth probe stays uncompressed", "/assets/app-xyz.js?probe=1", "gzip, br", "", string(rawJS)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.accept != "" {
+				req.Header.Set("Accept-Encoding", tc.accept)
+			}
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if got := rr.Header().Get("Content-Encoding"); got != tc.wantEnc {
+				t.Errorf("Content-Encoding = %q, want %q", got, tc.wantEnc)
+			}
+			if got := rr.Body.String(); got != tc.wantBody {
+				t.Errorf("body len=%d, want len=%d", len(got), len(tc.wantBody))
+			}
+			if cc := rr.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+				t.Errorf("Cache-Control = %q, want immutable", cc)
+			}
+		})
+	}
+}
+
+// QUASAR_COMPRESSION=false must disable prebuilt .br/.gz siblings as well as
+// live gzip middleware so operators get strictly uncompressed responses.
+func TestSPAHandler_CompressionDisabledServesUncompressed(t *testing.T) {
+	root := buildPlayRoot(t)
+	h := httpx.SPAHandler(root, true, false, testConnectSrc)
+
+	for _, tc := range []struct {
+		name, path, wantBody string
+	}{
+		{"SPA asset ignores br/gz siblings", "/assets/main-abc123.js", "console.log(1)"},
+		{"play asset ignores br/gz siblings", "/play/assets/app.wasm", "wasm-identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("Accept-Encoding", "br, gzip")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if got := rr.Header().Get("Content-Encoding"); got != "" {
+				t.Errorf("Content-Encoding = %q, want empty", got)
+			}
+			if got := rr.Header().Get("Vary"); got != "" {
+				t.Errorf("Vary = %q, want empty", got)
+			}
+			if got := rr.Body.String(); got != tc.wantBody {
+				t.Errorf("body = %q, want %q", got, tc.wantBody)
+			}
+		})
 	}
 }

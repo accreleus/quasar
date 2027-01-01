@@ -19,6 +19,7 @@ import (
 )
 
 func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
+	t.Parallel()
 	type launch struct {
 		codec    string // explicit stream.codec; "" is Auto
 		admin    bool
@@ -329,6 +330,7 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 // admin-only, reaches every device and codec of that user and no one else's, and
 // the hidden chain is offered on the next menu read.
 func TestAdminClearPerformanceHistory(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)

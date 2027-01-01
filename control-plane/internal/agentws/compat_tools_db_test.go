@@ -16,6 +16,7 @@ import (
 // capacity.compat_tools replaces the host's set wholesale, drops a tool outside the grammar,
 // keeps the set when a report omits the field, and says when the set changed.
 func TestCapacityCompatToolsReplacesTheHostsSet(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	host := seedHost(t, pool)
@@ -63,6 +64,7 @@ func TestCapacityCompatToolsReplacesTheHostsSet(t *testing.T) {
 // Lock order against a host delete (host row, then the cascade to tool rows): the replace takes
 // the host row first, so it waits on the delete holding nothing and skips the host once it is gone.
 func TestCompatToolsReplaceWaitsOnAHostDelete(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	host := seedHost(t, pool)
@@ -110,6 +112,7 @@ func TestCompatToolsReplaceWaitsOnAHostDelete(t *testing.T) {
 // A host that reconnects without compat_tools_v1 (a downgraded agent, or the tools bind mount
 // removed) keeps no installed set: a v1 connection's rows would otherwise keep placing launches.
 func TestRegisterWithoutCompatToolsV1ForgetsTheHostsTools(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewHandler(pool, log, NewRegistry(log), nil, nil, nil, nil)

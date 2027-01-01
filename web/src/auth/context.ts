@@ -41,8 +41,12 @@ export interface AuthContextValue {
    * token, 409 already claimed, 400 weak password).
    */
   claim: (setupToken: string, email: string, username: string, password: string) => Promise<void>;
-  /** Revoke the token server-side (best-effort) and clear local session. */
-  logout: () => Promise<void>;
+  /**
+   * Revoke the token server-side (best-effort) and clear the local session; the
+   * person's other tabs end too. `hereOnly` ends just this page, for signing in
+   * again: the stored sign-in stays until the new one replaces it.
+   */
+  logout: (opts?: { hereOnly?: boolean }) => Promise<void>;
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null);

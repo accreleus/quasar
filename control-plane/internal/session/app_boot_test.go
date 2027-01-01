@@ -19,6 +19,7 @@ import (
 // callback falls straight through to the ordinary Coordinator.store.Transition
 // path (the same path every non-swap detail already takes).
 func TestAppBootDetailPassesThroughGenZero(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -74,6 +75,7 @@ func TestAppBootDetailPassesThroughGenZero(t *testing.T) {
 // launch (#749): `starting`, then `running` with detail "app booting" and no plain
 // `running` before it. The session must reach running with that detail and a start time.
 func TestAppBootIsTheFirstRunningReport(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -120,6 +122,7 @@ func TestAppBootIsTheFirstRunningReport(t *testing.T) {
 // on the same session must still commit normally, proving the two tokens are
 // distinguished by exact string equality, not by any shared prefix/substring.
 func TestAppPresentedNotMistakenForSwapCommit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

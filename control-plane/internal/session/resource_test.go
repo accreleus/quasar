@@ -27,6 +27,7 @@ func findGPU(t *testing.T, avs []GPUAvailability, gpuID string) GPUAvailability 
 // total/0/total. The live VRAM view is asserted separately, in
 // TestGPUAvailabilityExposesLiveVram.
 func TestGPUAvailabilityCountsActiveReservation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4) // GPU: 16384 MB VRAM, 4 encode slots
@@ -68,6 +69,7 @@ func TestGPUAvailabilityCountsActiveReservation(t *testing.T) {
 // hostID filter scopes the view. This is the "stopping releases it, visible in
 // control-plane state" half of the acceptance.
 func TestGPUAvailabilityReleasesOnTerminal(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -102,6 +104,7 @@ func TestGPUAvailabilityReleasesOnTerminal(t *testing.T) {
 // by-path device path once it has (host-observability-2, openapi.yaml
 // GPUAvailability.render_node, required).
 func TestGPUAvailabilityRenderNode(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -127,6 +130,7 @@ func TestGPUAvailabilityRenderNode(t *testing.T) {
 // the way to the caller — an unsampled GPU is UNKNOWN, and rendering that as 0
 // would read as "this GPU is full".
 func TestGPUAvailabilityExposesLiveVram(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

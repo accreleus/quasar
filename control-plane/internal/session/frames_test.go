@@ -71,6 +71,7 @@ func with(body map[string]any, key string, v any) map[string]any {
 }
 
 func TestFramesChunkValidation(t *testing.T) {
+	t.Parallel()
 	big := make([]testRecord, 9363)
 	cases := []struct {
 		name string
@@ -116,6 +117,7 @@ func TestFramesChunkValidation(t *testing.T) {
 }
 
 func TestDecodeFrames(t *testing.T) {
+	t.Parallel()
 	const base = 1_735_689_600_000
 	clock := &telemetry.Clock{ClientOffsetMs: -3.2, UncertaintyMs: 1}
 	event := framesEvent(t, framesBody(base,
@@ -147,6 +149,7 @@ func TestDecodeFrames(t *testing.T) {
 // The browser recorder writes these bytes: "writes the wire's 28 bytes" in
 // web/src/frames/frameRecorder.test.ts.
 func TestDecodeFramesReadsTheBrowsersBytes(t *testing.T) {
+	t.Parallel()
 	const base = 1_735_689_600_000
 	data, err := hex.DecodeString("07000100a0860100688701000c000d001c0060005ea3000000010900")
 	if err != nil {
@@ -171,6 +174,7 @@ func TestDecodeFramesReadsTheBrowsersBytes(t *testing.T) {
 }
 
 func TestDecodeFramesNotMeasuredIsNullAndLongIsSaturated(t *testing.T) {
+	t.Parallel()
 	none := testRecord{seq: math.MaxUint32, key: math.MaxUint32, size: math.MaxUint32, lastArrival: math.MaxUint16,
 		decodeIn: math.MaxUint16, decode: math.MaxUint16, present: math.MaxUint16, lost: math.MaxUint8, repaired: math.MaxUint8}
 	long := testRecord{arrival: 1, present: math.MaxUint16 - 1, lost: math.MaxUint8 - 1}
@@ -194,6 +198,7 @@ func TestDecodeFramesNotMeasuredIsNullAndLongIsSaturated(t *testing.T) {
 }
 
 func TestDecodeFramesWebRTCKeyIsTheRTPTimestamp(t *testing.T) {
+	t.Parallel()
 	body := with(framesBody(1000, testRecord{key: 90_000}), "transport", "webrtc")
 	_, frames, _ := decodeFrames([]telemetry.Event{framesEvent(t, body)}, nil, 0, 2000, 10, 0)
 	if len(frames) != 1 || frames[0].CaptureTsUnixMs != nil || frames[0].RTPTimestamp == nil || *frames[0].RTPTimestamp != 90_000 {
@@ -203,6 +208,7 @@ func TestDecodeFramesWebRTCKeyIsTheRTPTimestamp(t *testing.T) {
 
 // The extremes a client may write: the answer must still be JSON.
 func TestDecodeFramesExtremesStayJSON(t *testing.T) {
+	t.Parallel()
 	r := testRecord{key: math.MaxUint32 - 1, arrival: math.MaxUint32 - 1}
 	body := with(framesBody(maxExactMs, r), "base_capture_us", int64(maxExactMs))
 	for _, offset := range []float64{math.MaxFloat64, -math.MaxFloat64, 0} {
@@ -221,6 +227,7 @@ func TestDecodeFramesExtremesStayJSON(t *testing.T) {
 }
 
 func TestDecodeFramesPagesTheWindow(t *testing.T) {
+	t.Parallel()
 	var records []testRecord
 	for i := range uint32(7) {
 		records = append(records, testRecord{seq: i, arrival: i * 10})
@@ -248,6 +255,7 @@ func TestDecodeFramesPagesTheWindow(t *testing.T) {
 }
 
 func TestTraceFramesHTTP(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -349,6 +357,7 @@ func TestTraceFramesHTTP(t *testing.T) {
 }
 
 func TestTraceFramesAcceptedForTenMinutesAfterTheEnd(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -379,6 +388,7 @@ func TestTraceFramesAcceptedForTenMinutesAfterTheEnd(t *testing.T) {
 // A full session's upload is 16 posts back to back. The limiter is asked before the cap, so the
 // 17th is a 429, or the cap's 409 when the posts took long enough to earn a token back.
 func TestTraceFramesTakesAFullSessionBackToBack(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	_ = seed(t, pool, 4)
@@ -413,6 +423,7 @@ func TestTraceFramesTakesAFullSessionBackToBack(t *testing.T) {
 }
 
 func TestTraceFramesSeventeenthChunkIsConflict(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()

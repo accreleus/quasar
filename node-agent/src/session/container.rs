@@ -190,7 +190,7 @@ fn retain_pending_application(name: String, request: &ApplicationRequest, operat
     retain_pending_application_sources(name, writable_application_sources(request), operation);
 }
 
-fn retain_pending_application_sources(
+pub(crate) fn retain_pending_application_sources(
     name: String,
     writable_sources: BTreeSet<String>,
     operation: String,
@@ -225,10 +225,10 @@ fn clear_pending_application_in(
     }
 }
 
-/// Return the unresolved application operation retaining a writable source. Paths are
-/// compared in the same lexical form used by launch-time exclusion; a path that cannot
-/// take that form can never be a pending key. `Err` means the pending state itself
-/// could not be read — never "no writer".
+/// Return the unresolved application operation retaining a writable source. Matches the
+/// source or a directory above it. Paths are compared in the same lexical form used by
+/// launch-time exclusion; a path that cannot take that form can never be a pending key.
+/// `Err` means the pending state itself could not be read — never "no writer".
 pub(crate) fn pending_writer_for_source(source: &Path) -> Result<Option<String>> {
     let Some(source) = lexical_mount_source(&source.to_string_lossy()) else {
         return Ok(None);
@@ -237,8 +237,22 @@ pub(crate) fn pending_writer_for_source(source: &Path) -> Result<Option<String>>
         .lock()
         .map_err(|_| anyhow!("application pending-operation lock poisoned"))?
         .values()
-        .find(|pending| pending.writable_sources.contains(&source))
+        .find(|pending| {
+            pending
+                .writable_sources
+                .iter()
+                .any(|held| Path::new(&source).starts_with(held))
+        })
         .map(|pending| pending.operation.clone()))
+}
+
+/// Retire one durable operation through the engine, for [`prove_source_teardown`].
+pub(crate) fn abandon_operation(operation: &str) -> Result<()> {
+    let runtime = crate::runtime::configured().map_err(|error| anyhow!(error))?;
+    retry_busy(STOP_PAUSE, || {
+        runtime.abandon_application(operation.to_owned()).wait()
+    })
+    .map_err(|error| anyhow!(error))
 }
 
 /// How many times [`prove_source_teardown`] retries the exact pending operation before
@@ -1520,6 +1534,9 @@ pub struct ContainerSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub mounts: Vec<String>,
+    /// The managed-home root `mounts` was accepted under; `None`: the session's own. It
+    /// stays with the spec.
+    pub home_root: Option<String>,
     pub gpu: bool,
     /// `--security-opt no-new-privileges` (default on). Per-app opt-out for images whose
     /// startup legitimately re-escalates (GOW desktop images sudo in startup);
@@ -3912,9 +3929,17 @@ mod tests {
             Some(operation.into())
         );
         assert_eq!(
-            pending_writer_for_source(Path::new("/managed/rh01-other")).unwrap(),
-            None
+            pending_writer_for_source(Path::new("/managed/rh01-home/.local/share/Steam")).unwrap(),
+            Some(operation.into()),
+            "a writer of a home also holds the directories in it"
         );
+        for other in ["/managed/rh01-other", "/managed/rh01-home-2", "/managed"] {
+            assert_eq!(
+                pending_writer_for_source(Path::new(other)).unwrap(),
+                None,
+                "{other}"
+            );
+        }
 
         clear_pending_application(name, operation);
         assert_eq!(

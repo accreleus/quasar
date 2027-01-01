@@ -10,6 +10,7 @@ import (
 // Both Host reads must explain every active owner without exposing internal
 // identifiers or trusting the table's historical free-form reason text.
 func TestHostReadsServeSafeOrderedAdmissionReasons(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	hostID := seedGateHost(t, pool, "admission-reasons-read", "", -1)

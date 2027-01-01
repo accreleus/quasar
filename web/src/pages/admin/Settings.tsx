@@ -30,7 +30,7 @@ import { PageHeader } from "../../components/PageHeader";
 import { ResourceStates } from "../../components/ResourceStates";
 import { SecretField } from "../../components/SecretField";
 import { SegmentedControl } from "../../components/SegmentedControl";
-import { Switch } from "../../components/TextField";
+import { Switch } from "../../components/Switch";
 import { useResource } from "../../lib/resource/react";
 import { useTheme, type Density, type Theme } from "../../settings/ThemeContext";
 import { inertReasonCopy } from "./library/sourcesDerived";

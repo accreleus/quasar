@@ -14,46 +14,18 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/config"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func jobsTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("pgxpool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	// Every DB test in this repo shares one database (make test-db) and
-	// truncates in setup — see internal/settings/settings_test.go's testDB for
-	// the identical pattern.
-	tables := []string{
-		"job_runs", "jobs", "library_scans", "user_homes", "auth_tokens",
-		"sessions", "user_devices", "invites", "users", "hosts", "instance_settings",
-	}
-	for _, tbl := range tables {
-		if _, err := pool.Exec(ctx, "TRUNCATE TABLE "+tbl+" CASCADE"); err != nil {
-			t.Fatalf("truncate %s: %v", tbl, err)
-		}
-	}
-	return pool
+	return dbtest.Open(t)
 }
 
 // jobsTestConfig builds a minimal-but-real config.Config via config.Load(),

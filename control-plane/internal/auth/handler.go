@@ -525,8 +525,14 @@ func nullableStr(s string) any {
 
 // --- middleware --------------------------------------------------------------
 
+// authUnavailableRetryAfterSeconds is the Retry-After on a 503 returned when
+// RequireAuth cannot verify a bearer token against the database (RFC 9110
+// §10.2.3).
+const authUnavailableRetryAfterSeconds = "5"
+
 // RequireAuth validates the bearer token and injects the user into the request
-// context. Missing/invalid/expired/revoked ⇒ 401.
+// context. Missing/invalid/expired/revoked/disabled ⇒ 401; a store failure ⇒
+// 503 with Retry-After so a transient database fault does not sign clients out.
 func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearerToken(r)
@@ -536,7 +542,13 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 		}
 		user, facts, err := h.svc.store.authenticate(r.Context(), hashToken(token))
 		if err != nil {
-			httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "invalid or expired token")
+			if errors.Is(err, ErrUserNotFound) {
+				httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "invalid or expired token")
+				return
+			}
+			h.logger().WarnContext(r.Context(), "auth: token verification failed", "err", err)
+			w.Header().Set("Retry-After", authUnavailableRetryAfterSeconds)
+			httpx.WriteError(w, http.StatusServiceUnavailable, httpx.CodeInternal, "authentication service temporarily unavailable")
 			return
 		}
 		// Client version gate (#380): after authentication (an unauthenticated

@@ -8,6 +8,7 @@ import (
 )
 
 func TestNewEnrollmentDefaultsSupportedHardwareToAutomatic(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := storeWithMintedTokens(pool, nil)
 	ctx := context.Background()
@@ -70,6 +71,7 @@ func TestNewEnrollmentDefaultsSupportedHardwareToAutomatic(t *testing.T) {
 }
 
 func TestNewEnrollmentSeedsUntouchedHardwareAfterUnrelatedTypedEdit(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	store := storeWithMintedTokens(pool, nil)
@@ -116,6 +118,7 @@ func TestNewEnrollmentSeedsUntouchedHardwareAfterUnrelatedTypedEdit(t *testing.T
 }
 
 func TestCapabilityEchoDoesNotInferAutomaticOnExistingOrEditedHost(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	policy := hostcfg.NewStore(pool)

@@ -3,7 +3,9 @@
 // component's state — the bar readout and each pane subscribe for themselves.
 
 import {
+  Component,
   forwardRef,
+  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -13,6 +15,7 @@ import {
   useState,
 } from "react";
 import type { CSSProperties, ReactNode } from "react";
+import { preloadable } from "../../../lib/preloadable";
 import { useOverlayPreferences } from "../../../settings/OverlayPreferencesContext";
 import type { ScalingMode } from "../../../settings/displayPreferences";
 import { dockLayout, hudShellPin } from "./hudDock";
@@ -22,8 +25,33 @@ import { hudItems } from "./hudItems";
 import { HudBar, type TelemetryRegistrar } from "./HudBar";
 import { Shelf } from "./Shelf";
 import { InputPane } from "./panes/InputPane";
-import { StatsPane } from "./panes/StatsPane";
 import { DisplayPane } from "./panes/DisplayPane";
+
+// StatsPane pulls in the metric manifest (~79 KB raw) and verdict API, which
+// nothing needs until the player opens the Performance stats tab. Preload it
+// once the stream is presenting (idle) or when the shelf opens so opening the
+// tab feels instant without delaying session startup.
+const statsPaneModule = preloadable(() => import("./panes/StatsPane"));
+const StatsPane = statsPaneModule.component("StatsPane");
+
+// Contain chunk-load failures inside the optional Stats tab so a stale deploy
+// or transient network blip never tears down a running stream session.
+export class StatsPaneBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override render() {
+    if (this.state.failed) {
+      return (
+        <p className="muted" role="status">
+          Could not load performance stats. Reload the page to try again.
+        </p>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 /** About 5 s: the strip's 4 s idle grace plus its fade (#647). */
 export const RELEASE_HINT_MS = HUD_IDLE_HIDE_MS + 1000;
@@ -163,7 +191,24 @@ export const Hud = forwardRef<HudHandle, HudProps>(function Hud(props, ref) {
   const onOpenChange = props.onOpenChange;
   useEffect(() => {
     onOpenChange?.(open);
-  }, [open, onOpenChange]);
+    if (open && !props.preview) statsPaneModule.preload();
+  }, [open, onOpenChange, props.preview]);
+
+  // Warm the lazy StatsPane chunk after the first frame paints so opening the
+  // Stats tab later avoids a Suspense stall without competing with session load.
+  useEffect(() => {
+    if (!props.appPresented || props.preview) return;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(() => statsPaneModule.preload(), { timeout: 3000 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => statsPaneModule.preload(), 1500);
+    return () => window.clearTimeout(timer);
+  }, [props.appPresented, props.preview]);
 
   const onRelease = props.onRelease;
   const inputCaptured = props.inputCaptured;
@@ -415,16 +460,20 @@ export const Hud = forwardRef<HudHandle, HudProps>(function Hud(props, ref) {
         );
       case "stats":
         return (
-          <StatsPane
-            register={props.register}
-            tier={props.tier}
-            resolvedCodec={props.resolvedCodec}
-            transport={props.transport}
-            transportFallbackReason={props.transportFallbackReason}
-            transportFallbackCause={props.transportFallbackCause}
-            sessionId={props.sessionId}
-            startedAt={props.startedAt}
-          />
+          <StatsPaneBoundary>
+            <Suspense fallback={null}>
+              <StatsPane
+                register={props.register}
+                tier={props.tier}
+                resolvedCodec={props.resolvedCodec}
+                transport={props.transport}
+                transportFallbackReason={props.transportFallbackReason}
+                transportFallbackCause={props.transportFallbackCause}
+                sessionId={props.sessionId}
+                startedAt={props.startedAt}
+              />
+            </Suspense>
+          </StatsPaneBoundary>
         );
       case "display":
         return (

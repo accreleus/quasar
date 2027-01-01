@@ -123,8 +123,8 @@ type SelfApplier struct {
 	// release_apply provenance and its success evidence, since the row names no
 	// release. Nil fails such an attempt before the send.
 	DeveloperCommit func(ctx context.Context, components []ComponentDigest) (string, error)
-	// VerdictSilence is how long, from the apply deadline on, the actor may give
-	// no answer for a request before the attempt times out.
+	// VerdictSilence is how long the actor may give no answer for a request
+	// before an attempt past its apply deadline times out.
 	VerdictSilence time.Duration
 
 	// DeveloperSchema reads the schema a developer apply's control-plane image
@@ -291,7 +291,7 @@ func (s *SelfApplier) poll(ctx context.Context, a Attempt, requestID string) {
 		return
 	}
 	if s.followVerdict(ctx, a, requestID) == verdictTimeout {
-		s.fail(a.ID, ReasonTimeout, "the recovery actor did not answer for this request within the apply deadline")
+		s.fail(a.ID, ReasonTimeout, "the apply deadline passed, and the recovery actor stopped answering for this request")
 	}
 }
 
@@ -305,8 +305,8 @@ const (
 	// plane it replaces or restores). Nothing was written, so the row stays
 	// open and the next boot's Adopt records the actor's real verdict.
 	verdictShutdown
-	// verdictTimeout: from the apply deadline on, the actor gave no answer for
-	// this request for VerdictSilence. Fail closed, never success.
+	// verdictTimeout: the apply deadline has passed, and the actor gave no answer
+	// for this request for VerdictSilence. Fail closed, never success.
 	verdictTimeout
 )
 
@@ -321,11 +321,15 @@ func attemptStart(a Attempt) time.Time {
 // terminal. While the actor answers a non-terminal state it is waited for past
 // the apply deadline: its own verify and restore timeouts bound the attempt, and
 // a control plane on a slow link may boot after the deadline and still be put
-// back. Only an actor that has not answered for this request, from the deadline
-// on, for VerdictSilence times the attempt out.
+// back. Once the deadline has passed, only an actor that has not answered for
+// this request for VerdictSilence times the attempt out. A restart starts that
+// silence again, so a control plane that never stays up that long keeps the
+// attempt open.
 func (s *SelfApplier) followVerdict(ctx context.Context, a Attempt, requestID string) verdict {
 	deadline := attemptStart(a).Add(s.Deadline)
-	var answered time.Time
+	// Silence is counted from here: an attempt already past its deadline at boot
+	// still gives the actor VerdictSilence to answer.
+	answered := time.Now()
 	for {
 		if cur, err := s.store.Attempt(ctx, a.ID); err == nil && TerminalAttemptState(cur.State) {
 			return verdictResolved
@@ -342,7 +346,7 @@ func (s *SelfApplier) followVerdict(ctx context.Context, a Attempt, requestID st
 			return verdictShutdown
 		}
 		if now := time.Now(); !now.Before(deadline) && now.Sub(answered) >= s.VerdictSilence {
-			s.log.Warn("self-apply: the recovery actor gave no verdict by the apply deadline",
+			s.log.Warn("self-apply: the recovery actor gave no verdict, and the apply deadline has passed",
 				"attempt_id", a.ID, "request_id", requestID)
 			return verdictTimeout
 		}
@@ -438,7 +442,7 @@ func (s *SelfApplier) Adopt(ctx context.Context, a Attempt, wantCommit string) b
 	id := s.Identity()
 	if wantCommit != "" && id.SourceCommit != nil && commitsMatch(*id.SourceCommit, wantCommit) {
 		if s.followVerdict(ctx, a, requestID) == verdictTimeout {
-			s.fail(a.ID, ReasonTimeout, "the recovery actor gave no verdict within the apply deadline; this build is serving but was never verified")
+			s.fail(a.ID, ReasonTimeout, "the apply deadline passed with no verdict from the recovery actor; this build is serving but was never verified")
 		}
 		return true
 	}

@@ -3,37 +3,22 @@ package preparation
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func dbTest(t *testing.T) (*Store, string, Policy) {
 	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, url); err != nil {
-		t.Fatal(err)
-	}
+	pool := dbtest.Open(t)
 	ctx := ConnectionContext(context.Background())
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exec(`TRUNCATE hosts,image_catalog,instance_settings CASCADE`)
 	exec(`INSERT INTO instance_settings(id) VALUES(true)`)
 	exec(`INSERT INTO image_catalog(id,manifest_version,display_name,kind,version,registry_ref,runtime,library_provider,raw) VALUES('steam',1,'Steam','prebuilt','v1','unused','{"managed_home":true}','steam','{}')`)
 	ref := "ghcr.io/accreleus/quasar-steam@sha256:" + strings.Repeat("a", 64)

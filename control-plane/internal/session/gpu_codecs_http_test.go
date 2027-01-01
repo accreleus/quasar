@@ -28,6 +28,7 @@ func decodeGPUsResponse(t *testing.T, resp *http.Response) []gpuAvailabilityBody
 }
 
 func TestHostGPUsEndpointServesCodecs(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	s := seed(t, pool, 4)

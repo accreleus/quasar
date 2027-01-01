@@ -36,6 +36,7 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestWebTransportReport(t *testing.T) {
+	t.Parallel()
 	good := `{"port":4433,"addresses":["192.0.2.10","2001:db8::10"],"protos":[1],"certificates":[
 		{"sha256":"` + b64('a') + `","not_before":"2026-11-06T00:00:00Z","not_after":"2026-11-19T00:00:00Z"},
 		{"sha256":"` + b64('b') + `","not_before":"2026-11-16T00:00:00Z","not_after":"2026-11-29T00:00:00Z"}]}`
@@ -64,6 +65,7 @@ func TestWebTransportReport(t *testing.T) {
 
 // The address becomes part of a URL the browser opens: only literal, routable IPs get through.
 func TestWebTransportReportKeepsOnlyUsableAddressesAndCertificates(t *testing.T) {
+	t.Parallel()
 	var many []string
 	for i := 1; i <= 12; i++ {
 		many = append(many, "192.0.2."+string(rune('0'+i%10))+"0")
@@ -96,6 +98,7 @@ func TestWebTransportReportKeepsOnlyUsableAddressesAndCertificates(t *testing.T)
 
 // A report without WebTransport clears what an earlier one stored: replaced wholesale.
 func TestUpsertHostWebTransportReplacesWholesale(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,34 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/actorsocket"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/jobs"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
 )
 
-// TEST_DATABASE_URL-gated, like every other DB-backed suite here: `make test-db`
-// provisions it. -p 1 is mandatory — these truncate.
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `TRUNCATE platform_releases, hosts, instance_settings, users CASCADE`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 // fakeSource stands in for GitHub. listErr fails the whole pass; a listing whose
@@ -103,6 +81,7 @@ func twoReleaseSource() *fakeSource {
 }
 
 func TestDetectRecordsNewReleasesAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -171,6 +150,7 @@ func TestDetectRecordsNewReleasesAndIsIdempotent(t *testing.T) {
 }
 
 func TestDetectKeepsExistingRowsWhenTheSourceIsUnreachable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -192,6 +172,7 @@ func TestDetectKeepsExistingRowsWhenTheSourceIsUnreachable(t *testing.T) {
 }
 
 func TestDetectCountsAnInvalidManifestAndStillRecordsTheGoodRelease(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -216,6 +197,7 @@ func TestDetectCountsAnInvalidManifestAndStillRecordsTheGoodRelease(t *testing.T
 }
 
 func TestDetectRefusesAManifestDisagreeingWithItsTag(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -233,6 +215,7 @@ func TestDetectRefusesAManifestDisagreeingWithItsTag(t *testing.T) {
 }
 
 func TestStoreHostsProjectsIdentityAndDerivesKnown(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -264,6 +247,7 @@ func TestStoreHostsProjectsIdentityAndDerivesKnown(t *testing.T) {
 // The recovery actor's commit, which orders a host attempt actor first (#362), is
 // read both into the view's identity and on its own for the register hook.
 func TestStoreReadsTheHostsRecoveryActorCommit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -314,6 +298,7 @@ func mustExec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 // #824: a refused signature takes the invalid-manifest path: counted, named in
 // the run summary, not stored.
 func TestDetectCountsARefusedSignatureAndStoresNothingForIt(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	store := NewStore(pool)
@@ -338,6 +323,7 @@ func TestDetectCountsARefusedSignatureAndStoresNothingForIt(t *testing.T) {
 // A3 (#824): a refusal quoting a long unknown field name still lets the
 // detection run record a terminal outcome, beside the notify and auto-apply keys.
 func TestDetectRunWithALongSignatureDiagnosticStillRecordsATerminalRun(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `TRUNCATE jobs CASCADE`); err != nil {

@@ -68,6 +68,7 @@ func clearSessionActivity(t *testing.T, pool *pgxpool.Pool) {
 // TestLaunchIsAudited drives the real HTTP route: the actor is the bearer
 // identity, and only the handler has it.
 func TestLaunchIsAudited(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	ctx := context.Background()
@@ -133,6 +134,7 @@ func TestLaunchIsAudited(t *testing.T) {
 // TestAgentReportedFailureIsAudited: the agent's terminal failure edge, with no
 // actor and the machine-readable classification in details.
 func TestAgentReportedFailureIsAudited(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -194,6 +196,7 @@ func TestAgentReportedFailureIsAudited(t *testing.T) {
 // audit write into a constraint violation and the failure vanishes from the feed
 // — exactly the row an operator most needs.
 func TestOversizedFailureDetailStillRecords(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -232,6 +235,7 @@ func TestOversizedFailureDetailStillRecords(t *testing.T) {
 // exist and the session row's error_message is the only other copy, so the
 // bounded reason is what makes the feed row actionable.
 func TestControlPlaneFailureIsAudited(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

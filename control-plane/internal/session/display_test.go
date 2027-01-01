@@ -24,6 +24,7 @@ func i32(v int32) *int32 { return &v }
 // TestValidateDisplayUpdate pins the 400 rules from control-api.md against a
 // session whose pinned stream is 1280x720.
 func TestValidateDisplayUpdate(t *testing.T) {
+	t.Parallel()
 	sess := Session{Width: 1280, Height: 720}
 
 	cases := []struct {
@@ -103,6 +104,7 @@ func errCode(t *testing.T, resp *http.Response) string {
 // TestDisplayUpdateAccepted: a valid update on a running session is relayed with
 // the contract's field names and answered 202 with the (unchanged) session.
 func TestDisplayUpdateAccepted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, disp := newDisplayServer(t, pool, true)
 	ctx := context.Background()
@@ -159,6 +161,7 @@ func TestDisplayUpdateAccepted(t *testing.T) {
 // TestDisplayUpdateRejectedByAgent: ack{ok:false} ⇒ 409 display_update_rejected,
 // and the session is left running exactly as it was.
 func TestDisplayUpdateRejectedByAgent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, disp := newDisplayServer(t, pool, false)
 	disp.ackErr = "display_update_rejected: ring not resizable"
@@ -195,6 +198,7 @@ func TestDisplayUpdateRejectedByAgent(t *testing.T) {
 // 409 display_update_rejected, session untouched — and before ackSendErr existed
 // the fake dispatcher could not reach this path at all.
 func TestDisplayUpdateUndeliverable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, disp := newDisplayServer(t, pool, true) // ackOK true: the SEND fails, not the ack
 	disp.ackSendErr = errors.New("agent not connected")
@@ -235,6 +239,7 @@ func TestDisplayUpdateUndeliverable(t *testing.T) {
 // silently become 500s — and, worse, the reverse regression (a catch-all 400)
 // would serve raw store/driver error text to clients.
 func TestUpdateDisplayWrapsInvalid(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -257,6 +262,7 @@ func TestUpdateDisplayWrapsInvalid(t *testing.T) {
 // fixture: 400 (odd width), 403 (non-owner), 404 (unknown id), 409
 // session_not_running.
 func TestDisplayUpdateStatusContract(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _ := newDisplayServer(t, pool, true)
 	ctx := context.Background()

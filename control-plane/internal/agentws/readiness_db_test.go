@@ -25,6 +25,7 @@ func rawReadiness(t *testing.T, pool *pgxpool.Pool, hostID string) ([]byte, *str
 // remediation text, which IS the product of the feature. A red row with no fix
 // is the state this whole mechanism exists to replace.
 func TestUpsertHostReadinessStoresTheWholeCheckSet(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -78,6 +79,7 @@ func TestUpsertHostReadinessStoresTheWholeCheckSet(t *testing.T) {
 // A payload that could not possibly render is kept OUT of the hosts row — but
 // validation must reject only that, never an unfamiliar vocabulary.
 func TestUpsertHostReadinessRejectsOnlyMalformedPayloads(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -128,6 +130,7 @@ func TestUpsertHostReadinessRejectsOnlyMalformedPayloads(t *testing.T) {
 // must not move the freshness stamp either — a stale set presented as fresh is
 // worse than a stale set that says so.
 func TestUpsertHostReadinessKeepsPriorValueWhenAbsent(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -158,6 +161,7 @@ func TestUpsertHostReadinessKeepsPriorValueWhenAbsent(t *testing.T) {
 // An EXPLICIT empty array is a real report ("I ran the checks, nothing to say")
 // and must overwrite — distinct from the nil/absent case above.
 func TestUpsertHostReadinessEmptyArrayOverwrites(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -180,6 +184,7 @@ func TestUpsertHostReadinessEmptyArrayOverwrites(t *testing.T) {
 // status value, and extra keys, must survive rather than being dropped. The
 // check set is agent-owned by design.
 func TestCapacityReadinessDecodeIsForwardCompatible(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`{"type":"capacity","host":{"cpu_cores":8,"mem_mb":16000},
 		"readiness":[{"id":"future_check","status":"warn","summary":"s","remediation":"r","extra":1}]}`)
 	var cap CapacityMsg
@@ -204,6 +209,7 @@ func TestCapacityReadinessDecodeIsForwardCompatible(t *testing.T) {
 // what drives keep-if-absent, and an empty-but-non-nil slice here would silently
 // blank every pre-amendment agent's stored set.
 func TestCapacityWithoutReadinessDecodesToNil(t *testing.T) {
+	t.Parallel()
 	var cap CapacityMsg
 	if err := json.Unmarshal([]byte(`{"type":"capacity","host":{"cpu_cores":8,"mem_mb":16000}}`), &cap); err != nil {
 		t.Fatalf("decode: %v", err)
@@ -217,6 +223,7 @@ func TestCapacityWithoutReadinessDecodesToNil(t *testing.T) {
 // JSON `null` must not be able to destroy a good stored check set — nor stamp
 // readiness_reported_at, which would present the destruction as fresh evidence.
 func TestReadinessNullDoesNotDestroyAStoredReport(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)

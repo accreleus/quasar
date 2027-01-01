@@ -39,6 +39,7 @@ func (l *lockedLog) contains(s string) bool {
 }
 
 func TestRejectedIdleHeartbeatKeepsSocketAndStartingSession(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	logs := &lockedLog{}

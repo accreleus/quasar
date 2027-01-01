@@ -24,6 +24,7 @@ func relayFailureCase(t *testing.T) (*Store, *fakeDispatcher, *Coordinator, seed
 // #753: the agent's `bye` after a game exit rides on a `stopping` row. A browser socket
 // too stuck to take it must not stop the session again or fail it: the agent ends it.
 func TestSignalingRelayFailureLeavesAStoppingSessionToFinish(t *testing.T) {
+	t.Parallel()
 	store, disp, coord, s, id := relayFailureCase(t)
 	ctx := context.Background()
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: id, State: "stopping", Detail: "game exited"})
@@ -46,6 +47,7 @@ func TestSignalingRelayFailureLeavesAStoppingSessionToFinish(t *testing.T) {
 
 // The guard is that narrow: a running session whose relay fails is still stopped and failed.
 func TestSignalingRelayFailureStillFailsARunningSession(t *testing.T) {
+	t.Parallel()
 	store, disp, coord, s, id := relayFailureCase(t)
 	ctx := context.Background()
 
@@ -64,6 +66,7 @@ func TestSignalingRelayFailureStillFailsARunningSession(t *testing.T) {
 // first, agent-api.md §session_state). Losing that bye ends nothing: the agent's
 // own report follows.
 func TestSignalingRelayFailureOnTheAgentsByeLeavesTheSession(t *testing.T) {
+	t.Parallel()
 	store, disp, coord, s, id := relayFailureCase(t)
 	ctx := context.Background()
 

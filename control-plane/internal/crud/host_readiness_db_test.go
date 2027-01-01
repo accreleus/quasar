@@ -14,6 +14,7 @@ import (
 )
 
 func TestHostReadinessRoundTripsThroughTheHostReadPath(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()
@@ -118,6 +119,7 @@ func TestHostReadinessRoundTripsThroughTheHostReadPath(t *testing.T) {
 // before it reaches this column, so together the two tests cover the whole
 // path.
 func TestAmendment11ReadinessServedVerbatimByTheHostReadPath(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()

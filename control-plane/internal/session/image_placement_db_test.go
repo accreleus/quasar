@@ -87,6 +87,7 @@ func imageLaunch(s seedIDs, image string) CreateParams {
 // Deleting imageReadySQL from the candidate query fails this test on the first
 // assertion.
 func TestPlacementSkipsHostWithoutReadyImage(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8) // host-1: 8 slots — the spread winner absent any filter
@@ -146,6 +147,7 @@ func TestPlacementSkipsHostWithoutReadyImage(t *testing.T) {
 }
 
 func TestPlacementRejectsReadyImageWhileCleanupFenceRemovesIt(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -175,6 +177,7 @@ func TestPlacementRejectsReadyImageWhileCleanupFenceRemovesIt(t *testing.T) {
 }
 
 func TestLaunchWaitsForConcurrentImageCleanupFence(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -222,6 +225,7 @@ func TestLaunchWaitsForConcurrentImageCleanupFence(t *testing.T) {
 // A cleanup attempt survives adoption and catalog pruning. An app can still
 // launch that exact ref, so its reservation must wait for the durable fence.
 func TestLaunchWaitsForPrunedImageCleanupFence(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -299,6 +303,7 @@ func TestLaunchWaitsForPrunedImageCleanupFence(t *testing.T) {
 }
 
 func TestLaunchRechecksReadinessAfterCleanupReleasesFence(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -352,6 +357,7 @@ func TestLaunchRechecksReadinessAfterCleanupReleasesFence(t *testing.T) {
 }
 
 func TestLaunchLocksEveryManagedImageIDSharingAReference(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2)
@@ -418,6 +424,7 @@ func TestLaunchLocksEveryManagedImageIDSharingAReference(t *testing.T) {
 // ii.registry_ref directly must keep filtering on the frozen adopted ref
 // regardless of where the catalog's offer has since moved.
 func TestPlacementFiltersAfterCatalogRefDrift(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -459,6 +466,7 @@ func TestPlacementFiltersAfterCatalogRefDrift(t *testing.T) {
 // not change one thing about how those place — even while a catalog image sits
 // not-ready on the very same hosts.
 func TestPlacementIgnoresNonCatalogImage(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -483,6 +491,7 @@ func TestPlacementIgnoresNonCatalogImage(t *testing.T) {
 // this instance has not adopted must not gate placement either. The catalog is
 // an offer; only installed_images is a commitment.
 func TestPlacementIgnoresUninstalledCatalogImage(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -541,6 +550,7 @@ func setHostImageFor(t *testing.T, pool *pgxpool.Pool, hostID, imageID, state, v
 // a prebuilt app at a registry ref) must be matched against
 // installed_images.local_tag, not registry_ref — imageReadySQL's OR clause.
 func TestPlacementMatchesTemplateLocalTag(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -573,6 +583,7 @@ func TestPlacementMatchesTemplateLocalTag(t *testing.T) {
 // TestLaunchAppImageResolution proves the value the launcher feeds the filter
 // comes from the effective runtime spec — no DB needed for the parse itself.
 func TestLaunchAppImageResolution(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		spec string
@@ -597,6 +608,7 @@ func TestLaunchAppImageResolution(t *testing.T) {
 // the app's image failed on every host says so in the launcher's log (#429);
 // an absent image elsewhere is not counted as failed.
 func TestNoHostRejectionCountsHostsWhoseAppImageFailed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

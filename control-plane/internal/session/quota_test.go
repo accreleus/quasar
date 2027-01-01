@@ -22,6 +22,7 @@ func setQuota(t *testing.T, pool *pgxpool.Pool, userID string, limit int) {
 // TestQuotaDenyAtLimit: a user whose active-session count reaches max_concurrent_sessions
 // is rejected with ErrSessionQuotaExceeded; stopping one session allows the next launch.
 func TestQuotaDenyAtLimit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	// Large encode-slot count so GPU capacity is never the binding constraint.
@@ -62,6 +63,7 @@ func TestQuotaDenyAtLimit(t *testing.T) {
 
 // TestQuotaAllowBelowLimit: a user with limit=2 can hold two active sessions.
 func TestQuotaAllowBelowLimit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 10)
@@ -83,6 +85,7 @@ func TestQuotaAllowBelowLimit(t *testing.T) {
 
 // TestQuotaPerUserIsolation: user A exhausting their quota must not block user B.
 func TestQuotaPerUserIsolation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()

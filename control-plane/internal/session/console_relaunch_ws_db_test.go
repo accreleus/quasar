@@ -20,6 +20,7 @@ import (
 )
 
 func TestConsoleRelaunchFollowsTheHomeProofOnTheSameSocket(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	logs := &lockedLog{}

@@ -117,6 +117,7 @@ func (l lazyTemplateLaunch) assertNeverAssigned(t *testing.T) {
 // An operator receives the existing 201/assigned response while the selected
 // template builds. Assignment cannot outrun verified image preparation.
 func TestOperatorLazyTemplateLaunchWaitsBeforeAssign(t *testing.T) {
+	t.Parallel()
 	l := startLazyTemplateLaunch(t)
 	close(l.prep.release)
 	select {
@@ -132,6 +133,7 @@ func TestOperatorLazyTemplateLaunchWaitsBeforeAssign(t *testing.T) {
 // A control-plane restart or agent reconnect during the build reaps the
 // undispatched assigned row. The waiter must not resurrect it.
 func TestLazyTemplateWaitEndsOnAgentReconnect(t *testing.T) {
+	t.Parallel()
 	l := startLazyTemplateLaunch(t)
 	l.coord.AgentReconnected(context.Background(), l.hostID)
 	sess, err := l.store.Get(context.Background(), l.sessionID)
@@ -144,6 +146,7 @@ func TestLazyTemplateWaitEndsOnAgentReconnect(t *testing.T) {
 
 // A stop during the build cancels the wait and sends no assignment.
 func TestLazyTemplateWaitEndsOnStop(t *testing.T) {
+	t.Parallel()
 	l := startLazyTemplateLaunch(t)
 	if _, err := l.coord.Stop(context.Background(), l.sessionID, "user"); err != nil {
 		t.Fatal(err)
@@ -161,6 +164,7 @@ func TestLazyTemplateWaitEndsOnStop(t *testing.T) {
 // must end before the preparation is released: only the cancelled wait's
 // error path may end it.
 func TestLazyTemplateWaitEndsOnStopWithoutTheLedger(t *testing.T) {
+	t.Parallel()
 	l := startLazyTemplateLaunch(t, &scriptedHomeEpoch{capable: false, queued: true, result: agentws.AckResult{OK: true}})
 	if _, err := l.coord.Stop(context.Background(), l.sessionID, "user"); err != nil {
 		t.Fatal(err)
@@ -188,6 +192,7 @@ func TestLazyTemplateWaitEndsOnStopWithoutTheLedger(t *testing.T) {
 // budgets.assign_timeout_s is null while the image is prepared and the sum of the
 // coordinator's waits once the assign begins (control-api.md §Session lifecycle fields).
 func TestAssignTimeoutServedOnceTheAssignBegins(t *testing.T) {
+	t.Parallel()
 	l := startLazyTemplateLaunch(t)
 	ctx := context.Background()
 	read := func() (Session, *int) {
@@ -225,6 +230,7 @@ func TestAssignTimeoutServedOnceTheAssignBegins(t *testing.T) {
 // The assign retries call startAssignClock again: only the first call may bump
 // the revision, and a session's end drops its entry.
 func TestStartAssignClockBumpsOnceAndIsForgotten(t *testing.T) {
+	t.Parallel()
 	l := startLazyTemplateLaunch(t) // preparation held: nothing else writes the row
 	ctx := context.Background()
 	revision := func() int64 {

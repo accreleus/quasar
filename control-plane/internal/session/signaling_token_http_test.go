@@ -10,6 +10,7 @@ import (
 // TestSignalingTokenOwnerOnly: an admin may read or stop another user's session
 // but must not mint a token that attaches to its stream (#496, control-api.md).
 func TestSignalingTokenOwnerOnly(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -53,6 +54,7 @@ func TestSignalingTokenOwnerOnly(t *testing.T) {
 // its host agent is away, where a live one gets the retryable 503. `pending` passes the state
 // check and is refused by the mint itself, the branch a stop landing in between also takes.
 func TestSignalingTokenRefusedWhenNotReconnectable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		state     string
 		agentHere bool
@@ -94,6 +96,7 @@ func TestSignalingTokenRefusedWhenNotReconnectable(t *testing.T) {
 // TestReconnectableAgreesWithTheMints (#1848): `reconnectable` on a session read
 // predicts what each token route answers, in every state, agent connected or away.
 func TestReconnectableAgreesWithTheMints(t *testing.T) {
+	t.Parallel()
 	mintable := map[State]bool{StateAssigned: true, StateStarting: true, StateRunning: true}
 	for _, state := range []State{StatePending, StateAssigned, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
 		for _, agentHere := range []bool{true, false} {

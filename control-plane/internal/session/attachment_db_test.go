@@ -26,6 +26,7 @@ func triState(b *bool) string {
 
 // The contract's state table, row by row.
 func TestDeriveAttachment(t *testing.T) {
+	t.Parallel()
 	socket := lifecycleLocal{Attached: true, AttachedDevice: "dev"}
 	none := lifecycleLocal{}
 	reporting := lifecycleLocal{ClientKnown: true}
@@ -72,6 +73,7 @@ func TestDeriveAttachment(t *testing.T) {
 
 // this_device is a comparison only for the owner, and only when both sides have a binding.
 func TestAttachmentForCaller(t *testing.T) {
+	t.Parallel()
 	yes, no := true, false
 	for _, tc := range []struct {
 		name                         string
@@ -136,6 +138,7 @@ func (r *fakeRelay) attach(deviceID string) (detach func()) {
 // attached follows the relay's current socket through attach, takeover, a host
 // disconnect, a restart and the session's end; each change is a new revision.
 func TestAttachmentFollowsTheSocket(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -210,6 +213,7 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 // The two sockets of a takeover record from two goroutines: whichever order they run in, the
 // takeover never reads as nobody attached, and no socket outlives itself in the record.
 func TestAttachmentTakeoverInAnyOrder(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	sess := runningSession(t, store, s)
 	relay := &fakeRelay{coord: coord, sessionID: sess.ID}
@@ -242,6 +246,7 @@ func TestAttachmentTakeoverInAnyOrder(t *testing.T) {
 // A change whose revision bump fails is undone, so no value is served under a revision that
 // served another; a client whose device cannot be read reads unknown, not the old "no client".
 func TestAttachmentWhenTheDatabaseFails(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -295,6 +300,7 @@ func TestAttachmentWhenTheDatabaseFails(t *testing.T) {
 // A socket that closes while one revision write fails is still recorded as gone.
 // Red when: settle() in ClientAttached is called once instead of retried.
 func TestAttachmentRetriesAFailedRevisionBump(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -328,6 +334,7 @@ func TestAttachmentRetriesAFailedRevisionBump(t *testing.T) {
 
 // A WebTransport session's attachment follows its host's media_client reports.
 func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
+	t.Parallel()
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
@@ -465,6 +472,7 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 
 // A signaling token remembers the device that minted it; a deleted device reads as none.
 func TestSignalingTokenCarriesItsDevice(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -513,6 +521,7 @@ func TestSignalingTokenCarriesItsDevice(t *testing.T) {
 // Every caller gets its own this_device, and no session read carries a device's id, key,
 // name or user agent, for the owner or for an admin.
 func TestAttachmentNeverServesADeviceIdentity(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := t.Context()
 	store := NewStore(pool)
