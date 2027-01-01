@@ -253,6 +253,12 @@ pub(super) fn cpb_size_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     (bitrate_kbps / fps).max(1)
 }
 
+/// NVENC's `vbv-buffer-size`: two frames. With one, H.264 at 1080p60 sent 93 % of an
+/// 8 Mbit/s target; with two, 99.7 % (#1810).
+pub(super) fn nvenc_vbv_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
+    cpb_size_kbits(bitrate_kbps, fps).saturating_mul(2)
+}
+
 /// VA element-name prefix for a DRM render node, e.g. `/dev/dri/renderD129` →
 /// `Some("varenderD129")`; `None` for a non-DRM value like `"software"`. The VA
 /// plugin registers a device-specific element per GPU; selecting it pins encode to
@@ -924,9 +930,9 @@ pub(super) fn make_nvenc_encoder(
         set_non_ref_p(&props);
     }
 
-    // Single-frame VBV cap (SO-02): smooth the bitstream into the WebRTC pacer so an
+    // Two-frame VBV cap (SO-02): smooth the bitstream into the WebRTC pacer so an
     // IDR/scene-cut frame can't spike and collapse congestion control (#68 family).
-    let vbv = cpb_size_kbits(bitrate_kbps, fps);
+    let vbv = nvenc_vbv_kbits(bitrate_kbps, fps);
     props.set("vbv-buffer-size", &vbv.to_string()); // kbits
 
     // AS-07 content-adaptive quantisation. aq-strength only acts when
@@ -976,7 +982,7 @@ pub(super) fn make_nvenc_encoder(
     tracing::info!(
         "NVENC hardware encoder: {factory} (codec={codec_str}, {bitrate_kbps} kbps, preset=p4, \
          tune=ultra-low-latency, rate-control={effective_rc}, b-frames=0, gop-size={gop}, aud=false, \
-         vbv-buffer-size={vbv} kbits (1-frame), spatial-aq=true, aq-strength=10, rc-lookahead=0, \
+         vbv-buffer-size={vbv} kbits (2-frame), spatial-aq=true, aq-strength=10, rc-lookahead=0, \
          repeat-sequence-header={}, cuda-device-id={cuda_device_id}, CUDAMemory NV12 in)",
         codec != Codec::H264
     );
