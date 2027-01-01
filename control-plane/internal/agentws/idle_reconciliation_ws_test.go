@@ -18,6 +18,7 @@ import (
 )
 
 func TestFailedJournalBeginReleasesAuthenticatedConnection(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	// A missing boot row deterministically fails BeginJournalReconciliation
 	// after registration but before the capacity handshake.
@@ -99,6 +100,7 @@ func (l *lockedLog) count(s string) int {
 // #515: a boot fence written by a process that never serves the agents is
 // released on the connection the serving control plane already holds.
 func TestForeignBootFenceReconcilesOnLiveConnection(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	store := hostcfg.NewStore(pool)
@@ -207,6 +209,7 @@ func TestForeignBootFenceReconcilesOnLiveConnection(t *testing.T) {
 // #515: an adoption that binds the journal but cannot queue its inventory
 // request is retried at the next heartbeat, never left holding the host.
 func TestAdoptedJournalWithUnsentRequestIsRetried(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	store := hostcfg.NewStore(pool)
@@ -316,6 +319,7 @@ func TestAdoptedJournalWithUnsentRequestIsRetried(t *testing.T) {
 // #515: the answer to an inventory the adoption replaced is dropped, and only
 // that one: the same id a second time is a violation again.
 func TestSupersededInventoryPageIsDroppedOnce(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	store := hostcfg.NewStore(pool)

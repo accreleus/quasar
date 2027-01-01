@@ -3,11 +3,11 @@ package storage
 import (
 	"context"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -37,7 +37,7 @@ func TestEnsureHomeDoesNotNeedASecondPoolConnection(t *testing.T) {
 	if _, err := pool.Exec(context.Background(), `UPDATE hosts SET effective_settings='{"home_root":"/srv/homes"}'::jsonb WHERE id=$1::uuid`, hostID); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	cfg, err := pgxpool.ParseConfig(dbtest.URLFor(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -41,8 +41,8 @@ type profileJSON struct {
 	Playout0Ms                    int32        `json:"playout0_ms"`
 	Visibility                    string       `json:"visibility"`
 	UsedBy                        []ProfileRef `json:"used_by,omitempty"`
-	// SessionCount: how many sessions resolved to this rung. sessions.stream_profile_id
-	// is a NO ACTION FK, so any historical session blocks delete; omitted when zero.
+	// SessionCount: how many sessions resolved to this rung. Information only, it does
+	// not block delete; omitted when zero.
 	SessionCount int `json:"session_count,omitempty"`
 	// Warnings reuses the launch-profile writeWarning shape (launch_profiles_handler.go),
 	// same {code,message} key. omitempty: only the admin codec-change PATCH populates it.
@@ -386,7 +386,7 @@ func (h *Handler) handleAdminCreateStreamProfile(w http.ResponseWriter, r *http.
 	}
 	created, err := h.store.CreateStreamProfile(r.Context(), p)
 	if errors.Is(err, ErrProfileExists) {
-		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "a stream profile with that id already exists")
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "that id is already taken, by a stream profile in the list or a deleted one; choose another id")
 		return
 	}
 	if err != nil {
@@ -401,9 +401,13 @@ func (h *Handler) handleAdminCreateStreamProfile(w http.ResponseWriter, r *http.
 
 func (h *Handler) handleAdminPatchStreamProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	current, err := h.store.GetStreamProfile(r.Context(), id)
-	if err != nil {
+	current, err := h.store.GetLiveStreamProfile(r.Context(), id)
+	if errors.Is(err, ErrProfileUnknown) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "stream profile not found")
+		return
+	}
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not read stream profile")
 		return
 	}
 
@@ -441,6 +445,10 @@ func (h *Handler) handleAdminPatchStreamProfile(w http.ResponseWriter, r *http.R
 	}
 
 	updated, err := h.store.UpdateStreamProfile(r.Context(), current)
+	if errors.Is(err, ErrProfileUnknown) {
+		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "stream profile not found")
+		return
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not save stream profile")
 		return
@@ -526,10 +534,8 @@ func plural(n int, one, many string) string {
 	return many
 }
 
-// handleAdminDeleteStreamProfile removes a rung. Refuse-if-in-use: 409 while any
-// launch profile lists it or any session resolved to it. The disabled UI button
-// is UX only; the FK backstop (launch_profile_rungs RESTRICT, sessions NO ACTION)
-// turns a miss here into a 500, not this 409.
+// handleAdminDeleteStreamProfile retires a rung: 409 while any launch profile lists
+// it, never because of sessions. The disabled UI button is UX only.
 func (h *Handler) handleAdminDeleteStreamProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	// Read the name before delete (nothing left to name after); a failed read just
@@ -551,10 +557,7 @@ func (h *Handler) handleAdminDeleteStreamProfile(w http.ResponseWriter, r *http.
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "stream profile not found")
 	case errors.Is(err, ErrProfileInUse):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict,
-			"stream profile is still referenced: it is listed by a launch profile, or past sessions "+
-				"recorded it as the rung they resolved to. Remove it from every launch profile; a rung "+
-				"named by session history can never be deleted, because that history records what each "+
-				"session actually got.")
+			"stream profile is still listed by a launch profile. Remove it from every launch profile first.")
 	default:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not delete stream profile")
 	}

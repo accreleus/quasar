@@ -17,6 +17,7 @@ import (
 // issued or an attempt the journal inventory bound, never on the connection
 // identity alone.
 func TestPolicyGrantMatchesOnlyIssuedOrInventoriedAttempts(t *testing.T) {
+	t.Parallel()
 	c := &conn{hostID: "h", bootIncarnation: "boot", connectionIncarnation: "conn"}
 	offer := &hostcfg.PolicyOffer{AttemptID: "issued", HostID: "h", BootIncarnation: "boot", ConnectionIncarnation: "conn",
 		Group: "gop", Revision: "3", ContentSHA256: "d", Scope: "next_session"}
@@ -47,6 +48,7 @@ func TestPolicyGrantMatchesOnlyIssuedOrInventoriedAttempts(t *testing.T) {
 // #498: a fabricated attempt id in an accepted-type phase must not enter
 // policyOutstanding; the issued grant still applies.
 func TestUnissuedNextSessionAttemptIsRefused(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -96,6 +98,7 @@ func TestUnissuedNextSessionAttemptIsRefused(t *testing.T) {
 // #498: an admin policy save issues its offer through the connection, so the
 // agent's answer to that offer is accepted.
 func TestHTTPPolicySaveOfferIsAccepted(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()

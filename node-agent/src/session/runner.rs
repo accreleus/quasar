@@ -6019,6 +6019,11 @@ fn perform_swap(
 ) -> Result<SwapOutcome, SwapFailure> {
     let sink = ipsink_name(session_id, gen);
     let cname = app_container_name(session_id, gen);
+    // `AppSource::launch` validates these too; a refusal here costs the running app nothing.
+    if let Some(spec) = &req.container {
+        super::home::validate_nested_mounts(spec, &cfg.home_root)
+            .map_err(|e| SwapFailure::rolled_back(format!("{e:#}")))?;
+    }
     let mut new_source = AppSource::new(cfg, session_id, &sink, &cname, res, req.container)
         .map_err(|e| SwapFailure::rolled_back(format!("build new source: {e:#}")))?;
     // Hold the replacement container back until the outgoing one has exited (step 2).

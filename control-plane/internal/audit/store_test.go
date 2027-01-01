@@ -3,32 +3,15 @@ package audit
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 func testStore(t *testing.T) *Store {
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, url); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := pgxpool.New(context.Background(), url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(context.Background(), "DELETE FROM admin_activity"); err != nil {
-		t.Fatal(err)
-	}
-	return NewStore(pool)
+	t.Helper()
+	return NewStore(dbtest.Open(t))
 }
 
 func TestRecordAndPaginate(t *testing.T) {

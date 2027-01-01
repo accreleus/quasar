@@ -13,11 +13,49 @@
 # deploy/pins.env:
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 RUN apk add --no-cache musl-dev
-COPY node-agent /src/node-agent
+# Isolated inputs + dependency pre-build (#10a): copy only workspace manifests and
+# the two crates quasar-recovery depends on (quasar-runtime + quasar-recovery), so
+# edits under node-agent/src or other crates never invalidate this image, and
+# recovery-only edits reuse all compiled third-party crates.
+COPY node-agent/Cargo.toml node-agent/Cargo.lock /src/node-agent/
+COPY node-agent/crates/quasar-runtime/Cargo.toml /src/node-agent/crates/quasar-runtime/
+COPY node-agent/crates/quasar-recovery/Cargo.toml /src/node-agent/crates/quasar-recovery/
+COPY node-agent/crates/quasar-launch-watch/Cargo.toml /src/node-agent/crates/quasar-launch-watch/
+COPY node-agent/crates/quasar-launch-helper/Cargo.toml /src/node-agent/crates/quasar-launch-helper/
+COPY node-agent/crates/gst-pyrowave/Cargo.toml /src/node-agent/crates/gst-pyrowave/
+RUN --mount=type=cache,id=quasar-musl-cargo-registry,target=/usr/local/cargo/registry,sharing=private \
+    set -eu \
+    && cd /src/node-agent \
+    && mkdir -p src crates/quasar-runtime/src crates/quasar-recovery/src \
+                crates/quasar-launch-watch/src crates/quasar-launch-helper/src \
+                crates/gst-pyrowave/src \
+    && printf '' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf '' > crates/quasar-runtime/src/lib.rs \
+    && printf '' > crates/quasar-recovery/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/quasar-recovery/src/main.rs \
+    && printf '' > crates/quasar-launch-watch/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/quasar-launch-helper/src/main.rs \
+    && printf '' > crates/gst-pyrowave/src/lib.rs \
+    && awk ' \
+         function flush() { if (sec!="") { p=(path!="" ? path : (sec=="bench" ? "benches/" name ".rs" : "tests/" name ".rs")); if (p!="") print p } sec=""; name=""; path="" } \
+         /^\[/ { flush(); if ($0 ~ /^\[\[bench\]\]/) sec="bench"; else if ($0 ~ /^\[\[test\]\]/) sec="test"; next } \
+         sec!="" && /^name[[:space:]]*=/ { s=$0; sub(/^[^"]*"/, "", s); sub(/".*/, "", s); name=s } \
+         sec!="" && /^path[[:space:]]*=/ { s=$0; sub(/^[^"]*"/, "", s); sub(/".*/, "", s); path=s } \
+         END { flush() } \
+       ' Cargo.toml | while IFS= read -r p; do \
+         mkdir -p "$(dirname "$p")" && printf 'fn main() {}\n' > "$p"; \
+       done \
+    && cargo build --release --locked -p quasar-recovery --bin quasar-recovery \
+    && cargo clean --release --workspace \
+    && rm -rf crates/quasar-runtime/src crates/quasar-recovery/src
+COPY node-agent/crates/quasar-runtime /src/node-agent/crates/quasar-runtime
+COPY node-agent/crates/quasar-recovery /src/node-agent/crates/quasar-recovery
 ARG SOURCE_COMMIT=unknown
 ARG QUASAR_VERSION=
 # The stamps quasar_recovery::identity reads with option_env!.
-RUN cd /src/node-agent \
+RUN --mount=type=cache,id=quasar-musl-cargo-registry,target=/usr/local/cargo/registry,sharing=private \
+    cd /src/node-agent \
     && QUASAR_SOURCE_COMMIT="${SOURCE_COMMIT}" QUASAR_VERSION="${QUASAR_VERSION}" \
        cargo build --release --locked -p quasar-recovery --bin quasar-recovery \
     && install -Dm0755 target/release/quasar-recovery /out/quasar-recovery

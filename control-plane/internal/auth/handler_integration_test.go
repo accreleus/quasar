@@ -2,11 +2,14 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 // newTestServer builds an httptest server with the auth routes wired, against
@@ -432,4 +435,173 @@ func errCode(body map[string]any) string {
 	}
 	c, _ := e["code"].(string)
 	return c
+}
+
+// TestHTTPRequireAuthStatusAndLastUsedAtResilience exercises RequireAuth end to
+// end against Postgres:
+//   - every real rejection reason (missing/malformed header, unknown, expired,
+//     revoked token, disabled user) returns 401 unauthorized without Retry-After
+//   - a failing throttled last_used_at UPDATE still serves the request (200)
+//   - a store failure on the SELECT returns 503 internal with Retry-After
+func TestHTTPRequireAuthStatusAndLastUsedAtResilience(t *testing.T) {
+	t.Parallel()
+	pool := testDB(t)
+	svc := testService(t, pool)
+	ctx := context.Background()
+
+	nextCalls := 0
+	mux := http.NewServeMux()
+	h := NewHandler(svc)
+	mux.Handle("GET /probe", h.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalls++
+		u, ok := UserFromContext(r.Context())
+		if !ok {
+			t.Error("authenticated user missing from context")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": u.ID, "email": u.Email})
+	})))
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+
+	probeWithHeader := func(authHeader string) (*http.Response, map[string]any) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/probe", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		return do(t, req)
+	}
+
+	assert401 := func(label, authHeader string) {
+		t.Helper()
+		before := nextCalls
+		resp, body := probeWithHeader(authHeader)
+		if resp.StatusCode != http.StatusUnauthorized || errCode(body) != "unauthorized" {
+			t.Fatalf("%s: want 401 unauthorized, got %d (%v)", label, resp.StatusCode, body)
+		}
+		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			t.Fatalf("%s: 401 must not set Retry-After, got %q", label, ra)
+		}
+		if nextCalls != before {
+			t.Fatalf("%s: next handler must not run on 401", label)
+		}
+	}
+
+	user, err := svc.Register(ctx, "ada-503@example.com", "ada503", "lovelace-engine-43")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	goodTok, err := svc.Login(ctx, user.Email, "lovelace-engine-43", "test-agent")
+	if err != nil {
+		t.Fatalf("login good: %v", err)
+	}
+	revokedTok, err := svc.Login(ctx, user.Email, "lovelace-engine-43", "test-agent")
+	if err != nil {
+		t.Fatalf("login revoked: %v", err)
+	}
+	if err := svc.Logout(ctx, revokedTok.Plaintext); err != nil {
+		t.Fatalf("logout revoked: %v", err)
+	}
+	expiredTok, err := svc.Login(ctx, user.Email, "lovelace-engine-43", "test-agent")
+	if err != nil {
+		t.Fatalf("login expired: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE auth_tokens SET expires_at = now() - interval '1 minute' WHERE token_hash = $1`,
+		hashToken(expiredTok.Plaintext)); err != nil {
+		t.Fatalf("expire token: %v", err)
+	}
+
+	disabledUser, err := svc.Register(ctx, "disabled-503@example.com", "disabled503", "lovelace-engine-43")
+	if err != nil {
+		t.Fatalf("register disabled: %v", err)
+	}
+	disabledTok, err := svc.Login(ctx, disabledUser.Email, "lovelace-engine-43", "test-agent")
+	if err != nil {
+		t.Fatalf("login disabled: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE users SET disabled_at = now() WHERE id = $1::uuid`, disabledUser.ID); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+
+	// 1. Every real rejection reason still answers 401 unauthorized.
+	assert401("missing header", "")
+	assert401("non-bearer scheme", "Basic dXNlcjpwYXNz")
+	assert401("empty bearer", "Bearer ")
+	assert401("unknown token", "Bearer definitely-not-a-real-token")
+	assert401("expired token", "Bearer "+expiredTok.Plaintext)
+	assert401("revoked token", "Bearer "+revokedTok.Plaintext)
+	assert401("disabled user", "Bearer "+disabledTok.Plaintext)
+
+	// 2. A failing throttled last_used_at UPDATE must never fail the request.
+	// Clear last_used_at so the throttle condition triggers, then install a
+	// BEFORE UPDATE trigger that rejects every UPDATE on auth_tokens.
+	if _, err := pool.Exec(ctx,
+		`UPDATE auth_tokens SET last_used_at = NULL WHERE token_hash = $1`,
+		hashToken(goodTok.Plaintext)); err != nil {
+		t.Fatalf("clear last_used_at: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		CREATE FUNCTION fail_auth_tokens_update() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated auth_tokens write failure';
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER block_auth_tokens_update
+			BEFORE UPDATE ON auth_tokens
+			FOR EACH ROW EXECUTE FUNCTION fail_auth_tokens_update();
+	`); err != nil {
+		t.Fatalf("install failing update trigger: %v", err)
+	}
+
+	// Prove the trigger really blocks UPDATE on this row.
+	if _, err := pool.Exec(ctx,
+		`UPDATE auth_tokens SET last_used_at = now() WHERE token_hash = $1`,
+		hashToken(goodTok.Plaintext)); err == nil || !strings.Contains(err.Error(), "simulated auth_tokens write failure") {
+		t.Fatalf("expected trigger to block UPDATE, got err=%v", err)
+	}
+
+	before := nextCalls
+	resp, body := probeWithHeader("Bearer " + goodTok.Plaintext)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("failing last_used_at touch: want 200, got %d (%v)", resp.StatusCode, body)
+	}
+	if nextCalls != before+1 || body["id"] != user.ID {
+		t.Fatalf("failing last_used_at touch: nextCalls=%d body=%v", nextCalls, body)
+	}
+	gotUser, _, err := svc.Authenticate(ctx, goodTok.Plaintext)
+	if err != nil || gotUser.ID != user.ID {
+		t.Fatalf("Service.Authenticate with failing last_used_at touch: user=%v err=%v", gotUser, err)
+	}
+	var lastUsedAt *time.Time
+	if err := pool.QueryRow(ctx,
+		`SELECT last_used_at FROM auth_tokens WHERE token_hash = $1`,
+		hashToken(goodTok.Plaintext)).Scan(&lastUsedAt); err != nil {
+		t.Fatalf("verify last_used_at unchanged: %v", err)
+	}
+	if lastUsedAt != nil {
+		t.Fatalf("expected last_used_at to remain NULL while UPDATE trigger blocks writes, got %v", *lastUsedAt)
+	}
+
+	// 3. A live Postgres error on the SELECT returns 503 with Retry-After and
+	// does not invoke next. Drop auth_tokens in this test's isolated DB clone so
+	// QueryRow returns a real *pgconn.PgError (42P01).
+	if _, err := pool.Exec(ctx, `DROP TABLE auth_tokens CASCADE`); err != nil {
+		t.Fatalf("drop auth_tokens: %v", err)
+	}
+	before = nextCalls
+	resp, body = probeWithHeader("Bearer " + goodTok.Plaintext)
+	if resp.StatusCode != http.StatusServiceUnavailable || errCode(body) != "internal" {
+		t.Fatalf("store SELECT error: want 503 internal, got %d (%v)", resp.StatusCode, body)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != authUnavailableRetryAfterSeconds {
+		t.Fatalf("store SELECT error: Retry-After = %q, want %q", ra, authUnavailableRetryAfterSeconds)
+	}
+	if nextCalls != before {
+		t.Fatalf("store SELECT error: next handler must not run on 503")
+	}
 }

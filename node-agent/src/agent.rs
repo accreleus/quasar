@@ -7658,6 +7658,7 @@ fn app_to_container(app: AppSpec, mounts: &MountPolicy) -> anyhow::Result<Option
         args: app.args,
         env,
         mounts: mounts.check_all(&app.mounts)?,
+        home_root: mounts.home_root(),
         gpu: app.gpu,
         no_new_privileges: app.no_new_privileges,
         on_app_exit: app.on_app_exit,
@@ -10707,6 +10708,7 @@ mod tests {
             spec.mounts,
             vec!["/var/lib/quasar/homes/alice/steam:/home/quasar".to_string()]
         );
+        assert_eq!(spec.home_root.as_deref(), Some("/var/lib/quasar/homes"));
     }
 
     #[test]

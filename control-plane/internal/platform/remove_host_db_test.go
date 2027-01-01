@@ -195,6 +195,7 @@ func reasonOf(t *testing.T, body []byte) string {
 }
 
 func TestRemoveHostIsAdminOnly(t *testing.T) {
+	t.Parallel()
 	h := newRemoveHarness(t)
 	if code, _ := h.remove(t, "", nil); code != http.StatusUnauthorized {
 		t.Errorf("anonymous = %d, want 401", code)
@@ -208,6 +209,7 @@ func TestRemoveHostIsAdminOnly(t *testing.T) {
 }
 
 func TestRemoveHostCordonsSendsHostRemoveAndAudits(t *testing.T) {
+	t.Parallel()
 	h := newRemoveHarness(t)
 	code, body := h.remove(t, h.adminToken, nil)
 	if code != http.StatusAccepted {
@@ -242,6 +244,7 @@ func TestRemoveHostCordonsSendsHostRemoveAndAudits(t *testing.T) {
 }
 
 func TestRemoveHostRefusesInTheContractsOrderChangingNothing(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		setup  func(*removeHarness, *testing.T)
@@ -300,6 +303,7 @@ func TestRemoveHostRefusesInTheContractsOrderChangingNothing(t *testing.T) {
 }
 
 func TestRemoveHostWithSessionsRefusesWithoutForceAndRestoresTheCordon(t *testing.T) {
+	t.Parallel()
 	h := newRemoveHarness(t)
 	seedSession(t, h.pool, h.hostID)
 	code, body := h.remove(t, h.adminToken, map[string]any{"force": false})
@@ -331,6 +335,7 @@ func TestRemoveHostWithSessionsRefusesWithoutForceAndRestoresTheCordon(t *testin
 }
 
 func TestRemoveHostAckOutcomesRestoreTheCordonOnlyOnARefusal(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name     string
 		ack      Ack
@@ -370,6 +375,7 @@ func TestRemoveHostAckOutcomesRestoreTheCordonOnlyOnARefusal(t *testing.T) {
 }
 
 func TestRemoveHostOfAnUnknownHostIs404(t *testing.T) {
+	t.Parallel()
 	h := newRemoveHarness(t)
 	h.hostID = "00000000-0000-4000-8000-000000000999"
 	if code, _ := h.remove(t, h.adminToken, nil); code != http.StatusNotFound {

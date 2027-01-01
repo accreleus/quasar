@@ -22,6 +22,7 @@ func engineFields(engine, version, mode any) map[string]any {
 
 // Any install mode reports them; they are stored as sent and served on the host body.
 func TestRegisterStoresAndServesTheEngineFacts(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -37,6 +38,7 @@ func TestRegisterStoresAndServesTheEngineFacts(t *testing.T) {
 
 // A host whose agent predates the amendment serializes all three as null, never omits them.
 func TestAHostThatNeverReportedAnEngineServesNulls(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -52,6 +54,7 @@ func TestAHostThatNeverReportedAnEngineServesNulls(t *testing.T) {
 // amendment), engine_version 1-64 printable ASCII, engine_mode rootful|rootless. Anything
 // else is stored NULL and never refuses the registration.
 func TestEngineFactsOutsideTheContractAreStoredNull(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)
@@ -86,6 +89,7 @@ func TestEngineFactsOutsideTheContractAreStoredNull(t *testing.T) {
 // Wholesale on every register: an agent moved to another engine reads as that engine, and
 // one that no longer says reads unknown rather than keeping the engine it had.
 func TestReRegisterReplacesTheEngineFactsWholesale(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	url := agentEndpoint(t, pool)

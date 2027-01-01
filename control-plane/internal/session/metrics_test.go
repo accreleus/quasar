@@ -35,6 +35,7 @@ func i64(v int64) *int64     { return &v }
 // TestAgentMetricsInsertHappyPath: an agent's session_metrics for a session on
 // THIS host is stored as a source='agent' row with the dictionary keys.
 func TestAgentMetricsInsertHappyPath(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -70,6 +71,7 @@ func TestAgentMetricsInsertHappyPath(t *testing.T) {
 // TestAgentMetricsCrossHostRejected: an agent for host B must NOT write host A's
 // session metrics (the trust boundary). No row is stored.
 func TestAgentMetricsCrossHostRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -98,6 +100,7 @@ func TestAgentMetricsCrossHostRejected(t *testing.T) {
 // TestAgentMetricsNonRunningDropped: a sample for a session that is not running on
 // this host is dropped, not stored (agent-api.md).
 func TestAgentMetricsNonRunningDropped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -119,6 +122,7 @@ func TestAgentMetricsNonRunningDropped(t *testing.T) {
 // ui_scale are copied into the metrics JSONB only when present (session-
 // display-update amendment, agent-api.md § session_metrics).
 func TestBuildAgentMetricsRenderResolutionUIScale(t *testing.T) {
+	t.Parallel()
 	// nil fields => keys absent.
 	out := buildAgentMetrics(agentws.SessionMetricsMsg{
 		Type: "session_metrics", SessionID: "s", TsUnixMs: 1, FPS: f64(60),

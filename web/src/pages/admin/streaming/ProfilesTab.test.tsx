@@ -181,7 +181,7 @@ describe("ProfilesTab", () => {
     expect(deleteItem).toHaveAttribute("title", "In use. Remove it from every launch profile first.");
   });
 
-  it("disables Delete with the session-recorded reason once sessions reference the rung", async () => {
+  it("keeps Delete enabled when only past sessions used the rung", async () => {
     mocked.listStreamProfiles.mockResolvedValue({
       items: [profile({ session_count: 3 })],
     });
@@ -191,12 +191,7 @@ describe("ProfilesTab", () => {
     await act(async () => {
       screen.getByRole("button", { name: "Actions for 1080p60 H.264" }).click();
     });
-    const deleteItem = screen.getByRole("menuitem", { name: "Delete" });
-    expect(deleteItem).toBeDisabled();
-    expect(deleteItem).toHaveAttribute(
-      "title",
-      "Recorded by past sessions as the rung they resolved to. It can no longer be deleted.",
-    );
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeEnabled();
   });
 
   it("appends the session count to the Used by cell once sessions reference the rung", async () => {

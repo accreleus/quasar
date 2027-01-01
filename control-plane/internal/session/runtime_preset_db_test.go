@@ -58,6 +58,7 @@ func rawRuntimeSpec(t *testing.T, pool *pgxpool.Pool, appID string) []byte {
 // and the whole promise here is "nothing about this app's launch changed").
 // The managed-home fields must likewise pass through untouched.
 func TestRuntimeSpecUnchangedWithoutPreset(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 
@@ -89,6 +90,7 @@ func TestRuntimeSpecUnchangedWithoutPreset(t *testing.T) {
 
 // The same guarantee for the most common shape of all: the schema default '{}'.
 func TestRuntimeSpecUnchangedWithoutPresetEmptySpec(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 
@@ -107,6 +109,7 @@ func TestRuntimeSpecUnchangedWithoutPresetEmptySpec(t *testing.T) {
 // End-to-end through GetLaunchApp: every merge rule applied to real rows, with
 // the conflicting env key and the duplicate mount both present.
 func TestGetLaunchAppMergesPreset(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 
@@ -160,6 +163,7 @@ func TestGetLaunchAppMergesPreset(t *testing.T) {
 // The whole reason the merge is at launch and not at save: editing the preset
 // must change the NEXT LAUNCH of every app using it, with no app edit.
 func TestPresetEditPropagatesToNextLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -198,6 +202,7 @@ func TestPresetEditPropagatesToNextLaunch(t *testing.T) {
 // The storage half, end to end: a preset that provisions a managed home makes an
 // app that opted out of one inherit it, at the preset's container path.
 func TestGetLaunchAppMergesManagedHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()

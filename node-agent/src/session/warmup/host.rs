@@ -177,6 +177,7 @@ impl WarmupHost for AgentWarmupHost {
                 req.scratch_home.display(),
                 req.container_home
             )],
+            home_root: None,
             gpu: true,
             no_new_privileges: true,
             // A warm-up whose app exits is a failed warm-up, not a session to

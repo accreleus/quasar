@@ -84,6 +84,7 @@ func managedKDEPreset(t *testing.T, ctx context.Context, pool *pgxpool.Pool, srv
 
 // TestConsoleAppOnManagedPresetCarriesImageLaunchProfile is THE #171 regression.
 func TestConsoleAppOnManagedPresetCarriesImageLaunchProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -126,6 +127,7 @@ func TestConsoleAppOnManagedPresetCarriesImageLaunchProfile(t *testing.T) {
 // TestMovingAnAppOntoAManagedPresetStampsItsStoredSpec: a PATCH that changes
 // only runtime_preset_id re-evaluates the STORED spec against the new preset.
 func TestMovingAnAppOntoAManagedPresetStampsItsStoredSpec(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -156,6 +158,7 @@ func TestMovingAnAppOntoAManagedPresetStampsItsStoredSpec(t *testing.T) {
 // store exactly what was sent — including gpu:false — so nothing about those
 // apps' launches changes.
 func TestPlainPresetAndNoPresetLeaveTheSpecAlone(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -197,6 +200,7 @@ func TestPlainPresetAndNoPresetLeaveTheSpecAlone(t *testing.T) {
 // not be a provider app (validParentApp), and using one keeps this test clear
 // of the library-discovery gate.
 func TestDerivedTileIsNeverStamped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -234,6 +238,7 @@ func TestDerivedTileIsNeverStamped(t *testing.T) {
 // version it adopted. Neither create nor a later admin edit re-stamps it from
 // the live catalog — the same line migration 0082 draws.
 func TestProviderAppIsLeftToTheProvider(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()

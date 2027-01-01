@@ -63,6 +63,7 @@ func launchAs(s seedIDs, userID string) CreateParams {
 // --- policy parser (no DB) --------------------------------------------------
 
 func TestParsePlacementPolicy(t *testing.T) {
+	t.Parallel()
 	ok := []string{"", "spread", "least-loaded", "SPREAD", "  Least-Loaded  "}
 	for _, v := range ok {
 		p, err := ParsePlacementPolicy(v)
@@ -88,6 +89,7 @@ func TestParsePlacementPolicy(t *testing.T) {
 // TestSpreadDistributesAcrossHosts: with two online hosts of equal capacity, the
 // least-loaded policy balances sequential launches across them (not all on one).
 func TestSpreadDistributesAcrossHosts(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool) // default PolicySpread
 	s := seed(t, pool, 4)   // host-1, gpu with 4 encode slots, generous vram
@@ -109,6 +111,7 @@ func TestSpreadDistributesAcrossHosts(t *testing.T) {
 // with free capacity; launches land only on the online host, and once it is full
 // the result is capacity_exhausted (not a placement on the draining host).
 func TestDrainingHostExcluded(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2) // host-1, 2 slots — will be drained
@@ -145,6 +148,7 @@ func TestDrainingHostExcluded(t *testing.T) {
 // serialized by the per-user lock, so this genuinely exercises the per-GPU lock:
 // exactly C admitted, the rest capacity_exhausted, reserved sum never exceeds C.
 func TestConcurrentSameGPUDifferentUsersNoOvercommit(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	const capacity = 3
@@ -184,6 +188,7 @@ func TestConcurrentSameGPUDifferentUsersNoOvercommit(t *testing.T) {
 // total capacity exactly fits them. Different GPUs take different locks, so the
 // launches proceed concurrently and all are admitted — neither GPU overcommitted.
 func TestConcurrentAcrossGPUsAllAdmitted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 2) // host-1 gpu: 2 slots
@@ -224,6 +229,7 @@ func TestConcurrentAcrossGPUsAllAdmitted(t *testing.T) {
 // serialize them so exactly Q are admitted — without it, several would pass the
 // COUNT-based quota check concurrently and overrun the limit.
 func TestConcurrentQuotaNoOverrun(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	const quota = 2
@@ -316,6 +322,7 @@ func stopSession(t *testing.T, store *Store, id string) {
 // TestLocalityPrefersHomeHost: user has a home on host A; locality policy places
 // the launch there even when host B has equal (or more) headroom.
 func TestLocalityPrefersHomeHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)
@@ -351,6 +358,7 @@ func TestLocalityPrefersHomeHost(t *testing.T) {
 
 // A drained owner cannot move a managed home to another host.
 func TestLocalityFallsBackWhenCordoned(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)
@@ -372,6 +380,7 @@ func TestLocalityFallsBackWhenCordoned(t *testing.T) {
 
 // A full owner reports capacity exhaustion rather than making a second home.
 func TestLocalityFallsBackWhenFull(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 1) // host-1: 1 slot only
@@ -408,6 +417,7 @@ func TestLocalityFallsBackWhenFull(t *testing.T) {
 
 // An offline owner remains the only eligible home location.
 func TestLocalityFallsBackWhenOffline(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)
@@ -429,6 +439,7 @@ func TestLocalityFallsBackWhenOffline(t *testing.T) {
 // TestLocalityNoHome: user has no user_homes row; locality follows spread exactly
 // (same 2/2 distribution as TestSpreadDistributesAcrossHosts).
 func TestLocalityNoHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)
@@ -451,6 +462,7 @@ func TestLocalityNoHome(t *testing.T) {
 // TestLocalityNonManagedApp: non-managed app with locality policy spreads across
 // hosts (no user_homes rows ever exist for non-managed apps).
 func TestLocalityNonManagedApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)
@@ -472,6 +484,7 @@ func TestLocalityNonManagedApp(t *testing.T) {
 // A tombstoned copy remains evidence until physical deletion is confirmed;
 // another live copy means the location is conflicted, never a placement hint.
 func TestLocalityTombstonedHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool, WithPlacementPolicy(PolicyLocality))
 	s := seed(t, pool, 4)

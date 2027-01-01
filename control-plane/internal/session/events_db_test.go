@@ -151,6 +151,7 @@ func envelope(t *testing.T, data string) map[string]any {
 // An idle stream outlives the server's read and write timeouts many times over on
 // heartbeats alone, uncompressed, and still delivers the next change.
 func TestEventsIdleStreamSurvivesServerTimeouts(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	resp, ch := f.open(t)
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" || resp.Uncompressed {
@@ -193,6 +194,7 @@ func TestEventsIdleStreamSurvivesServerTimeouts(t *testing.T) {
 // A change with no row write of its own (the agent disconnecting) reaches the
 // stream with a new revision, and GET serves the same envelope for it.
 func TestEventsAgentDisconnectNewRevisionMatchesGet(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	_, ch := f.open(t)
 	first := next(t, ch, 2*time.Second)
@@ -220,6 +222,7 @@ func TestEventsAgentDisconnectNewRevisionMatchesGet(t *testing.T) {
 // The terminal event carries the log tail written after the transition, ends
 // the stream, and an immediate GET agrees.
 func TestEventsTerminalCarriesLogTailThenCloses(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	_, ch := f.open(t)
 	next(t, ch, 2*time.Second)
@@ -252,6 +255,7 @@ func TestEventsTerminalCarriesLogTailThenCloses(t *testing.T) {
 // A token revoked mid-stream ends it at the next heartbeat with a stream error,
 // never a session event.
 func TestEventsAuthRevokedClosesWithStreamError(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	_, ch := f.open(t)
 	next(t, ch, 2*time.Second)
@@ -270,6 +274,7 @@ func TestEventsAuthRevokedClosesWithStreamError(t *testing.T) {
 // Over the per-user cap a subscribe is refused 429, and server shutdown ends
 // every open stream.
 func TestEventsPerUserCapAndShutdown(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	_, a := f.open(t)
 	_, b := f.open(t)
@@ -292,6 +297,7 @@ func TestEventsPerUserCapAndShutdown(t *testing.T) {
 // The stream is keyed by the canonical id, whatever case the URL used, and a
 // request with a body is refused before it can stall the handler.
 func TestEventsCanonicalIDAndNoBody(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	f.sid = strings.ToUpper(f.sid)
 	_, ch := f.open(t)
@@ -322,6 +328,7 @@ func TestEventsCanonicalIDAndNoBody(t *testing.T) {
 // between a derive and the send) has no injection point; the re-derive in
 // handleEvents covers it.
 func TestEventsTerminalReadWhileHeldIsRederived(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	ctx := context.Background()
 	_, ch := f.open(t)
@@ -348,6 +355,7 @@ func TestEventsTerminalReadWhileHeldIsRederived(t *testing.T) {
 // SSE over HTTP/2 delivers the initial snapshot, heartbeats past WriteTimeout,
 // and live updates without hanging or failing on ResponseController deadlines.
 func TestEventsOverHTTP2(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
@@ -409,6 +417,7 @@ func TestEventsOverHTTP2(t *testing.T) {
 // Non-owner gets 403, parked session gets 404 for its owner, and below-floor
 // client version gets 426.
 func TestEventsAccessControlParkedAndVersionFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
@@ -486,6 +495,7 @@ func TestEventsAccessControlParkedAndVersionFloor(t *testing.T) {
 // Writers wake the SSE hub directly without waiting for the backstop poll, and
 // the server sends one immediate heartbeat right after the first session event.
 func TestEventsDirectWakeAndImmediateHeartbeat(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	ctx := context.Background()
 	// Make detect/safety/heartbeat very slow so only direct wakes and the
@@ -570,6 +580,7 @@ func TestEventsDirectWakeAndImmediateHeartbeat(t *testing.T) {
 // deadline, and swap-sweep timeouts must all wake SSE subscribers directly
 // without waiting for the 1 s poll backstop.
 func TestEventsDirectWakeStoreWritersAndRevealLatch(t *testing.T) {
+	t.Parallel()
 	f := newEventsFixture(t)
 	ctx := context.Background()
 	f.coord.events.t.detect = 10 * time.Second

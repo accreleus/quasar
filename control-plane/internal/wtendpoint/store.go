@@ -40,6 +40,20 @@ func Load(ctx context.Context, db DB, hostID string) (Host, error) {
 	if err != nil {
 		return Host{}, fmt.Errorf("load host webtransport: %w", err)
 	}
+	return DecodeHost(online, transports, port, addresses, certificates, publicURL, publicCert), nil
+}
+
+// DecodeHost builds a Host from raw column scans of hosts. Shared by Load and
+// joined host-capability queries so column decoding has a single home. A
+// malformed JSON column reads as not reported, never an error.
+func DecodeHost(
+	online bool,
+	transports []byte,
+	port *int,
+	addresses, certificates []byte,
+	publicURL *string,
+	publicCert string,
+) Host {
 	h := Host{Online: online}
 	if len(transports) > 0 {
 		r := &Reported{Addresses: []string{}, Certificates: []Certificate{}}
@@ -55,7 +69,7 @@ func Load(ctx context.Context, db DB, hostID string) (Host, error) {
 	if publicURL != nil {
 		h.Override = &Override{PublicURL: *publicURL, Certificate: publicCert}
 	}
-	return h, nil
+	return h
 }
 
 // Record stores the agent's capacity report wholesale: a report without WebTransport clears the

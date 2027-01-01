@@ -69,6 +69,7 @@ const hostFail = `[{"id":"input_probe","status":"fail","summary":"s","remediatio
 // columns describing the report it just stored. A second pass would be a window
 // in which the host is blocked on paper and schedulable in fact.
 func TestReadinessReportDerivesTheHostVerdictInOneCall(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -105,6 +106,7 @@ func TestReadinessReportDerivesTheHostVerdictInOneCall(t *testing.T) {
 // TestReadinessAbsentOrMalformedReportChangesNothing: keep-if-absent must not
 // derive anything either — including the freshness stamp the gate keys on.
 func TestReadinessAbsentOrMalformedReportChangesNothing(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -135,6 +137,7 @@ func TestReadinessAbsentOrMalformedReportChangesNothing(t *testing.T) {
 // TestReadinessGPUScopeBlocksOnlyTheNamedGPU, and an index the host does not
 // have blocks nothing — the write ignores it by construction.
 func TestReadinessGPUScopeBlocksOnlyTheNamedGPU(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -168,6 +171,7 @@ func TestReadinessGPUScopeBlocksOnlyTheNamedGPU(t *testing.T) {
 // report that names it. Without a recompute on the capacity path it would start
 // unblocked and be schedulable until the next report.
 func TestReadinessVerdictFollowsALaterGPUSet(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -197,6 +201,7 @@ func TestReadinessVerdictFollowsALaterGPUSet(t *testing.T) {
 // they are inserted directly, which is the only thing the verdict function cares
 // about.
 func TestReadinessOverrideLiftsTheBlockOnRecompute(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -240,6 +245,7 @@ func TestReadinessOverrideLiftsTheBlockOnRecompute(t *testing.T) {
 // status exactly fail may set a column. This is the false-negative outage the
 // advisory rule was written to prevent (ADR 0005).
 func TestReadinessProxyAndUnknownNeverDerive(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -270,6 +276,7 @@ func TestReadinessProxyAndUnknownNeverDerive(t *testing.T) {
 // has no encoder for reports `unsupported`. It reaches storage as sent and derives
 // no block, even beside a passing H.264 probe on the same GPU.
 func TestReadinessUnsupportedIsStoredVerbatimAndBlocksNothing(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -309,6 +316,7 @@ func TestReadinessUnsupportedIsStoredVerbatimAndBlocksNothing(t *testing.T) {
 // TestReadinessHomesScopeDerivesItsOwnColumn keeps the two host-level columns
 // distinct: `homes` excludes only the launches that mount a managed home.
 func TestReadinessHomesScopeDerivesItsOwnColumn(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)

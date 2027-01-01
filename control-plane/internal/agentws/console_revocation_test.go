@@ -20,6 +20,7 @@ import (
 // #498: a console revocation that meets a full send queue closes the agent's
 // connection, and the reconnect's register snapshot delivers it.
 func TestConsoleRevocationOnFullQueueReconnectsAndDelivers(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	consoleStore := console.NewStore(pool)

@@ -2,7 +2,7 @@
 // recommendation line and the healing of an edited draft. Pure. Rows, bitrates
 // and availability come from the rung table, not from the mock's constants.
 
-import type { AppDisplayStream } from "../../../api/types";
+import type { AppDisplayStream, CatalogCodec } from "../../../api/types";
 import {
   AUTO_NOT_PYROWAVE,
   autoPyroWaveNote,
@@ -10,7 +10,11 @@ import {
   availableResolutions,
   codecBasis,
   codecLabel,
+  fallbackProfilesForFps,
+  fallbackProfilesForResolution,
   fpsUniverse,
+  otherCodecsForFps,
+  otherCodecsForResolution,
   PYROWAVE_UNAVAILABLE,
   reasonSentences,
   resolveSelection,
@@ -19,6 +23,22 @@ import {
   type OptionSpace,
   type ResolutionRow,
 } from "../launchOptions";
+
+const FALLBACK_HINT =
+  "Fallback rungs sit below a higher rung in a launch profile and can't be picked directly. Put one first in its own launch profile to offer it.";
+
+function formatCodecList(codecs: readonly CatalogCodec[]): string {
+  const labels = codecs.map((c) => codecLabel(c));
+  if (labels.length <= 1) return labels[0] ?? "";
+  if (labels.length === 2) return `${labels[0]} or ${labels[1]}`;
+  return `${labels.slice(0, -1).join(", ")} or ${labels[labels.length - 1]}`;
+}
+
+function fallbackTitle(profiles: readonly string[]): string {
+  return profiles.length === 1
+    ? `Fallback rung in ${profiles[0]}; used automatically if a higher rung can't run. Put it first in its own launch profile to pick it directly.`
+    : "Lower fallback rung; used automatically if a higher rung can't run. Put it first in its own launch profile to pick it directly.";
+}
 
 /** #525: what a policy-pinned app's frozen rows say for themselves. */
 export const PINNED_NOTE = "Fixed by this app, it always launches at its own setting.";
@@ -175,6 +195,8 @@ export function optionColumns(
     return c === "pyrowave" ? { ...row, ...pyrowaveRow(space) } : row;
   });
 
+  let hasFallbackFps = false;
+  let hasAltCodecFps = false;
   const fps: OptionRow<number>[] = fpsUniverse(space).map((value) => {
     const has = fpsAvailable.has(value);
     // Each row is priced at its own frame rate, so the column compares rates
@@ -182,22 +204,41 @@ export function optionColumns(
     const at = availableResolutions(space, draft.codec, value).find(
       (r) => r.height === draft.height,
     );
+    let sub: string | undefined;
+    let title: string | undefined;
+    if (has) {
+      sub =
+        at?.bitrateKbps !== undefined
+          ? `${price(at.bitrateKbps, at.viaPyroWave)} at ${resolutionLabel(draft.height)}`
+          : undefined;
+    } else {
+      const altCodecs = otherCodecsForFps(space, draft.codec, value);
+      const fbProfiles = altCodecs.length === 0 ? fallbackProfilesForFps(space, draft.codec, value) : [];
+      if (altCodecs.length > 0) {
+        hasAltCodecFps = true;
+        const list = formatCodecList(altCodecs);
+        sub = `Only with ${list}`;
+        title = `Available with ${list}. Switch Codec to ${list} to pick it.`;
+      } else if (fbProfiles.length > 0) {
+        hasFallbackFps = true;
+        sub = fbProfiles.length === 1 ? `Fallback rung in ${fbProfiles[0]}` : "Fallback rung only";
+        title = fallbackTitle(fbProfiles);
+      } else {
+        sub = auto ? "Not available on this device" : `Not available with ${codecName}`;
+        title = unavailable(`${value} fps`);
+      }
+    }
     return {
       value,
       label: `${value} fps`,
-      sub: has
-        ? at?.bitrateKbps !== undefined
-          ? `${price(at.bitrateKbps, at.viaPyroWave)} at ${resolutionLabel(draft.height)}`
-          : undefined
-        : auto
-          ? "Not available on this device"
-          : `Not available with ${codecName}`,
+      sub,
       enabled: has && !pinned,
-      title: pinned ? PINNED_NOTE : has ? undefined : unavailable(`${value} fps`),
+      title: pinned ? PINNED_NOTE : title,
       selected: draft.fps === value,
     };
   });
 
+  let hasFallbackRes = false;
   const resolution: OptionRow<number>[] = rows.map((row) => {
     const label = resolutionLabel(row.height);
     const pixels = `${row.width}×${row.height}`;
@@ -210,17 +251,39 @@ export function optionColumns(
     const missing = auto
       ? `${pixels} · not available at ${draft.fps} fps`
       : `${pixels} · not available with ${codecName} at ${draft.fps} fps`;
-    const sub = !row.available
-      ? missing
-      : row.eligibility === "ineligible"
-        ? why ?? missing
-        : `${pixels} · ${price(row.bitrateKbps ?? 0, row.viaPyroWave)} at ${draft.fps} fps`;
+    let sub: string;
+    let disabledTitle = unavailable(label);
+    if (!row.available) {
+      const altCodecs = otherCodecsForResolution(space, draft.codec, row.height, draft.fps);
+      const fbProfiles =
+        altCodecs.length === 0
+          ? fallbackProfilesForResolution(space, draft.codec, row.height, draft.fps)
+          : [];
+      if (altCodecs.length > 0) {
+        const list = formatCodecList(altCodecs);
+        sub = `${pixels} · only with ${list} at ${draft.fps} fps`;
+        disabledTitle = `Available with ${list} at ${draft.fps} fps. Switch Codec to ${list} to pick it.`;
+      } else if (fbProfiles.length > 0) {
+        hasFallbackRes = true;
+        sub =
+          fbProfiles.length === 1
+            ? `${pixels} · fallback rung in ${fbProfiles[0]}`
+            : `${pixels} · fallback rung only`;
+        disabledTitle = fallbackTitle(fbProfiles);
+      } else {
+        sub = missing;
+      }
+    } else if (row.eligibility === "ineligible") {
+      sub = why ?? missing;
+    } else {
+      sub = `${pixels} · ${price(row.bitrateKbps ?? 0, row.viaPyroWave)} at ${draft.fps} fps`;
+    }
     return {
       value: row.height,
       label,
       sub,
       enabled: row.selectable && !pinned,
-      title: pinned ? PINNED_NOTE : row.selectable ? undefined : unavailable(label),
+      title: pinned ? PINNED_NOTE : row.selectable ? undefined : disabledTitle,
       selected: draft.height === row.height,
       ...tagsFor(row),
       ...(row.eligibility === "risky" && why ? { why } : {}),
@@ -247,17 +310,20 @@ export function optionColumns(
       pinnedNote: PINNED_NOTE,
     };
   }
+  const fpsHint = hasFallbackFps
+    ? FALLBACK_HINT
+    : hasAltCodecFps
+      ? "A frame rate only available on a specific codec is shown; switch Codec to pick it."
+      : fps.some((r) => !r.enabled)
+        ? "A frame rate this codec cannot reach is shown but cannot be picked."
+        : undefined;
   return {
     codec,
     fps,
     resolution,
     codecHint,
-    // The mock says "a rate your device cannot decode"; here a missing row is
-    // usually a rung the catalogue does not have, which is the honest half.
-    // Nothing to explain when every rate is offered.
-    ...(fps.some((r) => !r.enabled)
-      ? { fpsHint: "A frame rate this codec cannot reach is shown but cannot be picked." }
-      : {}),
+    ...(fpsHint ? { fpsHint } : {}),
+    ...(hasFallbackRes ? { resolutionHint: FALLBACK_HINT } : {}),
   };
 }
 
@@ -277,6 +343,22 @@ export function verdict(
   const codecName = codecLabel(draft.codec);
 
   if (!row?.available) {
+    const altCodecs = otherCodecsForResolution(space, draft.codec, draft.height, draft.fps);
+    if (altCodecs.length > 0) {
+      const list = formatCodecList(altCodecs);
+      return {
+        tone: "off",
+        text: `${label} at ${draft.fps} fps is only available with ${list}. Switch Codec to ${list}, or pick another resolution or frame rate.`,
+      };
+    }
+    const fbProfiles = fallbackProfilesForResolution(space, draft.codec, draft.height, draft.fps);
+    if (fbProfiles.length > 0) {
+      const where = fbProfiles.length === 1 ? ` in ${fbProfiles[0]}` : "";
+      return {
+        tone: "off",
+        text: `${label} at ${draft.fps} fps is a fallback rung${where} and can't be picked directly. Put it first in its own launch profile to offer it.`,
+      };
+    }
     const missing =
       draft.codec === "auto"
         ? `${label} is not available at ${draft.fps} fps on this device.`

@@ -45,6 +45,7 @@ func (d *homeEpochDispatcher) CurrentHomeCommandEpoch(string) (agentws.HomeComma
 }
 
 func TestManagedHomeAssignDeliveryKeepsOnlyUncertainHold(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		epochs    []*scriptedHomeEpoch

@@ -38,6 +38,7 @@ func pt(base int64, vals ...float64) []seriesPoint {
 }
 
 func TestClassifyNetworkCongestion(t *testing.T) {
+	t.Parallel()
 	base := int64(1_000_000)
 	series := map[string][]seriesPoint{
 		// Loss climbing hard and rtt p95 well over 50 ms → congestion.
@@ -68,6 +69,7 @@ func TestClassifyNetworkCongestion(t *testing.T) {
 }
 
 func TestClassifyEncoderSaturation(t *testing.T) {
+	t.Parallel()
 	base := int64(2_000_000)
 	series := map[string][]seriesPoint{
 		// encode_ms p95 over the 16 ms ceiling AND host fps collapsed below steady.
@@ -91,6 +93,7 @@ func TestClassifyEncoderSaturation(t *testing.T) {
 }
 
 func TestClassifyClientPresentationLimit(t *testing.T) {
+	t.Parallel()
 	base := int64(3_000_000)
 	series := map[string][]seriesPoint{
 		// Present-interval σ over the judder threshold, host fps steady, no congestion,
@@ -113,6 +116,7 @@ func TestClassifyClientPresentationLimit(t *testing.T) {
 }
 
 func TestClassifyHiddenTabNotFlagged(t *testing.T) {
+	t.Parallel()
 	base := int64(4_000_000)
 	series := map[string][]seriesPoint{
 		// Identical judder to the presentation-limit case, but the tab is hidden — this
@@ -158,6 +162,7 @@ func TestClassifyHiddenTabNotFlagged(t *testing.T) {
 // tab was not hidden must produce the distinct "nominal" verdict, not "unknown" — a
 // healthy session should read as healthy, not uninformative.
 func TestClassifyNominal(t *testing.T) {
+	t.Parallel()
 	base := int64(5_000_000)
 	series := map[string][]seriesPoint{
 		"encoder.encode_ms":             pt(base, 3, 4, 3, 4, 3),
@@ -178,6 +183,7 @@ func TestClassifyNominal(t *testing.T) {
 // #324: no negative signal at all (not even judder), but the tab was hidden. This must
 // NOT read as "unknown" — it's indeterminate specifically because of the hidden tab.
 func TestClassifyIndeterminateClientHiddenNoJudder(t *testing.T) {
+	t.Parallel()
 	base := int64(6_000_000)
 	series := map[string][]seriesPoint{
 		"encoder.encode_ms":      pt(base, 3, 4, 3, 4, 3),
@@ -197,6 +203,7 @@ func TestClassifyIndeterminateClientHiddenNoJudder(t *testing.T) {
 // sample's encode_ms → encoder.encode_ms, a raw browser sample's rtt_ms → transport.rtt_ms,
 // and source-scoping (frames_dropped lands in the right namespace per source).
 func TestNormalizeSeriesTaxonomy(t *testing.T) {
+	t.Parallel()
 	samples := []telemetry.Sample{
 		{Source: telemetry.SourceAgent, TsUnixMs: 100, Metrics: json.RawMessage(`{"encode_ms":4.6,"fps":59.8,"frames_dropped":2}`)},
 		{Source: telemetry.SourceBrowser, TsUnixMs: 200, Metrics: json.RawMessage(`{"rtt_ms":28,"frames_dropped":7,"is_hidden":1}`)},
@@ -226,6 +233,7 @@ func TestNormalizeSeriesTaxonomy(t *testing.T) {
 }
 
 func TestNormalizeSeriesGuardsUnmarkedGlassToGlassHistory(t *testing.T) {
+	t.Parallel()
 	samples := []telemetry.Sample{
 		{Source: telemetry.SourceBrowser, TsUnixMs: 100, Metrics: json.RawMessage(`{"glass_to_glass_ms":71,"network_pacing_ms":12,"decode_display_ms":30}`)},
 		{Source: telemetry.SourceBrowser, TsUnixMs: 200, Metrics: json.RawMessage(`{"rvfc_capture_time_available":1,"abs_capture_time_negotiated":0,"glass_to_glass_ms":45,"network_pacing_ms":10,"decode_display_ms":20}`)},
@@ -243,6 +251,7 @@ func TestNormalizeSeriesGuardsUnmarkedGlassToGlassHistory(t *testing.T) {
 // in chronological order, skipping browser samples and samples without the key (pre-SPT-03
 // agents). The store returns newest-first; the helper reverses to oldest-first.
 func TestAgentAdaptationLabels(t *testing.T) {
+	t.Parallel()
 	// Mimic the store order: newest-first.
 	samples := []telemetry.Sample{
 		{Source: telemetry.SourceAgent, TsUnixMs: 300, Metrics: json.RawMessage(`{"fps":45,"adaptation_state":"encoder_saturated"}`)},
@@ -264,6 +273,7 @@ func TestAgentAdaptationLabels(t *testing.T) {
 }
 
 func TestAgentAdaptationLabelsEmptyForPreSPT03(t *testing.T) {
+	t.Parallel()
 	samples := []telemetry.Sample{
 		{Source: telemetry.SourceAgent, TsUnixMs: 100, Metrics: json.RawMessage(`{"fps":60,"abr_mode":"protective"}`)},
 	}
@@ -300,6 +310,7 @@ func adminBundleSession(t *testing.T) (sid, ownerTok, adminTok string, store *St
 }
 
 func TestDiagnosticBundleAdminGate(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, _, srvURL := adminBundleSession(t)
 
 	// Non-admin (the owner!) → 403, before any lookup.
@@ -326,6 +337,7 @@ func TestDiagnosticBundleAdminGate(t *testing.T) {
 }
 
 func TestDiagnosticBundleUnmeasuredClock(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, _, srvURL := adminBundleSession(t)
 
 	// No clock row was ever written → the bundle must report {"unmeasured": true}.
@@ -347,6 +359,7 @@ func TestDiagnosticBundleUnmeasuredClock(t *testing.T) {
 }
 
 func TestDiagnosticBundleMeasuredClock(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, store, srvURL := adminBundleSession(t)
 	ctx := context.Background()
 	if err := store.Telemetry().UpsertClock(ctx, sid, -3.2, 1.8); err != nil {
@@ -374,6 +387,7 @@ func TestDiagnosticBundleMeasuredClock(t *testing.T) {
 // trace (browser loss/rtt samples climbing) + an abr.retarget event, then assert the
 // assembled bundle's verdict is likely_network_congestion.
 func TestDiagnosticBundleCongestionVerdict(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, store, srvURL := adminBundleSession(t)
 	ctx := context.Background()
 
@@ -431,6 +445,7 @@ func TestDiagnosticBundleCongestionVerdict(t *testing.T) {
 
 // TestDiagnosticBundleEncoderVerdict drives the DB path for an encoder-ceiling trace.
 func TestDiagnosticBundleEncoderVerdict(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, store, srvURL := adminBundleSession(t)
 	ctx := context.Background()
 	base := time.Now().Add(-30 * time.Second).UnixMilli()
@@ -461,6 +476,7 @@ func TestDiagnosticBundleEncoderVerdict(t *testing.T) {
 
 // TestAdminTraceReadsGate confirms the supporting trace reads are admin-gated too.
 func TestAdminTraceReadsGate(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, _, srvURL := adminBundleSession(t)
 	paths := []string{
 		"/v1/admin/sessions/" + sid + "/trace",
@@ -485,6 +501,7 @@ func TestAdminTraceReadsGate(t *testing.T) {
 // TestAdminTraceAnnotation confirms the operator annotation POST is admin-gated and
 // records a session_trace_events row of the reserved operator.annotation type.
 func TestAdminTraceAnnotation(t *testing.T) {
+	t.Parallel()
 	sid, ownerTok, adminTok, store, srvURL := adminBundleSession(t)
 	ctx := context.Background()
 	body := map[string]any{"ts_unix_ms": time.Now().UnixMilli(), "label": "flipped abr floor", "tags": []string{"ab-test"}}
@@ -537,6 +554,7 @@ func TestAdminTraceAnnotation(t *testing.T) {
 // If a future change to the shared handler leaks a key into the wrong
 // projection, this fails before a client does.
 func TestAdminTraceProjectionShapes(t *testing.T) {
+	t.Parallel()
 	sid, _, adminTok, store, srvURL := adminBundleSession(t)
 	ctx := context.Background()
 

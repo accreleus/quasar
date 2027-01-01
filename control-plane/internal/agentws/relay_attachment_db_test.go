@@ -40,6 +40,7 @@ func sentinel(t *testing.T, ws *websocket.Conn, sessionID string, ch <-chan Rela
 // R2: a transport_failed whose attachment_id is missing or not a non-empty string is dropped.
 // It reaches no socket, is not buffered, and fails neither the session nor the connection.
 func TestR2ReportWithoutAValidAttachmentIDIsDropped(t *testing.T) {
+	t.Parallel()
 	ev := &failureEvents{}
 	f := newSignalingFixture(t, ev)
 	ws, host := f.connect(t, "amend111-r2")
@@ -76,6 +77,7 @@ func TestR2ReportWithoutAValidAttachmentIDIsDropped(t *testing.T) {
 // R2 from the wire: a frame that carries `type` or `attachment_id` twice, or in another case,
 // is dropped whichever of the two the read loop meets, and the connection survives it.
 func TestR2AmbiguousRoutedMemberIsDroppedOnTheWire(t *testing.T) {
+	t.Parallel()
 	ev := &failureEvents{}
 	f := newSignalingFixture(t, ev)
 	ws, host := f.connect(t, "amend111-ambiguous")
@@ -105,6 +107,7 @@ func TestR2AmbiguousRoutedMemberIsDroppedOnTheWire(t *testing.T) {
 // R5, R6 from the wire: a report reaches the socket its attachment_id names, as the inner
 // message only. Any other id is dropped without failing the session or the connection.
 func TestR5R6ReportIsDeliveredByAttachmentID(t *testing.T) {
+	t.Parallel()
 	ev := &failureEvents{}
 	f := newSignalingFixture(t, ev)
 	ws, host := f.connect(t, "amend111-r5")
@@ -164,6 +167,7 @@ func TestR5R6ReportIsDeliveredByAttachmentID(t *testing.T) {
 // R6 for a frame that is not a report: an attachment_id that is not a non-empty string names no
 // socket, so the frame is dropped, not relayed or buffered as an ordinary one.
 func TestR6FrameWithAnInvalidAttachmentIDIsDropped(t *testing.T) {
+	t.Parallel()
 	ev := &failureEvents{}
 	f := newSignalingFixture(t, ev)
 	ws, host := f.connect(t, "amend111-r6-invalid")
@@ -193,6 +197,7 @@ func TestR6FrameWithAnInvalidAttachmentIDIsDropped(t *testing.T) {
 // §4: a control plane ignores an envelope field it does not know, and relays the inner
 // message byte for byte (offer_seq included).
 func TestEnvelopeFieldTheControlPlaneDoesNotKnowIsIgnored(t *testing.T) {
+	t.Parallel()
 	f := newSignalingFixture(t)
 	ws, host := f.connect(t, "amend111-unknown")
 	sess := f.seedSession(t, host)
@@ -227,6 +232,7 @@ func (b *syncBuffer) String() string {
 // A report whose attachment_id is the wrong JSON type fails to decode, before R2. Its log line
 // is throttled too: a host can loop it.
 func TestUndecodableSignalingEnvelopeLogIsThrottled(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	var logs syncBuffer
 	log := slog.New(slog.NewTextHandler(&logs, nil))

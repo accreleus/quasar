@@ -43,6 +43,7 @@ func sha256Hex(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 // provenance at all (wire null), not an empty digest that would read as "the
 // manifest is empty" rather than "nothing has been fetched".
 func TestProvenanceNilBeforeAnySync(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	env, err := NewStoreWithFetcher(pool, fixtureFetcher{data: readFixture(t)}).Envelope(context.Background())
 	if err != nil {
@@ -58,6 +59,7 @@ func TestProvenanceNilBeforeAnySync(t *testing.T) {
 // nothing it could have changed from, and flagging it would cry wolf on every
 // fresh instance.
 func TestProvenanceFirstSyncRecordsDigestAndIsNotAChange(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	data := readFixture(t)
@@ -112,6 +114,7 @@ func TestProvenanceFirstSyncRecordsDigestAndIsNotAChange(t *testing.T) {
 // not raise the change flag or move changed_at. A sync that reports a change
 // every time reports nothing.
 func TestProvenanceUnchangedResyncIsNotAChange(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	data := readFixture(t)
@@ -151,6 +154,7 @@ func TestProvenanceUnchangedResyncIsNotAChange(t *testing.T) {
 // for #548: the manifest at the same ref is swapped, and the sync that picks it
 // up flags the change and keeps the digest it replaced.
 func TestProvenanceChangedDigestIsFlaggedAndKeepsPrevious(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	original, swapped := readFixture(t), changedManifest(t)
@@ -208,6 +212,7 @@ func TestProvenanceChangedDigestIsFlaggedAndKeepsPrevious(t *testing.T) {
 // describing the catalog that is still being SERVED. Overwriting it would make
 // the admin page claim an origin for rows that came from somewhere else.
 func TestProvenanceSurvivesAFailedSync(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	data := readFixture(t)

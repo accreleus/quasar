@@ -35,6 +35,7 @@ func eligible(app LaunchApp) bool {
 // GetLaunchApp's spec through those same Go functions. For every row all
 // three must agree.
 func TestConsoleDirectAppsMatchLaunchSpec(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()

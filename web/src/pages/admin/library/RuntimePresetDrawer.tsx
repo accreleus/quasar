@@ -8,7 +8,8 @@ import type { RuntimePreset, RuntimePresetWrite } from "../../../api/types";
 import { Button } from "../../../components/Button";
 import { Drawer } from "../../../components/Drawer";
 import { IconClose } from "../../../components/icons";
-import { Switch, TextareaField, TextField } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
+import { TextareaField, TextField } from "../../../components/TextField";
 import { isPresetInUse } from "./presetHelpers";
 
 interface RuntimePresetDrawerProps {

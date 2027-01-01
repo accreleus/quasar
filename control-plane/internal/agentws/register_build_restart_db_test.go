@@ -14,6 +14,7 @@ import (
 // The one production call of reconnectHost: handleRegister must hand it the commit the
 // agent reported. Branch builds all report version "dev", so the commit is the only
 // thing that tells an update from a blip there.
+// Serial: calls withRestartGap, which mutates the package-level agentRestartMinGap.
 func TestRegisterReconnectOnAChangedCommitIsARestart(t *testing.T) {
 	pool := testPool(t)
 	withRestartGap(t, time.Hour) // the gap alone never classifies here

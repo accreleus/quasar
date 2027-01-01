@@ -20,6 +20,7 @@ import (
 // Scan) is chosen — with NO Seq Scan anywhere in the plan. Before the #414
 // fix this failed: every one of these predicates planned as a Seq Scan.
 func TestSessionPredicatesUseIndexScan(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	ctx := context.Background()

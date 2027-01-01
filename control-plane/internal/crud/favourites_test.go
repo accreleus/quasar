@@ -17,6 +17,7 @@ import (
 // for `kind`: an app created with NO kind field must land as 'game' (the schema
 // DEFAULT), never a Go zero value ("").
 func TestCreateAppKindDefaultsToGame(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -45,6 +46,7 @@ func TestCreateAppKindDefaultsToGame(t *testing.T) {
 // TestCreateAppKindDesktopPersists: an app created with kind:"desktop" persists as
 // "desktop" — the write path is not silently coercing to the default.
 func TestCreateAppKindDesktopPersists(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -86,6 +88,7 @@ func TestCreateAppKindDesktopPersists(t *testing.T) {
 // validation_failed on create — an explicit "" is never "use the default" (the
 // distinguishing behaviour from profile_policy, where "" is accepted).
 func TestCreateAppKindValidation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -119,6 +122,7 @@ func TestCreateAppKindValidation(t *testing.T) {
 // TestUpdateAppKindPreservedWhenAbsent: a PATCH with no `kind` field leaves the
 // stored value untouched (nil pointer = "unchanged", the same idiom as profile_policy).
 func TestUpdateAppKindPreservedWhenAbsent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -165,6 +169,7 @@ func TestUpdateAppKindPreservedWhenAbsent(t *testing.T) {
 // TestListAppsRequiresAuth: UI-P1 breaking change — GET /v1/apps with no bearer is
 // 401, not the full catalogue.
 func TestListAppsRequiresAuth(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, _ := newTestServer(t, pool)
 
@@ -177,6 +182,7 @@ func TestListAppsRequiresAuth(t *testing.T) {
 // TestFavouriteIdempotent: a repeat PUT is another 204 and does not create a second
 // row or re-stamp created_at (INSERT ... ON CONFLICT DO NOTHING).
 func TestFavouriteIdempotent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -265,6 +271,7 @@ func TestFavouriteIdempotent(t *testing.T) {
 // TestUnfavouriteIdempotentNeverNotFound: DELETE on an app that was never favourited
 // (or does not exist) is still 204 — the endpoint deliberately never 404s.
 func TestUnfavouriteIdempotentNeverNotFound(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -322,6 +329,7 @@ func TestUnfavouriteIdempotentNeverNotFound(t *testing.T) {
 // B's GET /v1/apps must show favourite:false for that same app. Favouriting is
 // never a stored property of the app.
 func TestFavouritePerUserIsolation(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -401,6 +409,7 @@ func findFavourite(t *testing.T, body map[string]any, appID string) bool {
 // deleting a user cascades away theirs too (schema.md user_app_favourites, both FKs
 // ON DELETE CASCADE).
 func TestFavouriteCascades(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()
@@ -468,6 +477,7 @@ func TestFavouriteCascades(t *testing.T) {
 // TestFavouriteDisabledAppNotFoundForNonAdmin: PUT on a disabled app resolves 404
 // under the SAME visibility rule as GET /v1/apps/{id} for a non-admin caller.
 func TestFavouriteDisabledAppNotFoundForNonAdmin(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
 	ctx := context.Background()

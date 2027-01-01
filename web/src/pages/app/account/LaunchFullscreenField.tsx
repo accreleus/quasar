@@ -3,7 +3,7 @@
 // so it does not follow the account. Saved on change.
 
 import { useState } from "react";
-import { Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
 import { launchImmersive, saveDisplayPreferences } from "../../../settings/displayPreferences";
 
 export function LaunchFullscreenField() {
