@@ -33,7 +33,7 @@ case "$cmd" in
     fi
     export QUASAR_BASE_DIGEST
     bash deploy/toolchain-hash.sh --explain >&2
-    image="ghcr.io/${GITHUB_REPOSITORY:-accreleus/quasar}/quasar-gst-toolchain:$(bash deploy/toolchain-hash.sh)"
+    image="ghcr.io/${GITHUB_REPOSITORY:-accreleus/quasar}/quasar-gst-toolchain:$(bash deploy/toolchain-hash.sh)-proof868"
     if ! said="$(docker manifest inspect "$image" 2>&1 >/dev/null)"; then
       echo "::error::No published toolchain image for these pins: $image (the registry said: ${said//$'\n'/ }). A pin, a patch, the toolchain stage or the base image changed. Run the Images workflow on this branch (its toolchain job builds and publishes that tag), then re-run." >&2
       exit 1
