@@ -17,7 +17,7 @@
 #         docs/upgrading.md
 #   go    also node-agent/crates/quasar-recovery/src/journal.rs (OUTPUT_LIMIT vs migration 0075)
 #   go    scripts/harness/udprelay/*  (the UDP-relay is its own module; CI vets + tests it)
-#   rust  node-agent/**  testdata/**  deploy/**  docs/session-trace/**  docs/configuration.md
+#   rust  node-agent/**  scripts/verify/handback.sh  testdata/**  deploy/**  docs/session-trace/**  docs/configuration.md
 #         control-plane/internal/buildinfo/recipe.go  (rust + the engine suite)
 #   site  site/**  protocol  testdata/**  deploy/**
 #   deploy deploy/**  scripts/dev/test-compose-overlays.sh  (the compose render test, #967)
@@ -54,7 +54,7 @@ while IFS= read -r p; do
     node-agent/crates/quasar-recovery/src/journal.rs) go=true rust=true ;;
     web/index.html|web/src/lib/metrics.generated.json) go=true web=true ;;
     web/*) web=true ;;
-    node-agent/*) rust=true ;;
+    node-agent/*|scripts/verify/handback.sh) rust=true ;;
     site/*) site=true ;;
   esac
 done
