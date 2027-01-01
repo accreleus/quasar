@@ -256,7 +256,13 @@ pub(super) fn cpb_size_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
 /// NVENC's `vbv-buffer-size`: two frames. With one, H.264 at 1080p60 sent 93 % of an
 /// 8 Mbit/s target; with two, 99.7 % (#1810).
 pub(super) fn nvenc_vbv_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
-    cpb_size_kbits(bitrate_kbps, fps).saturating_mul(2)
+    // LAB ONLY
+    let frames = if crate::session::settings::arm_1810('d') {
+        2
+    } else {
+        1
+    };
+    cpb_size_kbits(bitrate_kbps, fps).saturating_mul(frames)
 }
 
 /// VA element-name prefix for a DRM render node, e.g. `/dev/dri/renderD129` →

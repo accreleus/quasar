@@ -509,10 +509,12 @@ pub(super) fn attach_encode_probes(
     // One encoded frame out: count it, add its byte size (bitrate), close the FIFO pair
     // (out − in = encode_ms), and (amendment 113) count keyframes off the GOP schedule.
     let tracker = Mutex::new(tracker);
-    src.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+    let sizes_1810 = Mutex::new(Vec::<String>::with_capacity(600));
+    src.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         if let Some(buffer) = info.buffer() {
             let now = std::time::Instant::now();
             state.record_encode_out(now, buffer.size() as u64);
+            log_sizes_1810(pad, buffer, &sizes_1810);
             if let Some(t) = tracker.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                 if t.observe(keyframe) {
@@ -525,6 +527,54 @@ pub(super) fn attach_encode_probes(
         }
         gst::PadProbeReturn::Ok
     });
+}
+
+/// LAB ONLY (#1810, never merged): every encoded frame's bytes (`k` = keyframe), 600 to a
+/// line, with the settings read back from the running encoder.
+fn log_sizes_1810(pad: &gst::Pad, buffer: &gst::BufferRef, sizes: &Mutex<Vec<String>>) {
+    let mut sizes = sizes.lock().unwrap_or_else(|e| e.into_inner());
+    let key = if buffer.flags().contains(gst::BufferFlags::DELTA_UNIT) {
+        ""
+    } else {
+        "k"
+    };
+    sizes.push(format!("{}{key}", buffer.size()));
+    if sizes.len() < 600 {
+        return;
+    }
+    let props: Vec<String> = pad
+        .parent_element()
+        .map(|enc| {
+            [
+                "bitrate",
+                "vbv-buffer-size",
+                "cpb-size",
+                "multi-pass",
+                "rc-mode",
+                "rate-control",
+                "preset",
+                "tune",
+                "spatial-aq",
+                "aq-strength",
+                "gop-size",
+                "target-usage",
+            ]
+            .iter()
+            .filter(|n| enc.find_property(n).is_some())
+            .map(|n| {
+                let v = enc.property_value(n).serialize();
+                format!("{n}={}", v.map(|v| v.to_string()).unwrap_or_default())
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    tracing::info!(
+        "test1810 arm={:?} props[{}] sizes[{}]",
+        std::env::var("QUASAR_NVENC_SOFT_RETARGET"),
+        props.join(" "),
+        sizes.join(",")
+    );
+    sizes.clear();
 }
 
 /// G1 buffer-reuse gate verification (multi-session Vulkan spec 2c). The compositor hands

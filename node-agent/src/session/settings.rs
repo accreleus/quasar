@@ -914,11 +914,26 @@ pub fn parse_nvenc_soft_retarget(raw: Option<&str>) -> bool {
     }
 }
 
+/// LAB ONLY (#1810, never merged): `arm-<letters>` in the value of a variable the recovery
+/// actor already passes. `d` = two-frame buffer, `s` = soft retarget, `c` = confirm a fall
+/// after 1 s. `arm-a` is today's encoder and governor.
+pub fn arm_1810(letter: char) -> bool {
+    static ARM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ARM.get_or_init(|| {
+        let raw = std::env::var("QUASAR_NVENC_SOFT_RETARGET").unwrap_or_default();
+        raw.strip_prefix("arm-").unwrap_or_default().to_string()
+    })
+    .contains(letter)
+}
+
 /// The agent's `QUASAR_NVENC_SOFT_RETARGET`, read once for the life of the process.
 pub fn nvenc_soft_retarget() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        parse_nvenc_soft_retarget(std::env::var("QUASAR_NVENC_SOFT_RETARGET").ok().as_deref())
+        arm_1810('s')
+            || parse_nvenc_soft_retarget(
+                std::env::var("QUASAR_NVENC_SOFT_RETARGET").ok().as_deref(),
+            )
     })
 }
 
