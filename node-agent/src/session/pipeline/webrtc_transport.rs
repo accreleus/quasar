@@ -413,6 +413,12 @@ impl VideoTransport {
     pub fn release(&self) {
         self.retired.store(true, Ordering::SeqCst);
         self.gate.disarm();
+        // Lock state before NULL so the later `encode_pipe.set_state(Null)` (which walks
+        // `PLAYING -> PAUSED -> READY -> NULL`) cannot bounce this stopped `webrtcbin` back
+        // up to PAUSED: its `sctpenc`/`sctpdec` still carry their old `sctp-association-id`
+        // and would hijack and `force_close` any other session's association that reused it
+        // (#1914).
+        self.webrtc.set_locked_state(true);
         let _ = self.webrtc.set_state(gst::State::Null);
     }
 
@@ -439,6 +445,10 @@ impl VideoTransport {
         // Out of the pipeline first: the dying SCTP association must not reach the
         // session's bus, where it reads as the peer leaving and ends the session.
         let _ = pipeline.remove(&self.bin);
+        // Lock state before NULL so `self.bin.set_state(Null)` below cannot bounce `webrtc`
+        // back up through PAUSED and reclaim an `sctp-association-id` another transport has
+        // since allocated (#1914).
+        self.webrtc.set_locked_state(true);
         // Releases a push parked inside (a transport that never connected holds RTP).
         let _ = self.webrtc.set_state(gst::State::Null);
         wait_idle(tail);
