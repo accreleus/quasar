@@ -49,6 +49,7 @@ func (d *stopInFlightDispatcher) SendWithAck(ctx context.Context, hostID, id str
 // the ledger reports `stopped` itself, and the control plane must stay out of
 // its way (endUnsentStop is a no-op there).
 func TestStopBetweenAssignAndStartIsNotAFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		stopAt  string // which ack the stop follows
@@ -167,6 +168,7 @@ func TestStopBetweenAssignAndStartIsNotAFailure(t *testing.T) {
 // an ack timeout ever grows past stopAckTimeout, a slow host re-opens #1451
 // silently — the start (or its refusal) would land after the grace expired.
 func TestCommandAckTimeoutsFitInsideTheStopGrace(t *testing.T) {
+	t.Parallel()
 	for name, timeout := range map[string]time.Duration{
 		"assignAckTimeout": assignAckTimeout,
 		"startAckTimeout":  startAckTimeout,

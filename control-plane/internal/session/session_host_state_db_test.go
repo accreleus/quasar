@@ -24,6 +24,7 @@ func countTraceEvents(t *testing.T, pool *pgxpool.Pool, sessionID string) int {
 // allowed for the owning host on a running session; dropped cross-host, dropped for a
 // non-running session, dropped for an unknown id.
 func TestAgentTraceEventAllowed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

@@ -4,7 +4,7 @@
 // second provider is one more call site of this component, not new markup.
 
 import type { ReactNode } from "react";
-import { Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
 
 export interface SourceRowProps {
   name: string;

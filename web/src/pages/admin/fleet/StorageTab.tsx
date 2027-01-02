@@ -75,7 +75,7 @@ export function StorageTab() {
     initialData: [] as AdminHome[],
     fetch: async (ctx): Promise<AdminHome[]> => {
       try {
-        return (await adminApi.listAdminHomes(ctx.token)).items;
+        return (await adminApi.listAdminHomes(ctx.token, {}, ctx.signal)).items;
       } catch (e: unknown) {
         // P5-05 not yet merged on an older control plane — show empty, not an error.
         if (e instanceof ApiError && e.status === 404) return [];

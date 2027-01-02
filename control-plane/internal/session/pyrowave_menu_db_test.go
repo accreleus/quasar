@@ -98,6 +98,7 @@ func pyrowaveMenu(t *testing.T, c pwMenuCase) map[string]any {
 }
 
 func TestProfilesPyroWaveBlock(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		c          pwMenuCase

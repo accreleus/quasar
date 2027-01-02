@@ -151,6 +151,14 @@ impl MountPolicy {
         }
     }
 
+    /// The managed-home root as this policy compares it.
+    pub fn home_root(&self) -> Option<String> {
+        self.allowed
+            .iter()
+            .find(|rule| rule.managed_home)
+            .map(|rule| rule.path.to_string_lossy().into_owned())
+    }
+
     /// Vet every wire mount, returning the arguments to hand `docker run -v`.
     /// A rejection fails the assign; nothing is spawned.
     pub fn check_all(&self, mounts: &[String]) -> Result<Vec<String>> {

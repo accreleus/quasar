@@ -13,11 +13,13 @@ import {
   createSessionRuntime,
   type SessionRuntime,
   type SessionRuntimeDeps,
+  type TelemetryFactoryArgs,
   type TransportFactoryOptions,
   type TransportLike,
 } from "./sessionRuntime";
 import type { TelemetrySnapshot } from "../../webrtc/telemetry";
 import type { ICEServer } from "../../api/types";
+import { FrameRecordings } from "../../frames/frameRecorder";
 import { QuasarSession, type RebindOutcome } from "../../webrtc/session";
 import { ApiError } from "../../api/client";
 import { RecoveryController, type RecoveryFailureKind } from "../../webrtc/recovery";
@@ -134,9 +136,10 @@ function snap(over: Partial<TelemetrySnapshot> = {}): TelemetrySnapshot {
   } as TelemetrySnapshot;
 }
 
-function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[] } = {}) {
+function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]; frames?: FrameRecordings | null } = {}) {
   let transport!: FakeTransport;
   let emit!: (s: TelemetrySnapshot) => void;
+  let telemetryArgs: TelemetryFactoryArgs | null = null;
 
   const telemetry = {
     onUpdate: vi.fn((fn: (s: TelemetrySnapshot) => void) => {
@@ -177,7 +180,10 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
       transport = new FakeTransport(o);
       return transport;
     },
-    createTelemetry: () => telemetry,
+    createTelemetry: (a) => {
+      telemetryArgs = a;
+      return telemetry;
+    },
     createTracer: () => tracer,
     setupCapture: ((args: Record<string, unknown>) => {
       captureArgs = args;
@@ -201,6 +207,7 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
       iceServers: opts.iceServers,
     },
     videoEl: video,
+    frames: opts.frames,
     callbacks,
     deps,
   });
@@ -212,6 +219,9 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
     telemetry,
     tracer,
     capture,
+    get telemetryArgs() {
+      return telemetryArgs;
+    },
     get captureArgs() {
       return captureArgs;
     },
@@ -326,6 +336,16 @@ describe("track / channel ordering (L2)", () => {
 });
 
 describe("telemetry wiring", () => {
+  it("gives telemetry the per-frame recorder only when the page records (#1323)", () => {
+    const frames = new FrameRecordings();
+    for (const f of [frames, null]) {
+      const h = harness({ frames: f });
+      h.runtime.start();
+      h.transport.fireChannel(new FakeChannel());
+      expect(h.telemetryArgs?.onFrame).toBe(f ? frames.recorder("webrtc").webrtc : undefined);
+    }
+  });
+
   it("fans out to registered consumers and stops on unregister", () => {
     const h = harness();
     const seen: number[] = [];
@@ -572,7 +592,7 @@ describe("#128 — signalling loss does not destroy a healthy media path", () =>
     // "Reconnecting to the control plane" forever with no way out.
     const h = harness({
       mint: (async () => {
-        throw new ApiError(409, "conflict", "session is not reconnectable");
+        throw new ApiError(404, "not_found", "session not found");
       }) as never,
     });
     h.runtime.start();
@@ -584,6 +604,29 @@ describe("#128 — signalling loss does not destroy a healthy media path", () =>
     expect(h.transport.unrecoverable.length).toBe(1);
     expect(h.callbacks.onReconnectFailed).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["conflict", "session_not_reconnectable"])(
+    "a mint refused 409 %s during a rebind is the session's end, not a failed reconnect (C14b)",
+    async (code) => {
+      const h = harness({
+        mint: (async () => {
+          throw new ApiError(409, code, "session is not reconnectable");
+        }) as never,
+      });
+      h.runtime.start();
+      h.transport.fireIce("connected");
+      h.transport.fireRecovery("signaling-lost");
+      await flush();
+      await flush();
+
+      expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+      expect(h.callbacks.onDisconnectSuspected).toHaveBeenCalledTimes(1);
+      expect(h.runtime.getSnapshot().recovery).toMatchObject({
+        phase: "failed",
+        message: "The session has ended.",
+      });
+    },
+  );
 
   it("forgives the episode count once signalling has held (N4)", async () => {
     // Without the reset, twelve unrelated blips over a long session end it; with
@@ -716,14 +759,18 @@ describe("recovery and the replacement handoff (L4)", () => {
     expect(h.callbacks.onReplacementSignaling).not.toHaveBeenCalled();
   });
 
-  it("treats a malformed envelope as a failed reconnect, not a crash", async () => {
+  it("retries a malformed envelope, then treats it as a failed reconnect, not a crash", async () => {
     // apiFetch resolves a bodyless 2xx to undefined; the old destructure threw a
     // TypeError inside .then and printed it at the user verbatim.
-    const h = harness({ mint: async () => undefined });
+    const mint = vi.fn(async () => undefined);
+    const h = harness({ mint });
     h.runtime.start();
     h.transport.fireRecovery("failed");
     await flush();
-    await flush();
+    expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(mint).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(130_000);
 
     expect(h.callbacks.onReconnectFailed).toHaveBeenCalledWith(undefined);
     expect(h.callbacks.onReplacementSignaling).not.toHaveBeenCalled();
@@ -733,7 +780,11 @@ describe("recovery and the replacement handoff (L4)", () => {
   });
 
   it("still sends bye when the mint failed — that session is not being handed off", async () => {
-    const h = harness({ mint: async () => undefined });
+    const h = harness({
+      mint: async () => {
+        throw new ApiError(404, "not_found", "session not found");
+      },
+    });
     h.runtime.start();
     h.transport.fireRecovery("failed");
     await flush();
@@ -913,6 +964,7 @@ describe("transport commands", () => {
     expect(h.capture.release).toHaveBeenCalledTimes(1);
     h.runtime.syncKeyboardLock();
     expect(h.capture.syncKeyboardLock).toHaveBeenCalledTimes(1);
+    h.transport.fireRecovery("degraded");
     h.runtime.cancelRecovery();
     expect(h.transport.cancelCalls).toBe(1);
   });

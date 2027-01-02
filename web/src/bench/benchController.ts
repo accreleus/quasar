@@ -68,9 +68,17 @@ const MAX_WINDOWS = 3600;
  * How long tick() waits for in-flight texture readbacks before closing the
  * window, so a device whose maps never settle cannot stop the windows. Measuring
  * them here (before closeWindow) keeps them in the window their submit falls in.
- * Also the longest wait for a frame's display time (displayTime).
  */
 export const READBACK_SETTLE_MS = 250;
+/** Extra wait for a texture map once READBACK_SETTLE_MS is up: after a jank longer than that, the
+ *  expired timer runs before the map's reply that is already queued (#1796). */
+const READBACK_GRACE_MS = 50;
+/**
+ * Submitted frames held for their display time. Each keeps its marker crop (about 2.5 MB at 4K), and
+ * a page that reads visible can get no refresh callback (occluded window, display asleep). A count
+ * bounds the memory at any frame rate; 120 is 2 s of frames at 60 fps and 1 s at 120 fps.
+ */
+export const MAX_AWAITING_DISPLAY = 120;
 
 const NOT_READ: MarkerDecodeResult = { decoded: false, confidence: 0, error: "not read" };
 
@@ -115,9 +123,10 @@ export interface BenchDeps {
   /**
    * A WebTransport session: resolves to when the picture just submitted is expected on screen (epoch
    * ms), its present_ms in place of the submit, as RVFC's expectedDisplayTime is on WebRTC (#1791).
-   * Absent: present_ms is the RVFC metadata's, else the call time.
+   * Aborting `signal` drops its refresh callback. Absent: present_ms is the RVFC metadata's, else the
+   * call time.
    */
-  displayTime?: () => Promise<number>;
+  displayTime?: (signal?: AbortSignal) => Promise<number>;
   /** Optional extra numeric diagnostic counters merged into each `bench.window` payload. */
   extraWindowFields?: () => Record<string, number> | null;
 }
@@ -155,9 +164,17 @@ export interface BenchHandle {
     no_image: number;
     skipped_reads: number;
     missed_presentations: number;
+    overdrawn: number;
     callback_ms_mean: number | null;
     callback_ms_max: number;
   };
+}
+
+/** A submitted frame whose display time is known (deps.displayTime). */
+interface ShownFrame {
+  seq: number;
+  at: number;
+  overdrawn: boolean;
 }
 
 /** One key send awaiting its echo in the pixels. */
@@ -266,6 +283,13 @@ export class BenchController {
   /** Presentations RVFC coalesced away before the callback ran (presentedFrames gaps). */
   private totalMissedPresentations = 0;
   private prevPresented: number | null = null;
+  /** Submitted frames a later one was drawn over in the same refresh (WebTransport). */
+  private totalOverdrawn = 0;
+  private submits = 0;
+  /** The newest submit of the latest display time seen. */
+  private lastShown: ShownFrame | null = null;
+  /** Makes a frame waiting for its display time give up; oldest first. */
+  private readonly awaiting: (() => void)[] = [];
   private totalCallbacks = 0;
   private totalCallbackMs = 0;
   private maxCallbackMs = 0;
@@ -398,6 +422,7 @@ export class BenchController {
         no_image: this.totalNoImage,
         skipped_reads: this.totalSkippedReads,
         missed_presentations: this.totalMissedPresentations,
+        overdrawn: this.totalOverdrawn,
         callback_ms_mean: this.totalCallbacks > 0 ? this.totalCallbackMs / this.totalCallbacks : null,
         callback_ms_max: this.maxCallbackMs,
       }),
@@ -468,19 +493,19 @@ export class BenchController {
 
   /**
    * Measures a submitted frame on the readback chain, in submission order, stamped at its display
-   * time (deps.displayTime) or else at the submit. A frame with no display within
-   * READBACK_SETTLE_MS (a hidden tab draws nothing) counts as no_image.
+   * time (deps.displayTime) or else at the submit. A frame that gave up waiting for it (shownAt)
+   * counts as no_image. A frame a later one was drawn over is not measured, as RVFC never reports
+   * one: its index reads as missing (#1797).
    */
   private measureAtDisplay(pixels: Promise<MarkerImageData | null> | MarkerImageData | null | undefined): void {
     const submit = this.deps.nowEpochMs();
-    const display = this.deps.displayTime
-      ? Promise.race([this.deps.displayTime(), this.settleDelay(READBACK_SETTLE_MS).then(() => null)])
-      : submit;
+    const display = this.deps.displayTime ? this.shownAt(this.deps.displayTime) : submit;
     this.readTail = this.readTail
       .then(async () => {
         const [image, present] = await Promise.all([pixels, display]);
         if (!this.running) return;
-        if (present === null) this.measure(submit, {}, null);
+        if (present === "overdrawn") this.totalOverdrawn += 1;
+        else if (present === "unseen") this.measure(submit, {}, null);
         else this.measure(present, {}, image);
       })
       .catch((err: unknown) => {
@@ -489,6 +514,43 @@ export class BenchController {
           console.warn("bench:", err);
         }
       });
+  }
+
+  /**
+   * The frame's display time; "overdrawn" when a later submit has the same one (only the last picture
+   * drawn in a refresh is shown); "unseen" when the page is or becomes hidden first, or when
+   * MAX_AWAITING_DISPLAY later frames are waiting too. Otherwise a visible page waits however late the
+   * display is: a jank is latency the viewer saw (#1796).
+   */
+  private async shownAt(displayTime: (signal?: AbortSignal) => Promise<number>): Promise<number | "overdrawn" | "unseen"> {
+    const seq = ++this.submits;
+    if (document.visibilityState === "hidden") return "unseen";
+    let giveUp = (): void => {};
+    const unseen = new Promise<"unseen">((resolve) => (giveUp = () => resolve("unseen")));
+    const onVisibility = (): void => {
+      if (document.visibilityState === "hidden") giveUp();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    if (this.awaiting.length >= MAX_AWAITING_DISPLAY) this.awaiting.shift()?.();
+    this.awaiting.push(giveUp);
+    const waiting = new AbortController();
+    const at = await Promise.race([displayTime(waiting.signal), unseen]).finally(() => {
+      waiting.abort();
+      document.removeEventListener("visibilitychange", onVisibility);
+      const i = this.awaiting.indexOf(giveUp);
+      if (i >= 0) this.awaiting.splice(i, 1);
+    });
+    if (at === "unseen") return at;
+    const frame: ShownFrame = { seq, at, overdrawn: false };
+    const prev = this.lastShown;
+    if (prev === null || prev.at !== frame.at) this.lastShown = frame;
+    else if (prev.seq < seq) {
+      prev.overdrawn = true;
+      this.lastShown = frame;
+    } else frame.overdrawn = true;
+    // Promise callbacks run between one refresh's rAF callbacks: wait for the frames stamped after this one.
+    await this.settleDelay(0);
+    return frame.overdrawn ? "overdrawn" : frame.at;
   }
 
   private async readBack(device: GPUDevice, texture: GPUTexture): Promise<MarkerImageData | null> {
@@ -528,7 +590,9 @@ export class BenchController {
       // A map that rejects before it settles falls through to the read-fault path.
       const mappedValue = await Promise.race([
         mapped,
-        this.settleDelay(READBACK_SETTLE_MS).then(() => "timeout" as const),
+        this.settleDelay(READBACK_SETTLE_MS)
+          .then(() => this.settleDelay(READBACK_GRACE_MS))
+          .then(() => "timeout" as const),
       ]);
       if (mappedValue === "timeout") {
         buf.destroy();

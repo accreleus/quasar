@@ -88,7 +88,7 @@ document records (§8, §9) were estimator confusion, one level apart.
 <!-- GENERATED from docs/session-trace/metrics.json by scripts/dx/gen_trace_docs.py.
      Do not edit between these markers; edit the manifest and run `make docs-trace`. -->
 
-*Manifest version `2026-12-14.1` — 54 curated series of 145 documented keys.*
+*Manifest version `2026-12-25.1` — 54 curated series of 145 documented keys.*
 
 | taxonomy name | source | raw key | unit | clock | window | estimator | n | meaning / the trap it avoids |
 |---|---|---|---|---|---|---|---|---|
@@ -226,7 +226,7 @@ what is in the payload, and whether a missing row means anything — were only i
 | `pipeline.source_swapped` | diagnostic | `from_app`, `to_app` | `host_wall` | A launcher-to-game source-pipeline swap completed. The encode pipeline and webrtcbin are NOT touched (P2-07), so this is a source-generation change, not a renegotiation — caps.negotiated{trigger:source_swap} follows it and reports the caps. |
 | `transport.peer_disconnected` | diagnostic | `error`, `debug` | `host_wall` | The DataChannel's SCTP association died while nobody asked us to stop. The session ends on the CLEAN teardown path with a state_detail and no error_message — the peer went away, the agent did not fault. |
 | `transport.rtp_mtu_shrunk` | diagnostic | `from`, `to`, `nacked_large`, `lost_large`, `sent_large`, `nacked_small`, `sent_small` | `host_wall` | A live RTP packet-size step down, 100 bytes at a time to the 900-byte floor and never back up, taken because the client's path drops the full-size packets and not the small ones. `from` and `to` are the size in bytes before and after; the counts are the deciding window's, of the stream the peer NACKed most (the media stream, never RTX): `sent_large` and `nacked_large` packets larger than from - 100 bytes, `lost_large` those NACKed a third time (lost to the path), `sent_small` and `nacked_small` packets under the 900-byte floor, packets in between in neither. One event per step, so a copy dropped on the diagnostic lane shows as the next step's `from` not being this one's `to`. Pairs with the agent's rtp-mtu-shrunk log line; a step also forces a keyframe. |
-| `webrtc.remote_description_failed` | diagnostic | `pc`, `reason`, `kind`, `benign` | `host_wall` | A remote description webrtcbin REFUSED (#503). kind=rejected means that PeerConnection will never carry media and the session fails immediately after; kind=duplicate_answer is normal on the ICE-restart path and is recorded only. |
+| `webrtc.remote_description_failed` | diagnostic | `pc`, `reason`, `kind`, `benign` | `host_wall` | A remote description webrtcbin REFUSED (#503). kind=rejected means that PeerConnection will never carry media and the session fails immediately after; kind=duplicate_answer is normal on the ICE-restart path and is recorded only. kind=fingerprint_mismatch (#641) is the one kind where the description APPLIED: the certificate the client then used in DTLS could not be matched to its answer's a=fingerprint, as the host reads it (a client that names the right certificate in a form the host does not read fails too), so it is sent media and nothing it sends is accepted (signaling.md, amendment 29). The session goes on; the event repeats every 60 s per pc while the session sends that peer media (it stops within about 30 s of the peer leaving, and at once when it is replaced or a WebTransport client takes the session), goes only to the session whose viewer answered that transport, and never carries a fingerprint. |
 | `webrtc.state_changed` | diagnostic | `kind`, `from`, `to` | `host_wall` | An ICE/connection transition on the host webrtcbin. Connected and Completed BOTH mean established — ICE may jump Checking to Completed, and reading 'never reached connected' as a failure is a known misread. |
 
 <!-- events:end -->
@@ -284,6 +284,7 @@ the agent, and share no manifest with it.
 | `client.visibility_changed` | tab/window visibility flips (pairs with the `client.is_hidden` sample key) | `hidden` (bool) |
 | `webrtc.state_changed` | a client-side `RTCPeerConnection` ICE/connection state transition | `kind` (string: `"ice"` \| `"connection"`), `from` (string), `to` (string) |
 | `transport.fallback` | *(amendment 54)* the web client falls back from WebTransport to WebRTC | `from` (`"webtransport"`), `to` (`"webrtc"`), `reason` (string, `^[a-z0-9_]{1,64}$`, e.g. `connect_timeout`) |
+| `client.frames` | *(amendment 126)* reserved: one chunk of per-frame records (§11). Written only by `POST /v1/sessions/{id}/trace/frames`; the trace-events ingest drops it and no trace read returns it | the validated chunk |
 
 > The two `webrtc.state_changed` sources are distinguished by the row's `source` column
 > (agent = host webrtcbin; browser = client `RTCPeerConnection`). A bundle reader can place
@@ -335,6 +336,7 @@ an `AlignedSet` in which every browser/native point sits on the host clock and e
 agent point is untouched (agent stamps **are** the host clock — they are what the
 exercise aligns *to*). `normalizeSeries`, `computeDerivedWindows` and `classify` all
 consume that set, so there is no path on which a rule reads an unaligned point.
+The per-frame read (§11) uses `Clock.ToHost`, unrounded.
 
 Until 2026-08-23 the offset was measured, stored, emitted in the bundle — and applied
 nowhere. Agent points (host wall-clock at drain) and browser points (`Date.now()`)
@@ -486,7 +488,7 @@ The trace surface reuses the **existing** telemetry trust boundaries — it intr
 auth mechanism, and (per CLAUDE.md) **never** uses a client-side flag as access control.
 
 - **Reads are admin-gated.** Every trace read (`GET .../trace`, `.../trace/window`,
-  `.../trace/metrics`, `.../trace/events`, `.../diagnostic-bundle`) requires
+  `.../trace/metrics`, `.../trace/events`, `.../trace/frames`, `.../diagnostic-bundle`) requires
   `RequireAuth → RequireAdmin` — a valid non-admin bearer is `403` before any resource
   lookup (so an admin endpoint never leaks existence), exactly like
   `GET /v1/admin/sessions/{id}/metrics`.
@@ -823,3 +825,44 @@ an `.svg` beside a `.dot` when graphviz is present. Every refusal names its own
 next command; the one worth knowing is `501`, which means the host's agent
 predates captures and never acked — `make rebuild HOST=<h>`, because retrying
 will never help.
+
+## 11. Per-frame client records (`?frames=1`)
+
+The 1 Hz samples of §2 say how a second went. To see one frame, open the session page with
+`?frames=1` (`?frames=0` turns it off again; `localStorage["quasar.frames"] = "1"` keeps it on).
+It is off by default, and then nothing is allocated. It is a flag of its own because `?bench=1`
+reads pixels back on every frame, which changes what is being measured.
+
+Record layout, limits and errors: `control-api.md` (amendment 126), `POST
+/v1/sessions/{id}/trace/frames` and `GET /v1/admin/sessions/{id}/trace/frames`.
+
+- **While streaming**, the page writes one 28-byte record per video frame into a ring it allocated
+  once and sends nothing. The ring holds 74,896 records (2 MiB): about 10 minutes at 120 fps, 20 at
+  60. Past that the **oldest record is overwritten first**, and the upload says how many were
+  (`overwritten`).
+- **After the stream ends**, or when the page is left inside the app, the page uploads the ring
+  once: at most 8 chunks per transport. A session holds 16, and takes 16 posts back to back, so a
+  WebTransport recording and the WebRTC one after a fallback both go up. There is no retry, and the
+  first refusal ends the upload.
+- **A takeover uploads too**, while the session goes on in the other tab. Both tabs share the 16
+  chunks, so the later one can be refused.
+- **A slow uplink loses records:** the server reads a request for at most 5 s, so a full chunk needs
+  about 0.6 Mbit/s.
+- **A page view of more than 24 hours loses them all:** a chunk counts from the recording's start,
+  and a start more than 24 hours old is dropped as implausible (§4).
+- **A tab that is closed, reloaded or crashes mid-stream loses its records.** Nothing is sent
+  during the stream and there is no send on unload.
+- **What each transport measures.** WebTransport: every field, except that PyroWave has no decode
+  length. WebRTC: arrival, decode length and present, and only in a browser whose
+  `requestVideoFrameCallback` reports `receiveTime`; without it no frame is recorded. A value the
+  page did not measure reads back as `null`, never 0.
+- **Read it** as an admin, during the retention of §6:
+
+  ```
+  GET /v1/admin/sessions/{id}/trace/frames?from=<unix ms>&to=<unix ms>&limit=5000
+  ```
+
+  `host_ts_unix_ms` puts each frame's arrival on the host's clock (§4), so it lines up with the
+  agent's samples and events.
+- The chunks are stored as `client.frames` events, a type that no other trace read, the
+  diagnostic bundle included, ever returns (`telemetry.InTrace`).

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Two 4KiB raw streams can expand to six bytes per byte in JSON. Leave room
 // for escaped output plus the fixed request/identity record.
@@ -276,9 +277,55 @@ fn default_phase() -> HelperPhase {
 /// operation and the record is bounded on both read and write.
 pub(crate) struct HelperJournal {
     path: PathBuf,
+    /// Set while a new operation has no journal yet, see `delete_lock_unless_written`.
+    unwritten: AtomicBool,
     _lease: std::fs::File,
 }
+/// Whether the locked file is still the one at the path. A holder may have deleted it and
+/// another operation made and locked a new one: only a lock on the file at the path
+/// excludes that operation, and only its holder may delete it.
+fn is_at(lease: &std::fs::File, lock: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = lease.metadata()?;
+    match std::fs::symlink_metadata(lock) {
+        Ok(m) => Ok((m.dev(), m.ino()) == (held.dev(), held.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 impl HelperJournal {
+    /// Deletes the lock files a killed agent left: no live holder and no journal.
+    pub fn delete_unused_locks(config: &super::RuntimeConfig) {
+        let root = config.image_state_path.as_ref().map(|p| p.join("helpers"));
+        for entry in root
+            .and_then(|p| p.read_dir().ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let lock = entry.path();
+            if lock.extension().is_none_or(|e| e != "lock") {
+                continue;
+            }
+            use std::os::unix::fs::OpenOptionsExt;
+            let Ok(lease) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock)
+            else {
+                continue;
+            };
+            if lease.try_lock().is_ok() && is_at(&lease, &lock).unwrap_or(false) {
+                let _ = Self {
+                    path: lock.with_extension(""),
+                    unwritten: false.into(),
+                    _lease: lease,
+                }
+                .read_recorded();
+            }
+        }
+    }
     pub async fn acquire(
         config: &super::RuntimeConfig,
         operation: &str,
@@ -305,27 +352,34 @@ impl HelperJournal {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let lease = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join(format!("{key}.lock")))
-            .map_err(|_| super::ErrorKind::Unavailable)?;
-        loop {
-            // SAFETY: lease remains open until this operation releases the lock.
-            if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
+        let lock = root.join(format!("{key}.lock"));
+        let lease = loop {
+            let lease = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock)
+                .map_err(|_| super::ErrorKind::Unavailable)?;
+            loop {
+                // SAFETY: lease remains open until this operation releases the lock.
+                if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+                    return Err(super::ErrorKind::Unavailable.into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
-                return Err(super::ErrorKind::Unavailable.into());
+            if is_at(&lease, &lock).map_err(|_| super::ErrorKind::Unavailable)? {
+                break lease;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        };
         Ok(Self {
             path: root.join(key),
+            unwritten: false.into(),
             _lease: lease,
         })
     }
@@ -352,6 +406,15 @@ impl HelperJournal {
             Err(_) => Err(super::ErrorKind::Unavailable.into()),
         }
     }
+    /// [`Self::read`] for an operation recorded earlier. `None` when its journal is gone;
+    /// the lock file `acquire` made again for it is then deleted.
+    pub fn read_recorded(&self) -> Result<Option<HelperIntent>, super::RuntimeError> {
+        let intent = self.read()?;
+        if intent.is_none() {
+            self.delete_completed()?;
+        }
+        Ok(intent)
+    }
     pub fn write(&self, intent: &HelperIntent) -> Result<(), super::RuntimeError> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let bytes = serde_json::to_vec(intent).map_err(|_| super::ErrorKind::Protocol)?;
@@ -375,7 +438,13 @@ impl HelperJournal {
             .and_then(|_| file.sync_all())
             .map_err(|_| super::ErrorKind::Unavailable)?;
         std::fs::rename(&temp, &self.path).map_err(|_| super::ErrorKind::Unavailable)?;
+        self.unwritten.store(false, Ordering::Relaxed);
         self.sync_parent()
+    }
+    /// Deletes the lock file on drop if no journal was written by then. On drop, because
+    /// the client's deadline cancels an operation by dropping it.
+    pub fn delete_lock_unless_written(&self) {
+        self.unwritten.store(true, Ordering::Relaxed);
     }
     /// Used only when Docker conclusively rejected a mutation before creating
     /// anything. Ambiguous mutations intentionally retain their journal.
@@ -399,5 +468,12 @@ impl HelperJournal {
         std::fs::File::open(self.path.parent().unwrap())
             .and_then(|f| f.sync_all())
             .map_err(|_| super::ErrorKind::Unavailable.into())
+    }
+}
+impl Drop for HelperJournal {
+    fn drop(&mut self) {
+        if *self.unwritten.get_mut() {
+            let _ = self.delete_completed();
+        }
     }
 }

@@ -954,10 +954,10 @@ describe("SessionPage — an app that exits early is not a network problem (#449
     await advance(100);
   };
 
-  it("the refused mint lands first, then the session reads failed: the app-exit card replaces the guess", async () => {
+  it("the refused mint lands first, then the session reads failed: no network card in between", async () => {
     await bootingPage();
     await mintRefused();
-    expect(screen.getByText(NETWORK)).not.toBeNull();
+    expect(screen.queryByText(NETWORK)).toBeNull();
 
     currentSession = exited();
     await advance(1_500);
@@ -989,13 +989,24 @@ describe("SessionPage — an app that exits early is not a network problem (#449
     expect(screen.queryByText(NETWORK)).toBeNull();
   });
 
-  it("a session still running when the mint is refused keeps the network card", async () => {
+  it("a session that still reads running when the mint says it ended waits for the reason", async () => {
     await bootingPage();
     await mintRefused();
     await advance(3_000);
+    expect(screen.queryByText(NETWORK)).toBeNull();
 
+    currentSession = makeSession({ state: "stopped" });
+    await advance(1_500);
+    expect(screen.queryByText(NETWORK)).toBeNull();
+    expect(screen.getByText("The session ended before it started")).not.toBeNull();
+  });
+
+  it("any other refusal of the mint is still a network problem", async () => {
+    await bootingPage();
+    mintSignalingToken.mockRejectedValue(new ApiError(403, "forbidden", "not yours"));
+    await act(async () => lastOnRecovery?.(failed));
+    await advance(100);
     expect(screen.getByText(NETWORK)).not.toBeNull();
-    expect(screen.queryByText(APP_EXIT)).toBeNull();
   });
 });
 

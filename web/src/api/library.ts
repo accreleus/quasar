@@ -28,13 +28,14 @@ export function getMySessions(token: string): Promise<MySessionsResponse> {
 }
 
 /** Every enabled app the user can see, following `next_cursor` (50 per page). */
-export function listApps(token: string): Promise<AppsResponse> {
+export function listApps(token: string, signal?: AbortSignal): Promise<AppsResponse> {
   return collectCursorEnvelope(
     (cursor) => {
       const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-      return apiFetch<AppsResponse>(`/apps${params}`, { token });
+      return apiFetch<AppsResponse>(`/apps${params}`, { token, signal });
     },
     "listApps",
+    signal,
   );
 }
 
@@ -125,13 +126,24 @@ export function putSteamWarm(token: string, signal?: AbortSignal): Promise<void>
 }
 
 /** Pass `signal` to abort on unmount: a request that outlives its component
- *  still lands server-side and creates a session nobody is waiting for. */
+ *  still lands server-side and creates a session nobody is waiting for.
+ *
+ *  `idempotencyKey`: one per user launch action, the same on every repeat of it.
+ *  A repeat of a launch that already made a session answers `{ session }` alone,
+ *  with no `signaling` (control-api.md §Launch idempotency key). */
 export function launchSession(
   token: string,
   req: LaunchRequest,
   signal?: AbortSignal,
-): Promise<LaunchResponse> {
-  return apiFetch<LaunchResponse>("/sessions", { method: "POST", body: req, token, signal });
+  idempotencyKey?: string,
+): Promise<LaunchResponse | SessionResponse> {
+  return apiFetch<LaunchResponse | SessionResponse>("/sessions", {
+    method: "POST",
+    body: req,
+    token,
+    signal,
+    headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+  });
 }
 
 export function getSession(token: string, id: string): Promise<SessionResponse> {

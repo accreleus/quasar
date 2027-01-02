@@ -25,9 +25,10 @@ import (
 // host side is then left to placement's 503.
 //
 // Hard failure means EVERY rung is ineligible, or a chain-level presentation
-// failure is on record. A chain whose top rung is ineligible but whose floor is
-// fine is `risky` and allowed — the eligible-if-any inversion, so a 4K chain does
-// not vanish for a client that cannot decode 4K.
+// failure younger than PresentationRetryAfter is on record. A chain whose top
+// rung is ineligible but whose floor is fine is `risky` and allowed — the
+// eligible-if-any inversion, so a 4K chain does not vanish for a client that
+// cannot decode 4K.
 func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, lp LaunchParams) (profile.LaunchProfile, error) {
 	p, err := c.store.GetLaunchProfile(ctx, lp.ProfileID)
 	if err != nil {
@@ -96,10 +97,10 @@ func (c *Coordinator) probeEvalInput(ctx context.Context, userID, deviceID, appI
 		c.log.Warn("AS10-03: device scope load failed, gating without probe or history", "user_id", userID, "err", err)
 		return in
 	}
-	if chains, rungs, err := c.store.ProfileFailures(ctx, userID, scope.DeviceKey); err != nil {
+	if chains, rungs, retryDue, err := c.store.ProfileFailures(ctx, userID, scope.DeviceKey); err != nil {
 		c.log.Warn("AS10-03: profile failure history load failed, gating without it", "user_id", userID, "err", err)
 	} else {
-		in.HistoricalFailures, in.HistoricalRungFailures = chains, rungs
+		in.HistoricalFailures, in.HistoricalRungFailures, in.HistoricalRetryDue = chains, rungs, retryDue
 	}
 	in.Probe = eligibilityProbe(scope.Probe)
 	return in

@@ -59,7 +59,7 @@ func TestIdlePreviewUsesWholeGroupAfterPartialHardwareEdit(t *testing.T) {
 	if err != nil || preview.ContentSHA256 != wantDigest {
 		t.Fatalf("partial edit digest did not bind full hardware group: %s want %s: %v", preview.ContentSHA256, wantDigest, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); err != nil {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); err != nil {
 		t.Fatalf("full candidate approval failed: %v", err)
 	}
 	var desiredDigest *string
@@ -100,7 +100,7 @@ func TestIdleApprovalUsesOneConnectionForLockedReview(t *testing.T) {
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("single-connection preview failed: %+v %v", preview, err)
 	}
-	approved, err := limited.ApproveIdleApply(deadline, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := limited.ApproveIdleApply(deadline, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil || approved.Phase != "waiting" || !approved.AdmissionRestricted {
 		t.Fatalf("locked review borrowed a second connection or missed the grant: %+v %v", approved, err)
 	}
@@ -149,7 +149,7 @@ func TestIdleApplyDeploymentUsesCurrentTypedBaseline(t *testing.T) {
 	if unavailable, err := store.PreviewIdleApply(ctx, hostID, "hardware"); err != nil || unavailable != nil {
 		t.Fatalf("offline host offered an approval candidate: %+v %v", unavailable, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); !errors.Is(err, ErrApprovalSuperseded) {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); !errors.Is(err, ErrApprovalSuperseded) {
 		t.Fatalf("offline host accepted a reviewed approval: %v", err)
 	}
 }
@@ -208,7 +208,7 @@ func TestIdleApplyAutomaticUsesFencedAccessibleProbeEvidence(t *testing.T) {
 		preview.Resolved["render_node"] != "/dev/dri/by-path/pci-0000:04:00.0-render" {
 		t.Fatalf("accessible passing GPU did not resolve Automatic: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestIdleApprovalSurvivesUnrelatedSafeEditButRelevantEditSupersedes(t *testi
 		t.Fatal(err)
 	}
 	review := reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview))
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", review)
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", review, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestIdleApprovalSurvivesUnrelatedSafeEditButRelevantEditSupersedes(t *testi
 	if err != nil || superseded.Phase != "revoked_unstarted" || superseded.AdmissionRestricted {
 		t.Fatalf("relevant edit did not supersede locally: %+v %v", superseded, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", review); err != ErrApprovalSuperseded {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", review, ""); err != ErrApprovalSuperseded {
 		t.Fatalf("old review revived after relevant edit: %v", err)
 	}
 }
@@ -438,11 +438,11 @@ func TestCancellingOneRestartGroupRotatesOtherGroupReviewFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview)))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview)), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CancelIdleApply(ctx, hostID, approved.AttemptID); err != nil {
+	if _, err := store.CancelIdleApply(ctx, hostID, approved.AttemptID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT review_id::text FROM host_approval_review_tokens
@@ -610,7 +610,7 @@ func TestIdleApplyWaitingReportsCurrentSessionAndPreparationBlockers(t *testing.
 	if err != nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestIdleApprovalExpiresOnControlPlaneBootWithoutLosingSavedPolicy(t *testin
 		ApprovalReviewID:        approved.ApprovalReviewID,
 		ExpiresAt:               time.Now().UTC().Add(time.Hour),
 	}
-	approval, err := store.ApproveIdleApply(ctx, hostID, "hardware", review)
+	approval, err := store.ApproveIdleApply(ctx, hostID, "hardware", review, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +781,7 @@ func TestIdleApprovalExpiresOnControlPlaneBootWithoutLosingSavedPolicy(t *testin
 	if err != nil || got.Phase != "revoked_unstarted" || got.AdmissionRestricted {
 		t.Fatalf("empty journal did not settle old approval: %+v %v", got, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", review); err != ErrApprovalSuperseded {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", review, ""); err != ErrApprovalSuperseded {
 		t.Fatalf("delayed pre-boot request was authorized again: %v", err)
 	}
 }
@@ -804,22 +804,22 @@ func TestCancelWaitingIdleApplyKeepsOtherHoldAndFreshReviewCanReapprove(t *testi
 		t.Fatal(err)
 	}
 	firstReview := reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview))
-	first, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview)
+	first, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if replay, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview); err != nil || replay.AttemptID != first.AttemptID {
+	if replay, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview, ""); err != nil || replay.AttemptID != first.AttemptID {
 		t.Fatalf("identical replay: %+v %v", replay, err)
 	}
 	manual := admission.NewStore(pool)
 	if _, err := manual.Acquire(ctx, hostID, admission.ManualOwner, admission.ReasonManualDrain); err != nil {
 		t.Fatal(err)
 	}
-	cancelled, err := store.CancelIdleApply(ctx, hostID, first.AttemptID)
+	cancelled, err := store.CancelIdleApply(ctx, hostID, first.AttemptID, "")
 	if err != nil || cancelled.Phase != "revoked_unstarted" || cancelled.AdmissionRestricted {
 		t.Fatalf("cancelled: %+v %v", cancelled, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview); err != ErrApprovalSuperseded {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview, ""); err != ErrApprovalSuperseded {
 		t.Fatalf("old review replayed: %v", err)
 	}
 	view, err = store.GetPolicy(ctx, hostID)
@@ -830,11 +830,11 @@ func TestCancelWaitingIdleApplyKeepsOtherHoldAndFreshReviewCanReapprove(t *testi
 	if secondReview.ApprovalReviewID == firstReview.ApprovalReviewID {
 		t.Fatal("review token did not change after cancellation")
 	}
-	second, err := store.ApproveIdleApply(ctx, hostID, "hardware", secondReview)
+	second, err := store.ApproveIdleApply(ctx, hostID, "hardware", secondReview, "")
 	if err != nil || second.AttemptID == first.AttemptID {
 		t.Fatalf("fresh approval: %+v %v", second, err)
 	}
-	if _, err := store.CancelIdleApply(ctx, hostID, second.AttemptID); err != nil {
+	if _, err := store.CancelIdleApply(ctx, hostID, second.AttemptID, ""); err != nil {
 		t.Fatal(err)
 	}
 	thirdView, err := store.GetPolicy(ctx, hostID)
@@ -858,7 +858,7 @@ func TestCancelWaitingIdleApplyKeepsOtherHoldAndFreshReviewCanReapprove(t *testi
 	if guardedID == firstReview.ApprovalReviewID || guardedID == secondReview.ApprovalReviewID {
 		t.Fatalf("issued review ID reused: %s", guardedID)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview); err != ErrApprovalSuperseded {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", firstReview, ""); err != ErrApprovalSuperseded {
 		t.Fatalf("first cancelled request revived after second cancellation: %v", err)
 	}
 	restrictions, err := manual.List(ctx, hostID)
@@ -896,7 +896,7 @@ func TestOfferedApprovalBootAndCancelKeepProtectionUntilJournalProof(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview)))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview)), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +917,7 @@ func TestOfferedApprovalBootAndCancelKeepProtectionUntilJournalProof(t *testing.
 		current.Remedy == nil || !strings.Contains(*current.Remedy, "authenticated agent journal") {
 		t.Fatalf("offered boot must protect: %+v %v", current, err)
 	}
-	repeat, err := store.CancelIdleApply(ctx, hostID, approved.AttemptID)
+	repeat, err := store.CancelIdleApply(ctx, hostID, approved.AttemptID, "")
 	if err != nil || repeat.Phase != "cancel_pending" || !repeat.AdmissionRestricted {
 		t.Fatalf("uncertain cancel released hold: %+v %v", repeat, err)
 	}
@@ -951,7 +951,7 @@ func TestAcceptedThenRecoveredCannotReplayOldReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview))
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", old)
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", old, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +965,7 @@ func TestAcceptedThenRecoveredCannotReplayOldReview(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE host_approval_review_tokens SET review_id=gen_random_uuid() WHERE host_id=$1::uuid AND group_key='hardware'`, hostID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", old); err != ErrApprovalSuperseded {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", old, ""); err != ErrApprovalSuperseded {
 		t.Fatalf("recovered candidate replay: %v", err)
 	}
 	view, err = store.GetPolicy(ctx, hostID)
@@ -1163,7 +1163,7 @@ func TestIdleCancelProjectsTheHostFromItsRecordedDisconnect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview)))
+		approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(view.Groups["hardware"].ApprovalPreview.(*ApprovalPreview)), "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1173,7 +1173,7 @@ func TestIdleCancelProjectsTheHostFromItsRecordedDisconnect(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := store.CancelIdleApply(ctx, hostID, approved.AttemptID); err != nil {
+		if _, err := store.CancelIdleApply(ctx, hostID, approved.AttemptID, ""); err != nil {
 			t.Fatal(err)
 		}
 		var status string
@@ -1252,7 +1252,7 @@ func TestAutomaticEncoderVulkanEncodeExcludedResolutionAndSupersede(t *testing.T
 	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "nvenc" {
 		t.Fatalf("re-observed excluded NVIDIA GPU preview = %+v, err=%v (want encoder=nvenc)", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1405,7 +1405,7 @@ func TestReviewWarningExplicitVulkanAndInvariants(t *testing.T) {
 		t.Fatalf("expected 'will be used' in message: %q", w.Message)
 	}
 	// Approval still succeeds with a warning present.
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(warned)); err != nil {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(warned), ""); err != nil {
 		t.Fatalf("approval with warning failed: %v", err)
 	}
 
@@ -1600,7 +1600,7 @@ func TestReviewWarningNoSupersedeOrReviewRotation(t *testing.T) {
 			}
 
 			// Approve, then warning disappears -> waiting approval is NOT superseded.
-			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(afterAppear))
+			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(afterAppear), "")
 			if err != nil {
 				t.Fatal(err)
 			}

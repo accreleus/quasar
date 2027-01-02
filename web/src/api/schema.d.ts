@@ -765,6 +765,8 @@ export interface paths {
                     content: {
                         "application/json": {
                             user?: components["schemas"]["User"];
+                            /** @description Amendment 120, optional. True on a control plane that honours Idempotency-Key on POST /v1/sessions; absent on an older one. A client repeats a launch freely only when it is true. */
+                            launch_idempotency_v1?: boolean;
                         };
                     };
                 };
@@ -2652,6 +2654,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/users/{id}/performance-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete the user's recorded client-performance failures, on all devices (Amendment 119). */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Cleared; 0 when there was nothing to clear. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Failure rows deleted. */
+                            cleared: number;
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/users/{id}/entitlements": {
         parameters: {
             query?: never;
@@ -3781,7 +3829,12 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    /** @description Amendment 120, optional. A key the client chose for this launch. A repeat with the same key and the same body answers 200 with the session the first request made; with a different body, 409 idempotency_key_reused. A bare value, not a quoted string. Present and malformed is 400 validation_failed. Absent: no change. Honoured only where GET /v1/me carries launch_idempotency_v1. See control-api.md, Launch idempotency key. */
+                    "Idempotency-Key"?: components["parameters"]["IdempotencyKeyHeader"];
+                    /** @description The media stack that plays the stream, as the client states it: `<name>` or `<name>/<version>`, read up to the first comma. An empty value counts as no header. name is 1 to 32 of a-z 0-9 . _ - (first a letter or digit; read without regard to case), an open set with gstreamer, browser and none in use; any other name is an unknown engine and proceeds. version is that runtime's own version, strict MAJOR.MINOR.PATCH with no leading v; browser and none carry none. Never refused for itself. With no header, a request carrying Origin reads as browser, else one carrying X-Quasar-Client-Version reads as gstreamer with no version, else browser. Read at launch only. Client-stated: it informs compatibility and authorizes nothing. See control-api.md, Media engine. */
+                    "X-Quasar-Media-Engine"?: components["parameters"]["MediaEngineHeader"];
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -3791,6 +3844,15 @@ export interface paths {
                 };
             };
             responses: {
+                /** @description Amendment 120: an earlier request with this Idempotency-Key made the session. The session as it is now, in any state; no signaling coordinates. Nothing is launched. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SessionEnvelope"];
+                    };
+                };
                 /** @description Session assigned. */
                 201: {
                     headers: {
@@ -3812,15 +3874,18 @@ export interface paths {
                     };
                 };
                 404: components["responses"]["NotFound"];
-                /** @description session_quota_exceeded / home_in_use / profile_ineligible / profile_not_launchable_for_app / conflict (pre-existing), or (Phase 3) home_not_provisioned - a derived tile whose parent has no home on any host - or parent_app_disabled. RH05: home_conflict takes precedence over home_not_provisioned when a conflicting canonical claim (including gc_pending) or known tombstoned row exists, including on derived tiles. Amendment 12 (#296): conflict is no longer returned for an explicit stream.codec the placed host cannot encode - that arm leaves the launch path (the codec is now a placement gate; see 503) and survives only on the certification bench. */
+                /** @description session_quota_exceeded / home_in_use / profile_ineligible / profile_not_launchable_for_app / conflict (pre-existing), idempotency_key_reused (amendment 120, only for a request with an Idempotency-Key), or (Phase 3) home_not_provisioned - a derived tile whose parent has no home on any host - or parent_app_disabled. RH05: home_conflict takes precedence over home_not_provisioned when a conflicting canonical claim (including gc_pending) or known tombstoned row exists, including on derived tiles. Amendment 12 (#296): conflict is no longer returned for an explicit stream.codec the placed host cannot encode - that arm leaves the launch path (the codec is now a placement gate; see 503) and survives only on the certification bench. home_in_use carries Retry-After when the session holding the home is stopping. home_conflict with reason teardown_pending answers a launch on a home whose last session ended before its host finished ending it (control-api.md, "The teardown bound"); no Retry-After. */
                 409: {
                     headers: {
+                        /** @description delta-seconds; sent with home_in_use only when the session holding the home is stopping. At most 2; see control-api.md, 'The teardown bound'. */
+                        "Retry-After"?: number;
                         [name: string]: unknown;
                     };
                     content: {
                         "application/json": components["schemas"]["ErrorEnvelope"];
                     };
                 };
+                426: components["responses"]["ClientOrMediaEngineTooOld"];
                 503: components["responses"]["Unavailable"];
             };
         };
@@ -4082,7 +4147,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
-                /** @description session_not_reconnectable (terminal or stopping), or transport_unavailable (the session's transport is webrtc, or its host's WebTransport endpoint is no longer usable; use signaling-token instead). */
+                /** @description session_not_reconnectable (terminal or stopping), or transport_unavailable (the session's transport is webrtc, or its host's WebTransport endpoint is no longer usable; use signaling-token instead; amendment 117: also when the agent holds no WebTransport session for the id, which is temporary while the session is still assigned). */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -4455,6 +4520,65 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/trace/frames": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Client uploads one chunk of its session's per-frame records (owner or admin).
+         * @description Amendment 126. Accepted until 10 minutes after the session ended. A chunk the session already holds is accepted and not stored again. 16 posts at once, then one per 2 s; after a 429 the same chunk may be sent again 2 s later. A body over 384 KiB is 400.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TraceFramesRequest"];
+                };
+            };
+            responses: {
+                /** @description Accepted. */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description conflict — the session already holds 16 chunks, or ended more than 10 minutes ago. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+                429: components["responses"]["RateLimited"];
             };
         };
         delete?: never;
@@ -7618,6 +7742,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/hosts/{id}/journal-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read the journal entries a restored database has no record of.
+         * @description The restart-scope entries of the agent's last complete journal inventory that the database has neither an attempt nor an approval row for. Empty when the quarantine has another cause or more than 256 entries are unknown. Normative behavior: control-api.md section "Accepting restored journal history".
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The current review. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["JournalReview"];
+                    };
+                };
+                /** @description validation_failed: malformed host ID. */
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found: unknown host. */
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/hosts/{id}/journal-review/accept-restored": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept the reviewed journal entries as history of a restored database.
+         * @description The administrator states that the database was restored from an earlier backup and names the reviewed list. The listed final entries are recorded as accepted history and audited once; the journal gate returns to pending. It opens nothing: the host stays restricted until the agent's next complete inventory is reconciled. No attempt is written, no setting changes and nothing is sent to the agent. A repeat on a host that is no longer quarantined answers 200 and writes nothing. Every 4xx writes nothing. Normative behavior: control-api.md section "Accepting restored journal history".
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["JournalAcceptRestoredRequest"];
+                };
+            };
+            responses: {
+                /** @description Accepted, or already accepted; the review as it now reads. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["JournalReview"];
+                    };
+                };
+                /** @description validation_failed: malformed host ID, or a body other than exactly {"acknowledge":"database_restored","review":"<64 lowercase hex>"}. No write. */
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found: unknown host. No write. */
+                404: components["responses"]["NotFound"];
+                /** @description journal_not_quarantined: the journal gate is not quarantined and the host has no accepted history. journal_not_repairable: the review is null (another cause, an unfinished or uncertain entry, or nothing listed). journal_review_changed: review does not name the current list. No write. */
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/hosts/{id}/policy/retry": {
         parameters: {
             query?: never;
@@ -8105,11 +8333,12 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * UI-P4: delete an encode rung. 409 while any launch profile lists it.
-         * @description REFUSE-IF-IN-USE. 409 conflict while the rung appears in any launch_profile_rungs row. The
-         *     admin UI's disabled Delete button is a UX affordance, NEVER the enforcement - the same
-         *     posture as DELETE /v1/apps/{id} and DELETE /v1/admin/runtime-presets/{id}. The FK
-         *     (ON DELETE RESTRICT) is the backstop under this check, not the gate.
+         * UI-P4: retire an encode rung. 409 while any launch profile lists it.
+         * @description REFUSE-IF-LISTED. 409 conflict while the rung appears in any launch_profile_rungs row.
+         *     Sessions never block it. The row is kept and marked retired (Amendment 144, signed 2026-12-28 by the owner, accreleus/quasar#1936):
+         *     it leaves the list, PATCH and DELETE on it answer 404, a launch-profile write that lists it
+         *     is 400, and its id stays taken (POST with it is 409). The admin UI's disabled Delete button
+         *     is a UX affordance, NEVER the enforcement.
          */
         delete: {
             parameters: {
@@ -8122,7 +8351,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Rung removed. */
+                /** @description Rung retired. */
                 204: {
                     headers: {
                         [name: string]: unknown;
@@ -8837,6 +9066,66 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["Capture"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/sessions/{id}/trace/frames": {
+        parameters: {
+            query?: {
+                /** @description Window start, unix ms, against each frame's ts_unix_ms. Same default (5 min) and clamp ([2,10] min) as the diagnostic bundle. */
+                from?: number;
+                /** @description Window end, unix ms. */
+                to?: number;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * A session's per-frame client records, decoded, oldest arrival first.
+         * @description Amendment 126. A value the client did not measure is null, never 0.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Window start, unix ms, against each frame's ts_unix_ms. Same default (5 min) and clamp ([2,10] min) as the diagnostic bundle. */
+                    from?: number;
+                    /** @description Window end, unix ms. */
+                    to?: number;
+                    limit?: number;
+                    cursor?: string;
+                };
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TraceFramesResponse"];
                     };
                 };
                 401: components["responses"]["Unauthorized"];
@@ -10112,7 +10401,7 @@ export interface components {
         /** @enum {string} */
         SessionState: "pending" | "assigned" | "starting" | "running" | "stopping" | "stopped" | "failed";
         Error: {
-            /** @description e.g. validation_failed, unauthorized, forbidden, not_found, conflict, session_quota_exceeded, home_in_use, home_not_provisioned, parent_app_disabled, profile_ineligible, profile_not_launchable_for_app, no_host_available, capacity_exhausted, host_not_ready, restart_required, stale_revision, unsupported_source, approval_superseded, approval_expired, attempt_conflict, cancel_too_late, retry_exhausted, home_conflict, placement_ineligible, inherited_placement, recovery_uncertain, rate_limited, authorization_pending, slow_down, access_denied, expired_token, reauthentication_required (amendment 102), match_code_mismatch (amendment 103), internal. Open string, not an enum: new codes are additive and an unknown one falls through to a client's generic per-status branch. */
+            /** @description e.g. validation_failed, unauthorized, forbidden, not_found, conflict, session_quota_exceeded, home_in_use, home_not_provisioned, parent_app_disabled, profile_ineligible, profile_not_launchable_for_app, no_host_available, capacity_exhausted, host_not_ready, restart_required, stale_revision, unsupported_source, approval_superseded, approval_expired, attempt_conflict, cancel_too_late, retry_exhausted, home_conflict, placement_ineligible, inherited_placement, recovery_uncertain, rate_limited, authorization_pending, slow_down, access_denied, expired_token, reauthentication_required (amendment 102), match_code_mismatch (amendment 103), idempotency_key_reused (amendment 120), media_engine_too_old (amendment 125), internal. Open string, not an enum: new codes are additive and an unknown one falls through to a client's generic per-status branch. */
             code: string;
             message: string;
             /** @description Present on restart_required. */
@@ -10128,16 +10417,26 @@ export interface components {
                 id: string;
                 name: string;
             }[];
-            /** @description Amendment 40 (#602), ADDITIVE: a machine-readable cause under code. On 503 no_host_available, home_host_unavailable: the launch is pinned to the host that holds the caller's home for this app (Amendment 53: or it is pinned to the host of the caller's Steam home for a sharing launch) and that host is offline or no longer enrolled. Only an admin clears it, so a client does not spend its automatic retry on it. Names no host. Amendment 56 (accreleus/quasar#1066), on 503 no_host_available: compat_tool_missing (no online host has the GE compatibility tool the launched game's per-game mapping names; never for the fleet default). Amendment 53 (#1001), on 409 home_in_use: steam_library_open_in_desktop (the holder mounts the Steam library as a shared home) or steam_game_running (the refused launch shares the library and a Steam session holds it); absent when the holder is already stopping. Amendment 59 (accreleus/quasar#1133), on 503 capacity_exhausted: steam_restarting, on every one a launch gets while the caller's parked session is stopping (a claim that fails stops it) or the caller's released runtime holds the home (control-api.md §Warm Steam, "Claim" and "Park on exit"); the client keeps its automatic retry. Open string: a client treats an unknown value as absent. */
+            /** @description Amendment 40 (#602), ADDITIVE: a machine-readable cause under code. On 503 no_host_available, home_host_unavailable: the launch is pinned to the host that holds the caller's home for this app (Amendment 53: or it is pinned to the host of the caller's Steam home for a sharing launch) and that host is offline or no longer enrolled. Only an admin clears it, so a client does not spend its automatic retry on it. Names no host. Amendment 56 (accreleus/quasar#1066), on 503 no_host_available: compat_tool_missing (no online host has the GE compatibility tool the launched game's per-game mapping names; never for the fleet default). Amendment 53 (#1001), on 409 home_in_use: steam_library_open_in_desktop (the holder mounts the Steam library as a shared home) or steam_game_running (the refused launch shares the library and a Steam session holds it); absent when the holder is already stopping. Amendment 59 (accreleus/quasar#1133), on 503 capacity_exhausted: steam_restarting, on every one a launch gets while the caller's parked session is stopping (a claim that fails stops it) or the caller's released runtime holds the home (control-api.md §Warm Steam, "Claim" and "Park on exit"); the client keeps its automatic retry. On 409 home_conflict: teardown_pending (the home's last session ended before its host finished ending it; it clears by itself, control-api.md "The teardown bound"). Open string: a client treats an unknown value as absent. */
             reason?: string;
         };
         ErrorEnvelope: {
             error: components["schemas"]["Error"];
         };
+        /** @description The 426 media_engine_too_old body: the standard error envelope plus its fields as top-level siblings. error.message is written for the person and names the floor and what the client reported. min_client_version is never present. */
+        MediaEngineTooOldError: {
+            error: components["schemas"]["Error"];
+            /** @description The media engine the floor is for. Today: gstreamer. */
+            media_engine: string;
+            /** @description The operator's floor for that engine, MAJOR.MINOR.PATCH. */
+            min_media_engine_version: string;
+            /** @description Present only when the operator configured a latest-version advisory. */
+            latest_client_version?: string;
+        };
         /** @description The 426 body (P9-08 / #380). The standard error envelope plus the two advisory fields as TOP-LEVEL SIBLINGS - the same place the login 200 carries them, so a client reads them from one location whatever the status. A gated client never reaches a 200, so this is its only chance to learn which version to update to. */
         ClientTooOldError: {
             error: components["schemas"]["Error"];
-            /** @description Always present on a 426 - the gate only fires when a floor is configured. */
+            /** @description Always present on a 426 client_too_old - the gate only fires when a floor is configured. */
             min_client_version: string;
             /** @description Present only when the operator configured a latest-version advisory. */
             latest_client_version?: string;
@@ -10775,7 +11074,7 @@ export interface components {
             state: components["schemas"]["SessionState"];
             state_detail: string | null;
             error_message: string | null;
-            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early"; amendment 108 documents "app_never_presented" and "answer_rejected" and writes it in the same transaction as the terminal transition. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
+            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early"; amendment 108 documents "app_never_presented" and "answer_rejected" and writes it in the same transaction as the terminal transition. Erratum to amendment 117: also "client_never_connected", the agent's idle reap of a session no client's media transport ever connected to; that session ends failed with end_reason idle_timeout. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
             failure_code: string | null;
             /** @description First-run-experience §S5. The app container's own captured log tail (newline-joined, oldest first, ~100 lines bound) - the only surviving copy, since app containers run --rm. Always serialized; null unless a failure warranted capturing it. Rendered preformatted, distinct from error_message's prose rendering. */
             app_log_tail: string | null;
@@ -10844,6 +11143,8 @@ export interface components {
             launch_phase?: "queued" | "assigned" | "preparing" | "booting" | "ready" | "other" | null;
             /** @description Amendment 108. The client may show the stream; exactly launch_phase == ready. Latched per generation. */
             ready_to_reveal?: boolean;
+            /** @description Amendment 120, optional. The Idempotency-Key of the launch request that made this session, as sent. Omitted, never null, when the launch carried none or the server is from before the amendment. */
+            idempotency_key?: string;
             /**
              * @description Amendment 108. Why the current generation was revealed; null while ready_to_reveal is false. An unknown value reads as other.
              * @enum {string|null}
@@ -10858,6 +11159,7 @@ export interface components {
             end_reason?: "user_stopped" | "admin_stopped" | "entitlement_revoked" | "host_draining" | "host_lost" | "start_timed_out" | "session_lost" | "launch_failed" | "signaling_failed" | "stream_unsustainable" | "game_exited" | "app_exited" | "idle_timeout" | "client_disconnected" | "agent_restarted" | "other" | null;
             reconnectable?: components["schemas"]["SessionReconnectable"];
             budgets?: components["schemas"]["SessionBudgets"];
+            attachment?: components["schemas"]["SessionAttachment"];
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -10891,9 +11193,16 @@ export interface components {
             signaling: boolean;
             transport: boolean;
         };
+        /** @description Amendment 121, optional: an older server omits it. Whether a client is attached to the session now, and whether that client is the caller's device. It never carries a device id, name, address or user agent. */
+        SessionAttachment: {
+            /** @description true while a client signaling WebSocket is attached to the session, or its host reports a WebTransport client attached. false when neither is, and on a pending, parked, stopping or ended session. null when the server cannot tell: a live WebTransport session with no signaling attachment whose host has not said, over its current agent connection, whether it has a client. For display only: false is not proof that nobody is playing. */
+            attached: boolean | null;
+            /** @description true when the attached client is the caller's device, false when it is another one. null when attached is not true (null included), when the caller is not the session's owner, when the caller's token or the attached client's token has no device binding, or when the attached client's device was deleted before its attach was recorded. */
+            this_device: boolean | null;
+        };
         /** @description Amendment 108. The server's clocks, in seconds, so a client times its copy against them. */
         SessionBudgets: {
-            /** @description The control plane's start watchdog (starting to running). */
+            /** @description The control plane's start watchdog (the agent's session_start ack to running; amendment 117). */
             start_timeout_s: number;
             /** @description How long an accepted swap may stay unresolved before the control plane ends the session. */
             swap_ready_timeout_s: number;
@@ -10901,6 +11210,8 @@ export interface components {
             app_boot_timeout_s: number | null;
             /** @description The agent's reveal cap for the current generation; null when unknown or off. */
             reveal_cap_s: number | null;
+            /** @description Amendment 118, optional: absent on a control plane from before it. The sum of the control plane's waits on the way out of assigned (the session_assign ack, the session_start ack, the start watchdog), counted from the first read that serves it as an integer; null at every other time: before the assign is sent, once the session has left assigned, and after a control-plane restart (control-api.md, budgets). */
+            assign_timeout_s?: number | null;
         };
         LaunchProgress: {
             /** @enum {string} */
@@ -11402,6 +11713,37 @@ export interface components {
             current: components["schemas"]["HostPolicy"];
             /** @description Keys changed since expected_revision. */
             changed_keys: string[];
+        };
+        JournalReview: {
+            /**
+             * @description The host's journal gate.
+             * @enum {string}
+             */
+            state: "pending" | "complete" | "quarantined";
+            /** @description Opaque token naming exactly the listed entries. Null unless the gate is quarantined and every listed entry is final. */
+            review: string | null;
+            entries: components["schemas"]["JournalReviewEntry"][];
+        };
+        JournalReviewEntry: {
+            /** Format: uuid */
+            attempt_id: string;
+            group: string;
+            revision: string;
+            content_sha256: string;
+            /** @description The agent's journal phase. Only applied, recovered and released can be accepted. */
+            phase: string;
+            journal_sequence: string;
+            /** Format: date-time */
+            reported_at: string;
+        };
+        JournalAcceptRestoredRequest: {
+            /**
+             * @description The administrator states that this database was restored from an earlier backup.
+             * @enum {string}
+             */
+            acknowledge: "database_restored";
+            /** @description The review token read from GET journal-review. */
+            review: string;
         };
         HostPolicyRetryRequest: {
             group: string;
@@ -11954,10 +12296,10 @@ export interface components {
          */
         ApplyAttemptState: "queued" | "waiting_sessions" | "pending" | "pulling" | "recreating" | "verifying" | "succeeded" | "failed" | "cancelled";
         /**
-         * @description Why an attempt failed. A CLOSED vocabulary of STABLE IDENTIFIERS the UI maps to text, shared verbatim with agent-api.md release_state.reason and with the release_apply ack's error, so ONE client-side mapping serves the wire, this API and the history. Non-null exactly when the state is failed. "unsupported" is written by the control plane and never sent on the wire: no ack arrived within the 10s ack timeout, so the agent build predates the amendment. A client meeting an unrecognized value renders it verbatim. "signature_missing" and "signature_invalid" are amendment 5's two APPENDED values (#120): a host that requires a signed release, or verifies and was asked for a named release, met an unsigned one, and a manifest signature that did not verify (bad signature, untrusted key, digests not named by the signed manifest, or a signature that could not be fetched - all fail closed; a blank trusted-key list is the org key). Signature verification is ON BY DEFAULT (mode verify, org release key; ADR 0003 as amended by accreleus/quasar#621, amendment 94); a host opts out with mode off. AMENDMENT 14 (#353) APPENDS five values, produced only by an owned machine and each meaning "nothing changed": recipe_unsupported (the recovery actor lacks the recipe revision an image declares, ADR 0008), owner_conflict (a Quasar-looking container without this installation's labels is in the way), backup_failed (control plane, migrating release, Quasar-owned database: the pre-update dump could not be taken), backup_unconfirmed (control plane, migrating release, external database, no external_backup_confirmed) and interrupted (the actor, engine or machine restarted before the old container was taken out of service; settled, never retried). Amendment 14 also confirms signature_missing and signature_invalid as members. Full per-value semantics: agent-api.md §release_state.
+         * @description Why an attempt failed. A CLOSED vocabulary of STABLE IDENTIFIERS the UI maps to text, shared verbatim with agent-api.md release_state.reason and with the release_apply ack's error, so ONE client-side mapping serves the wire, this API and the history. Non-null exactly when the state is failed. "unsupported" is written by the control plane and never sent on the wire: no ack arrived within the 10s ack timeout, so the agent build predates the amendment. A client meeting an unrecognized value renders it verbatim. "signature_missing" and "signature_invalid" are amendment 5's two APPENDED values (#120): a host that requires a signed release, or verifies and was asked for a named release, met an unsigned one, and a manifest signature that did not verify (bad signature, untrusted key, digests not named by the signed manifest, or a signature that could not be fetched - all fail closed; a blank trusted-key list is the org key). Signature verification is ON BY DEFAULT (mode verify, org release key; ADR 0003 as amended by accreleus/quasar#621, amendment 94); a host opts out with mode off. AMENDMENT 14 (#353) APPENDS five values, produced only by an owned machine and each meaning "nothing changed": recipe_unsupported (the recovery actor lacks the recipe revision an image declares, ADR 0008), owner_conflict (a Quasar-looking container without this installation's labels is in the way), backup_failed (control plane, migrating release, Quasar-owned database: the pre-update dump could not be taken), backup_unconfirmed (control plane, migrating release, external database, no external_backup_confirmed) and interrupted (the actor, engine or machine restarted before the old container was taken out of service; settled, never retried). Amendment 14 also confirms signature_missing and signature_invalid as members. rolled_back (control plane only) is an update that succeeded and that an operator's restore of the database then undid. Full per-value semantics: agent-api.md §release_state.
          * @enum {string}
          */
-        ApplyFailureReason: "updater_absent" | "busy" | "invalid" | "namespace_rejected" | "digest_malformed" | "pull_failed" | "recreate_failed" | "never_started" | "unhealthy" | "updater_unreachable" | "timeout" | "unsupported" | "signature_missing" | "signature_invalid" | "recipe_unsupported" | "owner_conflict" | "backup_failed" | "backup_unconfirmed" | "interrupted";
+        ApplyFailureReason: "updater_absent" | "busy" | "invalid" | "namespace_rejected" | "digest_malformed" | "pull_failed" | "recreate_failed" | "never_started" | "unhealthy" | "updater_unreachable" | "timeout" | "unsupported" | "signature_missing" | "signature_invalid" | "recipe_unsupported" | "owner_conflict" | "backup_failed" | "backup_unconfirmed" | "interrupted" | "rolled_back";
         /** @description One component of a platform release, pinned. Same shape as ReleaseManifestComponent and as agent-api.md release_apply.components. */
         ApplyComponentDigest: {
             /** @description The component. Only "node-agent" is ever sent to a registry host; an owned host (amendment 14, #353) may also be sent "recovery-actor", and the ORDER of the list is the order of replacement. "control-plane" is applied by the updater or recovery actor beside the control plane and never over an agent connection. */
@@ -12018,7 +12360,7 @@ export interface components {
             sessions_remaining: number | null;
             /** @description Skip the zero-sessions wait and stop what is running. The agent does no session logic on it: it records which decision the control plane made. */
             force: boolean;
-            /** @description The bounded tail (last 8192 bytes, truncated from the front at a line boundary) of the failing step's output. "" when there is nothing to report. NEVER a credential or an environment value. Amendment 14 (#353): a failed MIGRATING control-plane attempt on an owned machine is never restored automatically, and its output ends with the one-line restore command naming pre_update_dump and the version it returns to. */
+            /** @description The bounded tail (last 8192 bytes, truncated from the front at a line boundary) of the failing step's output. "" when there is nothing to report. NEVER a credential or an environment value. Amendment 14 (#353): a failed MIGRATING control-plane attempt on an owned machine is never restored automatically, and its output ends with the one-line restore command naming pre_update_dump and the version it returns to. Except reason rolled_back: its restore has already run, so its output names that restore and ends with no command. */
             output: string;
             /** @description ADDITIVE (amendment 14, #353). The DUMP REFERENCE: the name of the pre-update dump the recovery actor took before replacing the control plane with a migrating release, exactly as the operator passes it to the restore command. Opaque - display it, never parse it. Null on every host attempt, on a non-migrating or external-database control-plane attempt, and on a registry control plane. A server implementing the amendment always serializes it; optional here so a client still accepts an older server (absent reads as null). */
             pre_update_dump?: string | null;
@@ -12638,6 +12980,15 @@ export interface components {
             render_node: string | null;
             /** @description Amendment 12 (#296), additive. ALWAYS SERIALIZED. The wire codecs this GPU can encode (agent-api.md capacity.gpus[].codecs, schema.md gpus.codecs), as the launch path reads them: the GPU's own reported set, or - for a GPU whose agent reports no per-GPU set - its host's codecs (inheritance). Null when neither this GPU nor its host has ever reported a codec set (a pre-multi-codec agent), which the launch path treats as h264-only; like HostSettingsResponse.codecs it is deliberately NOT normalised to ["h264"] here, because "never reported" and "reported h264 only" need different operator advice. HostSettingsResponse.codecs keeps serving the host union. */
             codecs: components["schemas"]["HostCodec"][] | null;
+            /** @description Additive, always serialized. The ended sessions whose host has not finished ending them: while any is listed no new session is placed on this GPU. Empty when none. See control-api.md, "The teardown bound". */
+            teardown_holds: {
+                session_id: string;
+                /**
+                 * Format: date-time
+                 * @description When the session's row ended.
+                 */
+                since: string;
+            }[];
         };
         GPUsResponse: {
             items: components["schemas"]["GPUAvailability"][];
@@ -12679,7 +13030,7 @@ export interface components {
             visibility: "user" | "debug" | "internal";
             /** @description Admin read only: the launch profiles listing this rung. Shown inside the editor as well as the list, because editing a shared object changes every consumer. */
             used_by?: components["schemas"]["ProfileRef"][];
-            /** @description Admin read only, ADDITIVE, omitted when zero: how many session rows record this rung as the one they resolved to. This is the SECOND "used by" dimension and it also blocks DELETE - sessions.stream_profile_id is a plain foreign key with no ON DELETE clause (NO ACTION on purpose: ON DELETE SET NULL would erase which rung a historical session actually got, which is the entire reason the column exists), so one historical session refuses the delete at the database. A client must treat a non-zero session_count exactly like a non-empty used_by when deciding whether to offer Delete. */
+            /** @description Admin read only, ADDITIVE, omitted when zero: how many session rows record this rung as the one they resolved to. Information only (Amendment 144, signed 2026-12-28 by the owner, accreleus/quasar#1936): it does not block DELETE, and a client must not disable Delete because of it. */
             session_count?: number;
         };
         /** @description A minimal reference to a profile object, used in 'used by' lists. */
@@ -12792,7 +13143,7 @@ export interface components {
             fps: number;
             bitrate_kbps: number;
         };
-        /** @description UI-P4: a launch profile with its eligibility verdict and its per-rung verdicts. A launch profile is `eligible` if ANY rung is - which INVERTS the pre-UI-P4 semantics on purpose, so a 4K launch profile no longer vanishes for a client that cannot decode 4K; it is offered and resolves to its H.264 floor rung. Counterweight: a launch profile whose TOP rung is ineligible while a lower one is not is classified `risky`, NOT `eligible`, so it can never become recommended_id - without that rule the inverted semantics would silently recommend a "4K" profile that always streams 1080p. */
+        /** @description UI-P4: a launch profile with its eligibility verdict and its per-rung verdicts. A launch profile is `eligible` if ANY rung is - which INVERTS the pre-UI-P4 semantics on purpose, so a 4K launch profile no longer vanishes for a client that cannot decode 4K; it is offered and resolves to its H.264 floor rung. Counterweight: a launch profile whose TOP rung is ineligible while a lower one is not is classified `risky`, NOT `eligible`, so with a fresh probe it is not recommended over a fully eligible one - without that rule the inverted semantics would silently recommend a "4K" profile that always streams 1080p. Amendment 119: `historical_client_performance_failed` on a launch profile makes it `ineligible` at first. Once the failure is old enough to retry, the profile is `risky` with the same code, even when every rung is `eligible`. */
         LaunchProfileEvaluation: {
             id: string;
             display_name: string;
@@ -13232,7 +13583,7 @@ export interface components {
             wt_audio_underruns?: number;
             /** @description Amendment 85 (accreleus/quasar#1302), additive. CUMULATIVE for the page view, accumulated like packets_lost (each connection's count is added, so a reconnect never resets it): video fragments a WebTransport client rebuilt from FEC repair datagrams. A rebuilt fragment is never NACKed, so it is not in packets_lost; packets_lost + wt_fec_repaired is the video fragments the path lost. Posted only while FEC is negotiated; never posted by a WebRTC session. */
             wt_fec_repaired?: number;
-            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. Erratum (accreleus/quasar#1446, signed off 2026-12-25 under the owner's delegation): in a second with fewer than 100 fills it is the second-largest fill, so a single late datagram does not set it. Not limited by the NACK hold budget, but at most 150 ms; up to 5 ms under the true value. Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample (control-api.md). */
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. Erratum (accreleus/quasar#1446): in a second with fewer than 100 fills it is the second-largest fill, so a single late datagram does not set it. Not limited by the NACK hold budget, but at most 150 ms; up to 5 ms under the true value. Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample (control-api.md). */
             wt_reorder_late_p99_ms?: number;
             /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: datagrams that filled a gap in the client's last closed one-second reorder window (the one wt_reorder_late_p99_ms describes); posted with it, at most once per window. */
             wt_reorder_late_samples?: number;
@@ -13727,6 +14078,41 @@ export interface components {
                 };
             }[];
         };
+        /** @description POST /v1/sessions/{id}/trace/frames body (amendment 126): at most 384 KiB. The 28-byte record is in control-api.md. */
+        TraceFramesRequest: {
+            /**
+             * @description Optional reporter discriminator. Absent ⇒ browser.
+             * @enum {string}
+             */
+            client?: "browser" | "native";
+            /**
+             * Format: uuid
+             * @description One per recording. client, transport, chunks and overwritten are the same in every chunk of a view.
+             */
+            view: string;
+            /** @enum {integer} */
+            v: 1;
+            /** @enum {string} */
+            transport: "webtransport" | "webrtc";
+            /** @description The client clock that client_offset_ms is measured against. This chunk's arrival times count from it. */
+            base_unix_ms: number;
+            /**
+             * Format: int64
+             * @description Agent's wall clock, Unix microseconds. This chunk's capture times count from it. WebTransport only.
+             */
+            base_capture_us?: number;
+            chunk: number;
+            chunks: number;
+            /** @description Records the client's bounded buffer dropped, oldest first. */
+            overwritten: number;
+            /** @enum {integer} */
+            record_bytes: 28;
+            /**
+             * Format: byte
+             * @description Whole little-endian records, at most 256 KiB decoded.
+             */
+            data: string;
+        };
         /** @description POST /v1/sessions/{id}/trace/clock body (ST-05). Both values required + finite; uncertainty non-negative. */
         TraceClockRequest: {
             client_offset_ms: number;
@@ -13768,6 +14154,70 @@ export interface components {
         TraceEventsResponse: {
             window: components["schemas"]["TraceWindow"];
             events: components["schemas"]["TraceEvent"][];
+        };
+        /** @description GET /v1/admin/sessions/{id}/trace/frames (amendment 126). */
+        TraceFramesResponse: {
+            /** Format: uuid */
+            session_id: string;
+            window: components["schemas"]["TraceWindow"];
+            clock: components["schemas"]["TraceClock"];
+            views: components["schemas"]["TraceFramesView"][];
+            frames: components["schemas"]["TraceFrame"][];
+            next_cursor: string | null;
+        };
+        TraceFramesView: {
+            /** Format: uuid */
+            view: string;
+            /** @enum {string} */
+            client: "browser" | "native";
+            /** @enum {string} */
+            transport: "webtransport" | "webrtc";
+            chunks: number;
+            /** @description Chunk indices held; one missing never arrived. */
+            received: number[];
+            overwritten: number;
+        };
+        /** @description One video frame as the client saw it. Null means not measured. */
+        TraceFrame: {
+            /** @description Index into views. */
+            view: number;
+            /**
+             * Format: int64
+             * @description WebTransport: the unwrapped frame number, one per frame sent. WebRTC: the browser's presentedFrames; a gap is not a lost frame.
+             */
+            seq: number | null;
+            /** @description First arrival, client clock. */
+            ts_unix_ms: number;
+            /** @description The same instant on the host's clock; null while the clock offset is unmeasured. */
+            host_ts_unix_ms: number | null;
+            /** @description The frame's capture_us to 0.1 ms, host clock. WebTransport only. */
+            capture_ts_unix_ms: number | null;
+            /**
+             * Format: int64
+             * @description WebRTC only.
+             */
+            rtp_timestamp: number | null;
+            /** @description The last fragment or the repair that rebuilt it, after ts_unix_ms. 6553.4 means that or more, here and in the other durations. */
+            last_arrival_ms: number | null;
+            /** @description After ts_unix_ms. */
+            decode_in_ms: number | null;
+            /** @description Length of the decode. */
+            decode_ms: number | null;
+            /** @description After ts_unix_ms; null when the frame was never shown. */
+            present_ms: number | null;
+            /**
+             * Format: int64
+             * @description Payload held, rebuilt fragments included.
+             */
+            size_bytes: number | null;
+            /** @description Fragments; 254 means that or more. */
+            lost: number | null;
+            /** @description Fragments; 254 means that or more. */
+            repaired: number | null;
+            keyframe: boolean;
+            incomplete: boolean;
+            overdrawn: boolean;
+            hidden: boolean;
         };
         /** @description POST /v1/admin/sessions/{id}/trace/annotations body (§B.4). */
         TraceAnnotationRequest: {
@@ -14439,6 +14889,15 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
+        /** @description Either client_too_old (the shared client version gate, checked first), or media_engine_too_old: the launch is read as GStreamer below the operator's floor, or of no version the server can read. Tell them apart by error.code. Neither is retryable. A client that knows media_engine_too_old refuses only the launch. */
+        ClientOrMediaEngineTooOld: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ClientTooOldError"] | components["schemas"]["MediaEngineTooOldError"];
+            };
+        };
         /** @description client_too_old (P9-08 / #380) - the presented client version is below the operator-configured floor. Emitted by POST /v1/auth/login (body client_version) and by the shared auth middleware on any bearer endpoint (header X-Quasar-Client-Version); the body is byte-identical either way, so a client parses it from one place. */
         ClientTooOld: {
             headers: {
@@ -14461,6 +14920,10 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Amendment 120, optional. A key the client chose for this launch. A repeat with the same key and the same body answers 200 with the session the first request made; with a different body, 409 idempotency_key_reused. A bare value, not a quoted string. Present and malformed is 400 validation_failed. Absent: no change. Honoured only where GET /v1/me carries launch_idempotency_v1. See control-api.md, Launch idempotency key. */
+        IdempotencyKeyHeader: string;
+        /** @description The media stack that plays the stream, as the client states it: `<name>` or `<name>/<version>`, read up to the first comma. An empty value counts as no header. name is 1 to 32 of a-z 0-9 . _ - (first a letter or digit; read without regard to case), an open set with gstreamer, browser and none in use; any other name is an unknown engine and proceeds. version is that runtime's own version, strict MAJOR.MINOR.PATCH with no leading v; browser and none carry none. Never refused for itself. With no header, a request carrying Origin reads as browser, else one carrying X-Quasar-Client-Version reads as gstreamer with no version, else browser. Read at launch only. Client-stated: it informs compatibility and authorizes nothing. See control-api.md, Media engine. */
+        MediaEngineHeader: string;
         /**
          * @description #380 (P9-08 follow-up): the calling client's own version, strict MAJOR.MINOR.PATCH. Accepted on EVERY bearer-authenticated endpoint and enforced once in the shared auth middleware, so it is declared here rather than repeated on each operation (see info.x-global-request-headers). Absent = web/legacy client, no gate - identical to an omitted client_version at login. Below the operator floor = 426 client_too_old. A value that is not valid semver is treated as ABSENT and logged, deliberately unlike login (which gates it): this header rides every request, so gating a typo would brick an already-signed-in client on every call, and the gate is cooperative anyway - omitting the header evades it just as effectively.
          * @example 1.2.0

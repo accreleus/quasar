@@ -44,6 +44,7 @@ func (r *recordingForgetter) sawSession(id string) bool {
 // (#402). Before the wiring landed nothing on the terminal path touched the
 // relay at all.
 func TestForgetterFiredOnAgentTerminalState(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -66,6 +67,7 @@ func TestForgetterFiredOnAgentTerminalState(t *testing.T) {
 // failure, unsustainable health) is the other terminal path off the agent
 // callback, and it must evict too (#402).
 func TestForgetterFiredOnCoordinatorFail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -85,6 +87,7 @@ func TestForgetterFiredOnCoordinatorFail(t *testing.T) {
 // with a bulk UPDATE and no per-session callback, so it evicts from the
 // pre-read id list — the same shape healthEvaluator.forget already uses (#402).
 func TestForgetterFiredOnHostDisconnect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -111,6 +114,7 @@ func TestForgetterFiredOnHostDisconnect(t *testing.T) {
 // TestForgetterFiredOnAgentReconnect: the reconnect reconcile is the fourth
 // terminal path (#402).
 func TestForgetterFiredOnAgentReconnect(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -133,6 +137,7 @@ func TestForgetterFiredOnAgentReconnect(t *testing.T) {
 // and any deployment with nothing to evict) must not panic on a terminal
 // transition.
 func TestNoForgetterIsSafe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

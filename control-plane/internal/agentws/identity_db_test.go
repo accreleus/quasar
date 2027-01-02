@@ -31,6 +31,7 @@ func readIdentity(t *testing.T, pool *pgxpool.Pool, hostID string) storedIdentit
 }
 
 func TestReplaceHostIdentityStoresAllFourFields(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -74,6 +75,7 @@ func TestReplaceHostIdentityStoresAllFourFields(t *testing.T) {
 // keeping a commit that describes nothing running. Deliberately unlike
 // storage/codecs/readiness, which are keep-if-absent.
 func TestReplaceHostIdentityNullsEveryAbsentFieldOnTheNextRegister(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -106,6 +108,7 @@ func TestReplaceHostIdentityNullsEveryAbsentFieldOnTheNextRegister(t *testing.T)
 // A value outside the closed vocabulary must never reach the column: the CHECK
 // would refuse the write and take the whole registration down with it.
 func TestReplaceHostIdentityDropsAnUnknownInstallModeRatherThanFailingTheWrite(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -131,6 +134,7 @@ func TestReplaceHostIdentityDropsAnUnknownInstallModeRatherThanFailingTheWrite(t
 
 // Migration 0074's other halves, asserted where they can actually be seen.
 func TestMigration0074AddsThePlatformReleaseSurface(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 
@@ -184,6 +188,7 @@ func TestMigration0074AddsThePlatformReleaseSurface(t *testing.T) {
 // database) would leave every later package running against a schema this test
 // tore down.
 func TestMigration0074DownDropsEverythingItAdded(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 
@@ -249,6 +254,7 @@ func TestMigration0074DownDropsEverythingItAdded(t *testing.T) {
 // TestMigration0074DownDropsEverythingItAdded for why not Steps(-1)): the down
 // must survive a live owned row, and the up must re-apply over its result.
 func TestMigration0095RoundTripsAnOwnedHost(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	// The files carry their own BEGIN/COMMIT, which must not end the test's

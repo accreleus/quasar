@@ -14,7 +14,7 @@ import (
 // transport died, which reads as a close with no closing handshake.
 func TestRelayForgetSignalsTerminal(t *testing.T) {
 	b := NewRelayBus(relayTestLogger())
-	ch := make(chan []byte, 1)
+	ch := make(chan RelayFrame, 1)
 	signals := b.Register("s1", ch)
 
 	select {
@@ -42,7 +42,7 @@ func TestRelayForgetSignalsTerminal(t *testing.T) {
 // terminal transition, and a session can reach one by more than one route).
 func TestRelayUnregisterDoesNotSignalTerminal(t *testing.T) {
 	b := NewRelayBus(relayTestLogger())
-	ch := make(chan []byte, 1)
+	ch := make(chan RelayFrame, 1)
 	signals := b.Register("s1", ch)
 
 	b.Unregister("s1", ch)
@@ -66,8 +66,8 @@ func TestRelayUnregisterDoesNotSignalTerminal(t *testing.T) {
 // the winner.
 func TestRelayForgetSignalsOnlyTheCurrentRegistration(t *testing.T) {
 	b := NewRelayBus(relayTestLogger())
-	chA := make(chan []byte, 1)
-	chB := make(chan []byte, 1)
+	chA := make(chan RelayFrame, 1)
+	chB := make(chan RelayFrame, 1)
 	a := b.Register("s1", chA)
 	bb := b.Register("s1", chB)
 

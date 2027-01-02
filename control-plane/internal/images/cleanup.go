@@ -390,6 +390,11 @@ func (s *CleanupService) Request(ctx context.Context, hostID string, req Cleanup
 		return zero, 0, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Host row before the ref lock and the fence, a launch's order (lock order: crud deleteHost);
+	// a first fence's FK takes it anyway.
+	if err := lockReportingHost(ctx, tx, hostID); err != nil {
+		return zero, 0, nil, err
+	}
 	// App/placement writers take this same ref-specific transaction lock after
 	// their app row. It also covers catalog-pruned versions that have no DB ref
 	// mapping until this first exact cleanup request creates a fence.
@@ -645,8 +650,11 @@ func (s *CleanupService) bumpInventoryFences(ctx context.Context, hostID string)
 	if len(ids) == 0 {
 		return true
 	}
-	if _, err := s.pool.Exec(ctx, `UPDATE host_image_operation_fences SET generation=generation+1
-		WHERE host_id=$1::uuid AND image_id=ANY($2::text[]) AND state='idle'`, hostID, ids); err != nil {
+	if _, err := s.pool.Exec(ctx, `WITH t AS (SELECT host_id,image_id FROM host_image_operation_fences
+		WHERE host_id=$1::uuid AND image_id=ANY($2::text[]) AND state='idle'
+		ORDER BY host_id,image_id FOR UPDATE)
+		UPDATE host_image_operation_fences f SET generation=f.generation+1
+		FROM t WHERE f.host_id=t.host_id AND f.image_id=t.image_id`, hostID, ids); err != nil {
 		snap, _ := s.wire.ImageCleanupSnapshot(hostID)
 		s.mu.Lock()
 		delete(s.inventorySnapshots, hostID)
@@ -1098,6 +1106,11 @@ func (s *CleanupService) ImageCleanupState(ctx context.Context, hostID string, s
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Host row before the fence: a terminal state takes the fence, then the host_images row,
+	// and a host delete's cascade takes them the other way round (lock order: crud deleteHost).
+	if err := lockReportingHost(ctx, tx, hostID); err != nil {
+		return
+	}
 	var a CleanupAttempt
 	var persistedGen int64
 	var fenceAttempt *string

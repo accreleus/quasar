@@ -1932,13 +1932,13 @@ mod tests {
     fn a_rename_across_filesystems_is_found_when_the_store_opens() {
         let here = tempfile::tempdir().unwrap();
         let Ok(there) = tempfile::tempdir_in("/dev/shm") else {
-            return;
+            return crate::test_skip::self_skip("no /dev/shm here");
         };
         use std::os::unix::fs::MetadataExt;
         if std::fs::metadata(here.path()).unwrap().dev()
             == std::fs::metadata(there.path()).unwrap().dev()
         {
-            return; // one filesystem here: nothing to prove
+            return crate::test_skip::self_skip("/tmp and /dev/shm are one filesystem here");
         }
         let e = probe_rename(here.path(), there.path()).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::EXDEV));

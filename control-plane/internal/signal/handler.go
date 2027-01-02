@@ -27,9 +27,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -56,6 +58,7 @@ const (
 	browserWriteTimeout = 10 * time.Second
 	browserReadTimeout  = 120 * time.Second
 	browserPingPeriod   = 30 * time.Second
+	closeLinger         = time.Second
 	// Must be >= agentws relayBufMax so Register can drain every pre-browser
 	// signaling frame without its nonblocking send dropping the tail.
 	relayBufSize            = 256
@@ -106,7 +109,7 @@ func validateBrowserFrame(messageType int, frame []byte) (int, string, error) {
 // tests use to observe exactly which browser frames reach an agent (the #505
 // suppression is invisible from the browser side by construction).
 type agentSender interface {
-	SendSignaling(hostID, sessionID string, innerMsg json.RawMessage) error
+	SendSignaling(hostID, sessionID, attachmentID string, innerMsg json.RawMessage) error
 }
 
 // Handler serves GET /v1/signal.
@@ -119,6 +122,8 @@ type Handler struct {
 	upgrader    websocket.Upgrader
 	readTimeout time.Duration
 	pingPeriod  time.Duration
+	// validationTimeout is the token-consume bound of signaling-transport-failed.md R1b.
+	validationTimeout time.Duration
 
 	// resolver owns the allow-list (internal/origins); this handler only
 	// enforces. internal/access presents the same instance's Decision, so the
@@ -133,9 +138,26 @@ type Handler struct {
 	// returning. nil in production; the send is skipped.
 	authSettled chan string
 
+	// Test hook: runs after an addressed frame is admitted and before it is written, inside
+	// RelayBus.WhileCurrent. nil in production.
+	addressedWriteGate func()
+
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour, correct for a direct-LAN deployment).
 	trustedProxies []*net.IPNet
+
+	// attach is told which socket is a session's attached client; nil in tests that do not serve it.
+	attach attachments
+}
+
+// attachments is the session read's view of the relay. semantics: control-api.md §attachment
+type attachments interface {
+	ClientAttached(sessionID, attachmentID, deviceID string, holder func() string) (detach func())
+}
+
+func (h *Handler) WithAttachments(a attachments) *Handler {
+	h.attach = a
+	return h
 }
 
 // WithTrustedProxies configures which direct peers are reverse proxies whose
@@ -160,10 +182,11 @@ func NewHandler(store *session.Store, registry *agentws.Registry, relay *agentws
 			"internal/access must present decisions from the SAME instance this handler enforces with")
 	}
 	h := &Handler{store: store, registry: registry, relay: relay, log: log,
-		failures:    ratelimit.NewFailureLimiter(signalFailureLimit, signalFailureTTL, signalFailureMaxIPs),
-		readTimeout: browserReadTimeout,
-		pingPeriod:  browserPingPeriod,
-		resolver:    resolver}
+		failures:          ratelimit.NewFailureLimiter(signalFailureLimit, signalFailureTTL, signalFailureMaxIPs),
+		readTimeout:       browserReadTimeout,
+		pingPeriod:        browserPingPeriod,
+		validationTimeout: signalValidationTimeout,
+		resolver:          resolver}
 	h.upgrader.CheckOrigin = h.originAllowed
 	return h
 }
@@ -207,10 +230,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.failures.Release(clientIP)
 		return
 	}
-	defer conn.Close()
+	defer closeAfterPeer(conn, closeLinger)
 	conn.SetReadLimit(browserReadLimit)
 	// Long-lived WS connections outlive the HTTP request context.
 	h.handle(context.Background(), conn, token, clientIP)
+}
+
+// closeAfterPeer closes conn without losing the close frame just written. A TCP
+// socket closed with unread data answers with a reset, and some systems then
+// drop what the client had received but not read: the browser reports 1006, a
+// network fault it retries, instead of the code that told it to stop (#1879).
+// So stop sending, read what is still coming, and close when the client has
+// closed or linger is over. A peer already past its read deadline gets no wait.
+func closeAfterPeer(conn *websocket.Conn, linger time.Duration) {
+	defer conn.Close()
+	nc := conn.NetConn()
+	// *net.TCPConn, or *tls.Conn on the default listener.
+	half, ok := nc.(interface{ CloseWrite() error })
+	if !ok || half.CloseWrite() != nil {
+		return
+	}
+	// A timer, not a read deadline: the reader goroutine may still move the deadline.
+	timer := time.AfterFunc(linger, func() { _ = conn.Close() })
+	defer timer.Stop()
+	_, _ = io.Copy(io.Discard, nc)
 }
 
 // originAllowed is pure ENFORCEMENT: it asks the shared resolver and acts on
@@ -239,7 +282,13 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// host side is the point. `err` is rendered through logSafeErr because a raw
 	// net.OpError string carries the client's address and this line is visible at
 	// the default LOG_LEVEL; the raw error stays at Debug.
+	// Set by the abort a later attach runs to fail an addressed write stalled on this socket.
+	var writeAborted atomic.Bool
 	closedNoFrame := func(reason string, err error) {
+		if writeAborted.Load() {
+			h.log.Info("signaling WS taken over by a later attach, which aborted its stalled write",
+				"token", "signal-taken-over", "session_id", sessionID)
+		}
 		h.log.Info("signaling WS dropped without a close frame",
 			"token", "signal-ws-dropped", "reason", reason,
 			"session_id", sessionID, "err", logSafeErr(err))
@@ -249,9 +298,11 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	}
 
 	// --- 1. Validate + atomically consume the token ---
-	validationCtx, cancelValidation := context.WithTimeout(ctx, signalValidationTimeout)
-	sess, err := h.store.ConsumeSignalingToken(validationCtx, token)
-	cancelValidation()
+	// R1b (protocol/signaling-transport-failed.md): one bound covers the consume and the
+	// registration; past it the socket is closed.
+	attachCtx, cancelAttach := context.WithTimeout(ctx, h.validationTimeout)
+	defer cancelAttach()
+	sess, deviceID, err := h.store.ConsumeSignalingToken(attachCtx, token)
 	h.failures.Release(clientIP)
 	if errors.Is(err, session.ErrTokenInvalid) {
 		// The only outcome that is actual evidence of a bad/guessed
@@ -301,8 +352,33 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 
 	// --- 2. Register on relay bus; any buffered agent frames are drained on
 	//        register (the offer may already be waiting from pipeline start) ---
-	fromAgent := make(chan []byte, relayBufSize)
-	signals := h.relay.Register(sess.ID, fromAgent)
+	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
+	// The abort lets a later attach fail an addressed write stalled on this socket instead of
+	// waiting out browserWriteTimeout; the pump then exits on the failed write.
+	signals, registered := h.relay.RegisterSocket(attachCtx, sess.ID, fromAgent, func() {
+		writeAborted.Store(true)
+		_ = conn.Close()
+	})
+	if !registered {
+		// The token is spent and the previous socket stays current; the client attaches again.
+		wsClose(wsCloseNotFound, "internal error", "register-timed-out")
+		return
+	}
+	cancelAttach()
+	if h.attach != nil {
+		// Off this goroutine: each record waits on a database write, which must hold neither
+		// the first offer nor the socket's place in the relay.
+		closed := make(chan struct{})
+		defer close(closed)
+		go func() {
+			detach := h.attach.ClientAttached(sess.ID, signals.AttachmentID, deviceID, func() string {
+				return h.relay.CurrentAttachment(sess.ID)
+			})
+			<-closed
+			detach()
+		}()
+	}
+	// Deferred last, so it runs before the detach is recorded.
 	defer h.relay.Unregister(sess.ID, fromAgent)
 
 	// #505: which PCs have an offer outstanding on THIS socket. See
@@ -312,6 +388,25 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		negotiations.noteAgentFrame(frame)
 		_ = conn.SetWriteDeadline(time.Now().Add(browserWriteTimeout))
 		return conn.WriteMessage(websocket.TextMessage, frame)
+	}
+	// R5, R6 (protocol/signaling-transport-failed.md): an addressed frame is written only while
+	// this socket is the session's current one, and the bus holds a displacement off until the
+	// write returns. Otherwise the frame is dropped, and wrote is false.
+	writeAgentFrame := func(f agentws.RelayFrame) (wrote bool, err error) {
+		if f.AttachmentID == "" {
+			return true, writeToBrowser(f.Msg)
+		}
+		wrote = h.relay.WhileCurrent(sess.ID, f.AttachmentID, func() {
+			if h.addressedWriteGate != nil {
+				h.addressedWriteGate()
+			}
+			err = writeToBrowser(f.Msg)
+		})
+		if !wrote {
+			h.log.Info("dropped a frame addressed to a socket that is no longer current",
+				"token", "signal-addressed-frame-dropped", "session_id", sess.ID)
+		}
+		return wrote, err
 	}
 
 	// #415: a later attach owns this session's signaling — this connection is
@@ -335,11 +430,12 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	drainAgentFrames := func() (bool, error) {
 		for {
 			select {
-			case frame := <-fromAgent:
-				if err := writeToBrowser(frame); err != nil {
+			case f := <-fromAgent:
+				wrote, err := writeAgentFrame(f)
+				if err != nil {
 					return false, err
 				}
-				if isTakenOverError(frame) {
+				if wrote && isTakenOverError(f.Msg) {
 					return true, nil
 				}
 			default:
@@ -404,15 +500,16 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// --- 4. Pump: agent→browser and browser→agent ---
 	for {
 		select {
-		case frame := <-fromAgent:
+		case f := <-fromAgent:
 			// Agent → browser: raw inner Phase 0 JSON (offer/ice/…).
-			if err := writeToBrowser(frame); err != nil {
+			wrote, err := writeAgentFrame(f)
+			if err != nil {
 				closedNoFrame("browser-write-failed", err)
 				return
 			}
 			// A WebTransport client took the session over: relay the agent's error, then tell
 			// this socket it lost, exactly as for a later signaling attach. semantics: agent-api.md §Signaling relay
-			if isTakenOverError(frame) {
+			if wrote && isTakenOverError(f.Msg) {
 				takenOver()
 				return
 			}
@@ -452,8 +549,13 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 					"session_id", sess.ID, "pc", pc)
 				continue
 			}
+			// R7 (protocol/signaling-transport-failed.md): every answer carries this socket's id.
+			attachmentID := ""
+			if kind, _ := classifySignalFrame(res.frame); kind == "answer" {
+				attachmentID = signals.AttachmentID
+			}
 			// Browser → agent: wrap in signaling envelope and send.
-			if err := h.registry.SendSignaling(hostID, sess.ID, res.frame); err != nil {
+			if err := h.registry.SendSignaling(hostID, sess.ID, attachmentID, res.frame); err != nil {
 				if errors.Is(err, agentws.ErrAgentNotConnected) {
 					wsClose(wsCloseRelayUnavail, "agent unavailable", "agent-not-connected")
 					return

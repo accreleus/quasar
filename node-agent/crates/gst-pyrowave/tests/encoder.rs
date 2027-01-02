@@ -13,6 +13,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
+#[path = "../../../src/test_skip.rs"]
+mod test_skip;
+
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../testdata/pyrowave")
 }
@@ -36,7 +39,7 @@ fn device() -> Option<Arc<Device>> {
             panic!("QUASAR_REQUIRE_PYROWAVE=1 and no PyroWave device: {e}")
         }
         Err(e) => {
-            eprintln!("skipping: no PyroWave device: {e}");
+            test_skip::self_skip(&format!("needs a GPU: no PyroWave device: {e}"));
             None
         }
     }
@@ -188,8 +191,7 @@ fn to_nv12(src: &[u8], w: usize, h: usize) -> Vec<u8> {
 fn vulkan_images_meet_the_encoder_bar_on_their_own_device() {
     let Some(device) = device() else { return };
     if gst::ElementFactory::find("vulkanupload").is_none() {
-        eprintln!("skipping: no vulkanupload in this GStreamer");
-        return;
+        return test_skip::self_skip("needs a GPU: and vulkanupload, which this image lacks");
     }
     let (w, h) = (320usize, 192usize);
     let src = std::fs::read(fixtures().join("detail_320x192.src.yuv")).unwrap();

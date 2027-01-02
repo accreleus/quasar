@@ -597,6 +597,10 @@ func (h *Handler) acceptPolicyInventoryPage(ctx context.Context, c *conn, raw []
 		if !fresh {
 			continue
 		}
+		if c.policyJournaled == nil {
+			c.policyJournaled = map[hostcfg.JournaledCandidate]bool{}
+		}
+		c.policyJournaled[hostcfg.JournaledCandidate{Group: entry.Group, Revision: entry.Revision, Digest: entry.ContentSHA256}] = true
 		if entry.Scope == "restart" {
 			groupScope, known := hostcfg.PolicyGroupScope(entry.Group)
 			if entry.HostID != c.hostID || !known || groupScope != "restart" {
@@ -671,6 +675,16 @@ func (h *Handler) acceptPolicyInventoryPage(ctx context.Context, c *conn, raw []
 		}
 	}
 	c.policyActiveSnapshots.Store(&active)
+	if !c.policyInventoryBlocked.Load() {
+		// Before anything can be offered: the agent refuses a revision below its mark (#1875).
+		if _, err := h.cfgStore.AdvancePolicyPastHighWater(ctx, c.hostID, c.connectionIncarnation, page.RevisionHighWater, c.policyJournaled); errors.Is(err, hostcfg.ErrRevisionAdvanceUnsafe) {
+			h.log.Warn("agent revision high-water mark cannot be adopted; the journal stays gated", "host_id", c.hostID)
+			c.policyInventoryUnknown = true
+			c.policyInventoryBlocked.Store(true)
+		} else if err != nil {
+			return err
+		}
+	}
 	if !c.policyInventoryBlocked.Load() {
 		if err := h.cfgStore.ReconcilePolicySnapshots(ctx, c.hostID, c.connectionIncarnation, active); err != nil {
 			return err
@@ -784,6 +798,7 @@ func (h *Handler) requestPolicyInventory(ctx context.Context, c *conn) error {
 	c.policyInventoryCursor = nil
 	c.policyInventoryHeader = nil
 	c.rh05RestartEntries = nil
+	c.policyJournaled = nil
 	c.rh05Snapshots = nil
 	c.policyOutstanding = nil
 	c.policySequence = nil
@@ -946,6 +961,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	ac.adoptRestreamV1 = caps.AdoptRestreamV1
 	ac.adoptRestreamTransportV1 = caps.AdoptRestreamTransportV1
 	ac.sessionLifecycleV1 = caps.SessionLifecycleV1
+	ac.mediaClientV1 = caps.MediaClientV1
 	ac.compatToolsV1 = caps.CompatToolsV1
 	if !caps.CompatToolsV1 {
 		if err := h.store.forgetHostCompatTools(bg, hostID); err != nil {
@@ -1120,6 +1136,10 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 		}
 
 		msgType, err := peekType(raw)
+		if errors.Is(err, errAmbiguousMember) {
+			owners.dropAmbiguous()
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("peek type: %w", err)
 		}
@@ -1217,6 +1237,23 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			lcCtx, lcCancel := context.WithTimeout(bg, agentDBCallTimeout)
 			h.registry.withCurrent(ac, func() { le.AgentLifecycle(lcCtx, hostID, m) })
 			lcCancel()
+		case "media_client":
+			// Fire-and-forget: an unnegotiated, malformed or foreign report is dropped.
+			me, ok := h.events.(MediaClientEvents)
+			if !ok || !ac.mediaClientV1 {
+				continue
+			}
+			var m MediaClientMsg
+			if err := json.Unmarshal(raw, &m); err != nil {
+				h.log.Warn("decode media_client failed", "host_id", hostID, "err", err)
+				continue
+			}
+			if !owners.allows(bg, m.SessionID) {
+				continue
+			}
+			mcCtx, mcCancel := context.WithTimeout(bg, agentDBCallTimeout)
+			h.registry.withCurrent(ac, func() { me.AgentMediaClient(mcCtx, hostID, m) })
+			mcCancel()
 		case "session_metrics":
 			// Fire-and-forget; malformed drops the message, never the connection
 			// (agent-api.md). The coordinator enforces host ownership.
@@ -1586,12 +1623,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			relCancel()
 		case "signaling":
 			// Relay agent→browser: deliver only the verbatim inner msg.
-			var env SignalingEnvelope
-			if err := json.Unmarshal(raw, &env); err != nil {
-				h.log.Warn("decode signaling envelope failed", "err", err)
-				continue
-			}
-			h.relayAgentSignaling(bg, owners, hostID, env)
+			h.relaySignalingFrame(bg, owners, hostID, raw)
 		default:
 			h.log.Warn("unknown agent message", "type", msgType, "host_id", hostID)
 		}
@@ -1607,6 +1639,7 @@ type registerCaps struct {
 	CompatToolsV1         bool
 	RecoveryRelease       bool // config_policy_versions.recovery_release (amendment 51)
 	SessionLifecycleV1    bool
+	MediaClientV1         bool
 	// AdoptRestreamTransportV1 is amendment 106's register capability.
 	AdoptRestreamTransportV1 bool
 }
@@ -1727,6 +1760,8 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		NodeSecret:          result.NodeSecret,
 		HeartbeatIntervalMs: heartbeatIntervalMs,
 		SessionLifecycleV1:  reg.SessionLifecycleV1,
+		IdleReapStoppingV1:  reg.IdleReapStoppingV1 && reg.SessionLifecycleV1,
+		MediaClientV1:       reg.MediaClientV1,
 	}
 	policyTyped := reg.ConfigPolicyVersions["typed_settings"] == 2
 	connectionID := newPolicyUUID()
@@ -1778,8 +1813,8 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 	return result.HostID, result.RegisteredAt, reg.Images, identity.SourceCommit,
 		registerCaps{TerminalHomeCleanupV1: reg.TerminalHomeCleanupV1, ParkedSessionsV1: reg.ParkedSessionsV1, CompatToolsV1: reg.CompatToolsV1,
 			AdoptRestreamV1: reg.AdoptRestreamV1, AdoptRestreamTransportV1: reg.AdoptRestreamTransportV1,
-			SessionLifecycleV1: reg.SessionLifecycleV1,
-			RecoveryRelease:    reg.ConfigPolicyVersions["recovery_release"] == 1},
+			SessionLifecycleV1: reg.SessionLifecycleV1, MediaClientV1: reg.MediaClientV1,
+			RecoveryRelease: reg.ConfigPolicyVersions["recovery_release"] == 1},
 		policyTyped, acceptedGroups, connectionID, cleanupRegister, nil
 }
 
@@ -2160,6 +2195,25 @@ func (h *Handler) retryConsoleAfterBackoff(hostID string) {
 	h.reevalConsole(context.Background(), hostID, connectors, false)
 }
 
+// ConsoleHoldReleased is wired to Coordinator.ConsoleRecheck: a host finished a
+// session that had ended before it said so (#1880), whose held home or GPU may
+// have refused an auto-start. It records no end: that was done when the row
+// ended, and a second time would restore a user's stop the display has cleared.
+func (h *Handler) ConsoleHoldReleased(ctx context.Context, hostID string) {
+	if h.consoleStore == nil {
+		return
+	}
+	h.consoleAuto.mu.Lock()
+	connectors := h.consoleAuto.lastConnectors[hostID]
+	endedAt := h.consoleAuto.lastEndAt[hostID]
+	fresh := endedAt.IsZero() || h.consoleAuto.lastReportAt[hostID].After(endedAt)
+	h.consoleAuto.mu.Unlock()
+	// Same rule as the terminal hook: only a report from after the end counts.
+	if fresh && len(connectors) > 0 {
+		h.reevalConsole(ctx, hostID, connectors, false)
+	}
+}
+
 // reevalConsole is CM-06 console auto-start: no agent-api change, presence is
 // inferred from capacity reports' connector lists (design doc
 // docs/design/plans/cm-06-07-autostart-design.md), also run from the
@@ -2505,15 +2559,47 @@ func (h *Handler) resolveAuth(ctx context.Context, reg RegisterMsg) (registerRes
 	return registerResult{}, errors.New("auth must contain enrollment_token or node_secret")
 }
 
+// relaySignalingFrame decodes one agent `signaling` frame and relays it. A frame that does not
+// decode is dropped; that never fails the session or the host's connection.
+func (h *Handler) relaySignalingFrame(ctx context.Context, owners *signalingOwners, hostID string, raw []byte) {
+	env, err := decodeSignalingEnvelope(raw)
+	if errors.Is(err, errAmbiguousMember) {
+		owners.dropAmbiguous()
+		return
+	}
+	if err != nil {
+		owners.dropUndecodable(err)
+		return
+	}
+	h.relayAgentSignaling(ctx, owners, hostID, env)
+}
+
 // relayAgentSignaling relays an agent's signaling frame to the session's browser, only for a
 // session placed on hostID (#1116).
 func (h *Handler) relayAgentSignaling(ctx context.Context, owners *signalingOwners, hostID string, env SignalingEnvelope) {
+	msgType, err := peekType(env.Msg)
+	// The client may read the other `type`, so R2 cannot be decided for this frame.
+	if errors.Is(err, errAmbiguousMember) {
+		owners.dropAmbiguous()
+		return
+	}
+	// R2 (protocol/signaling-transport-failed.md): checked before every other row. An id of
+	// the wrong JSON type never gets here: the envelope fails to decode and is dropped.
+	if msgType == "transport_failed" && (env.AttachmentID == nil || *env.AttachmentID == "") {
+		owners.dropReport()
+		return
+	}
 	if !owners.allows(ctx, env.SessionID) {
+		return
+	}
+	if env.AttachmentID != nil {
+		if !h.relay.DeliverTo(env.SessionID, *env.AttachmentID, env.Msg) {
+			owners.dropAddressed()
+		}
 		return
 	}
 	if err := h.relay.Deliver(env.SessionID, env.Msg); err != nil {
 		h.log.Error("reliable signaling relay failed", "host_id", hostID, "session_id", env.SessionID, "err", err)
-		msgType, _ := peekType(env.Msg)
 		h.events.AgentSignalingFailure(ctx, hostID, env.SessionID, msgType == "bye", err.Error())
 	}
 }

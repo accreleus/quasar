@@ -109,6 +109,13 @@ func (a typedAgent) collectOffers(t *testing.T, want int) map[string]map[string]
 
 func connectTypedAgent(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised []string, capacityExtra map[string]any) (typedAgent, []string) {
 	t.Helper()
+	return connectTypedAgentAt(t, pool, h, advertised, capacityExtra, map[string]string{})
+}
+
+// connectTypedAgentAt is connectTypedAgent for an agent whose journal already
+// holds these per-group revision high-water marks.
+func connectTypedAgentAt(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised []string, capacityExtra map[string]any, highWater map[string]string) (typedAgent, []string) {
+	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
@@ -147,7 +154,7 @@ func connectTypedAgent(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised 
 	agent.send(t, map[string]any{
 		"type": "config_policy_journal_inventory_page", "inventory_id": request["inventory_id"],
 		"snapshot_id": "00000000-0000-4000-8000-000000000336", "cursor": nil, "next_cursor": nil,
-		"revision_high_water": map[string]string{}, "active_snapshots": snapshots, "entries": []any{},
+		"revision_high_water": highWater, "active_snapshots": snapshots, "entries": []any{},
 	})
 	delivery := agent.readUntil(t, "config_update")
 	for delivery["settings_delivery_id"] == nil {
@@ -164,6 +171,7 @@ func connectTypedAgent(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised 
 }
 
 func TestRegisterEchoesEveryNextSessionGroupButNotHardware(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	h := NewHandler(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, store, nil)
@@ -180,6 +188,7 @@ func TestRegisterEchoesEveryNextSessionGroupButNotHardware(t *testing.T) {
 // group through the agent socket, without any operator event after the save:
 // the heartbeat sends the offers. Each group's state lands on that group only.
 func TestTypedAgentEveryNextSessionGroupReportsIndependently(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -293,6 +302,7 @@ func TestTypedAgentEveryNextSessionGroupReportsIndependently(t *testing.T) {
 }
 
 func TestGroupExecutionUnavailableParksAnyKnownGroup(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()
@@ -314,6 +324,7 @@ func TestGroupExecutionUnavailableParksAnyKnownGroup(t *testing.T) {
 }
 
 func TestWithdrawStaleProbeCodecsOnlyWhenTheProbedValueDiffers(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	ctx := context.Background()
 	s := storeWithMintedTokens(pool, nil)
@@ -356,6 +367,7 @@ func keys(m map[string]map[string]any) []string {
 // A live report replaces an outstanding attempt's cached state. It must not
 // retain the report's error, scope or evidence, which only the 1 MiB frame bounds.
 func TestLivePolicyReportDoesNotGrowRetainedState(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := hostcfg.NewStore(pool)
 	ctx := context.Background()

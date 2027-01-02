@@ -599,13 +599,13 @@ fn check_vulkan_encode_driver(env: &ProbeEnv) -> ReadinessCheck {
         Some(driver) => warn_check(
             ID,
             format!(
-                "Vulkan encode is disabled on NVIDIA driver {driver}: every Vulkan video encoder \
-                 corrupts memory and aborts at teardown on it (#1783). The automatic encoder on \
-                 this driver is NVENC; a host explicitly set to vulkan fails its media probe."
+                "Vulkan encode is excluded on NVIDIA driver {driver} due to a recorded driver \
+                 compatibility fault. The automatic encoder on this driver is NVENC; a host \
+                 explicitly set to vulkan may fail its media probe."
             ),
             "Leave QUASAR_ENCODER unset, use the console's Automatic choice (on a control plane \
              with #1793; otherwise set nvenc), or set the encoder to nvenc, or install a driver \
-             without this fault (615.78.08 streamed on Vulkan), then recreate the agent."
+             without this fault, then recreate the agent."
                 .into(),
         ),
         None => skip(
@@ -2244,7 +2244,7 @@ mod tests {
     fn a_host_where_no_render_node_opens_fails_listing_every_candidate() {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
-            return; // root opens anything; nothing to assert
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let root = FakeRoot::new("no-usable-gpu");
         root.file("dev/dri/renderD128", "")
@@ -2946,10 +2946,10 @@ mod tests {
         assert_eq!(check_vulkan_av1_compatibility(&env).status, SKIP);
     }
 
-    /// #1783: the readiness card names the excluded driver and the issue; one patch
-    /// level either side and a host with no NVIDIA module stay silent.
+    /// #1783 (lifted on GStreamer 1.28.10): 620.70.06 is no longer excluded, so the
+    /// readiness card stays silent (`SKIP`) on 620.70.06 and sibling driver versions.
     #[test]
-    fn vulkan_encode_driver_exclusion_is_explained_on_620_70_06_only() {
+    fn vulkan_encode_driver_exclusion_skips_on_620_70_06_and_other_drivers() {
         let root = FakeRoot::new("vulkan-encode-driver");
         root.file("sys/module/nvidia/version", "620.70.06\n")
             .file("sys/class/drm/renderD128/device/vendor", "0x10de\n")
@@ -2960,19 +2960,7 @@ mod tests {
             crate::encoder_compatibility::VULKAN_ENCODE_CHECK_ID,
         )
         .clone();
-        assert_eq!(check.status, WARN);
-        assert!(check.summary.contains("620.70.06"), "{}", check.summary);
-        assert!(check.summary.contains("#1783"), "{}", check.summary);
-        assert!(check.summary.contains("NVENC"), "{}", check.summary);
-        assert!(check.remediation.contains("nvenc"), "{}", check.remediation);
-        assert!(
-            check
-                .remediation
-                .contains("Automatic choice (on a control plane with #1793; otherwise set nvenc)")
-                && !check.remediation.contains("still picks vulkan"),
-            "{}",
-            check.remediation
-        );
+        assert_eq!(check.status, SKIP, "{}", check.summary);
         for other in ["615.78.08\n", "620.70.07\n", "620.70.05\n"] {
             root.file("sys/module/nvidia/version", other);
             assert_eq!(check_vulkan_encode_driver(&env).status, SKIP, "{other}");

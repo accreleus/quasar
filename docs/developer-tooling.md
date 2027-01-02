@@ -39,7 +39,7 @@ ephemeral test database) so parallel checkouts and agents never collide.
 | `make verify` | The DX tooling's self-tests only | No DB, no network; builds and tests no component |
 | `make test` | All unit suites | = test-go + test-rust + test-web |
 | `make test-go` | Go build/vet/test | DB integration tests SKIP without a database — green here ≠ DB-tested |
-| `make test-rust` | cargo fmt/clippy/test in the `quasar-agent-dev` container | Host has no GStreamer toolchain |
+| `make test-rust` | cargo fmt/clippy/test in the `quasar-devtools` container | Ends with the tests that skipped themselves there, by reason; `bash scripts/verify/ci-gate.sh live` runs the ones that need the toolchain image |
 | `make test-uinput` | Node-agent virtual input devices against this host's real `/dev/uinput`, read back through evdev | Needs a host with uinput (`sudo modprobe uinput`); the tests are `#[ignore]`d in `test-rust`. CI runs them on every PR |
 | `make test-web` | Web typecheck/test/build | |
 | `make test-db` | Go integration tests vs a FRESH ephemeral Postgres | Per-instance port + name; `-p 1` enforced; container always reaped |

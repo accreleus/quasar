@@ -2,8 +2,30 @@ import { describe, it, expect } from "vitest";
 import {
   estimateClockOffset,
   MIN_CLOCK_SAMPLES,
+  parseHostFrames,
   type ClockSample,
 } from "./clockOffset";
+
+// Amendment 122 (protocol/input.md §`pong.frames`): optional on the host's pong.
+describe("parseHostFrames", () => {
+  it("reads the two counters off a pong that carries them", () => {
+    const wire = '{"t":"pong","id":17,"ts":5,"frames":{"captured":48211,"encoded":48207}}';
+    const pong = JSON.parse(wire) as Record<string, unknown>;
+    expect(parseHostFrames(pong.frames)).toEqual({ captured: 48211, encoded: 48207 });
+    expect(parseHostFrames({ captured: 0, encoded: 0 })).toEqual({ captured: 0, encoded: 0 });
+  });
+
+  it("reads an older host's pong, which has no frames, as not reported", () => {
+    const pong = JSON.parse('{"t":"pong","id":17,"ts":5}') as Record<string, unknown>;
+    expect(parseHostFrames(pong.frames)).toBeNull();
+  });
+
+  it("refuses anything that is not two unsigned counters", () => {
+    for (const bad of [null, 7, "x", [], {}, { captured: 1 }, { captured: -1, encoded: 0 }, { captured: 1.5, encoded: 0 }, { captured: "1", encoded: 0 }]) {
+      expect(parseHostFrames(bad)).toBeNull();
+    }
+  });
+});
 
 function samples(pairs: Array<[rtt: number, offset: number]>): ClockSample[] {
   return pairs.map(([rtt, offset]) => ({ rtt, offset }));

@@ -173,7 +173,7 @@ pub trait WarmupHost: Send + Sync {
     /// same `SessionRunner` path, Big Picture set by the warm-up itself
     /// (`STEAM_STARTUP_FLAGS`, per §1.4.4), the scratch home bind-mounted at the
     /// resolved container home path.
-    fn launch(&self, req: &WarmupLaunch) -> Result<Box<dyn WarmupSession>, String>;
+    fn launch(&self, req: &WarmupLaunch) -> Result<Box<dyn WarmupSession>, WarmupError>;
 }
 
 /// The launch request handed to [`WarmupHost::launch`].
@@ -573,10 +573,7 @@ impl WarmupJob<'_> {
             scratch_home: scratch.clone(),
             container_home: container_home.to_string(),
         };
-        let mut session = self
-            .host
-            .launch(&launch)
-            .map_err(|e| WarmupError::Failed(format!("launch: {e}")))?;
+        let mut session = self.host.launch(&launch)?;
 
         // A session is live from here on: every exit path must stop it before
         // returning, or a warm-up container outlives its job and overlaps the

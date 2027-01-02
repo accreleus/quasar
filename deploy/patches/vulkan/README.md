@@ -22,7 +22,7 @@
 > ARE still applied at build time. Only the `gst-wayland-display-*` ones moved into the branch.
 
 These patches split across **two upstreams**: twenty-three apply to a from-source **GStreamer**
-`1.28.8` checkout (`gst-plugins-bad`), while the patches named `gst-wayland-display-*` apply to the
+`1.28.10` checkout (`gst-plugins-bad`), while the patches named `gst-wayland-display-*` apply to the
 **gst-wayland-display** compositor checkout itself (see their dedicated sections below). Both sets
 are applied inside `deploy/Dockerfile.vulkan`, each at its own upstream's build step.
 
@@ -59,7 +59,7 @@ The remaining GStreamer patches are **Quasar-authored** (not from gst-wayland-di
 - `gstreamer-nvenc-h264-bitstream-restriction.patch` (not a Vulkan patch: `nvh264enc`, #1814)
 - `vkh265enc-profile-template.patch` (**candidate — not applied**, see below)
 
-They are applied — **in this order** — to a from-source GStreamer `1.28.8`
+They are applied — **in this order** — to a from-source GStreamer `1.28.10`
 checkout (see `deploy/Dockerfile.vulkan`); the rc-fix patch touches the same
 `new_sequence` region as the DPB patch, so it must apply **after** it, and the
 num-slices patch touches `new_sequence`, `_setup_slice`, `_setup_codec_pic`, and
@@ -104,7 +104,33 @@ above leave them.
 a convention.
 `gstreamer-nvenc-h264-bitstream-restriction.patch` applies **twenty-third (last)**: it edits
 `sys/nvcodec/gstnvh264encoder.cpp` on top of `gstreamer-nvenc-kbit-1000.patch`.
-None of the twenty-three are upstreamed into GStreamer itself yet.
+Two are partly upstream from 1.28.10: the H.264 colour description (upstream `491ae9e3`, in the
+base class) and the NVENC bitstream restriction flag (upstream `089dd516`). Their sections say
+what each patch still does. None of the others are upstream.
+
+**The 1.28.10 bump (2026-12-25).** Upstream renamed `GstVulkanEncoderPicture.offset` to
+`bitstream_header_size` (`83b639da`), so four patches were re-diffed and are tied to 1.28.10:
+`vulkanh265enc.patch` and `vulkanav1enc.patch` (the field name in the files they add; they still
+apply to 1.28.8 and do not compile there), `vkh264enc-intra-refresh.patch` (context only) and
+`vkenc-bitstream-buffer-pool.patch` (its size line and context), which do not apply to 1.28.8.
+
+Two refreshes are not rebases. Both follow the upstream commits above and leave the stream as it
+was:
+
+- `vkh264enc-colour-description.patch`. Upstream's base class now writes a colour description
+  from `GstVideoInfo`, which gives untagged input a size-based default. The patch still writes
+  the description from the caps' `colorimetry`, the same values upstream writes for tagged input,
+  and now clears `video_signal_type_present_flag` and `colour_description_present_flag` when the
+  caps carry none. So tagged input has the description it had and untagged input has none, as on
+  1.28.8. Nothing in it needs 1.28.10: it applies to 1.28.8, where the clear does nothing.
+- `gstreamer-nvenc-h264-bitstream-restriction.patch`. The patch set the flag when B-frames were
+  off (`frameIntervalP <= 1`); upstream sets it on every stream. The agent always sets
+  `b-frames=0`, so a session gets the flag either way. What is left of the patch is one debug
+  message on upstream's line, so it applies only from 1.28.10.
+
+The other seventeen apply unchanged. Checked by applying all twenty-three in order to a clean
+1.28.10 tree: the patched tree differs from the patched 1.28.8 tree by upstream's own changes
+and the lines named here, nothing else.
 
 `vkh265enc-profile-template.patch` is a **candidate that is NOT wired into
 `deploy/Dockerfile.vulkan` and is therefore NOT applied to any image today.** It is a
@@ -1359,7 +1385,7 @@ The DPB patch (vendored verbatim):
 | Source repo | `games-on-whales/gst-wayland-display` |
 | Source PR | [#37](https://github.com/games-on-whales/gst-wayland-display/pull/37) `feat/vulkan-encode` |
 | Vendored at commit | `43d4c25` |
-| Applied against | GStreamer `1.28.8` (`gst-plugins-bad`) |
+| Applied against | GStreamer `1.28.10` (`gst-plugins-bad`) |
 
 If the pin moves, re-fetch `vkh264enc-dpb-pool-in-new-sequence.patch` from the
 new commit's `patches/` directory verbatim (do not hand-edit) and update this
@@ -1526,7 +1552,7 @@ Measured without it on the AMD lab host with the leaks tracer: after four stream
 `session::pipeline::takeover_tests::a_streamed_session_gives_back_the_encode_pipelines_contexts`
 (needs libnice and interpipe, so it runs in `quasar-agent-dev`).
 
-The fix is absent upstream: checked through 1.28.8, 1.29.2 and `main` on 2026-10-12 (the emit came in with upstream MR 8698), so a bump to 1.28.8 does not remove the need for this patch. Re-check at every GStreamer bump and drop the patch once a release drops the reference.
+The fix is absent upstream: checked in 1.28.10, 1.29.2 and `main` on 2026-12-25 (the emit came in with upstream MR 8698), so the bump to 1.28.10 does not remove the need for this patch. Re-check at every GStreamer bump and drop the patch once a release drops the reference.
 
 ### `vkh264enc-non-ref-p.patch`
 
@@ -1688,7 +1714,10 @@ decoded HD streams as BT.709. Both now write the description from the **input ca
 fills a size-based default). H.264's SPS is written by `gst_h264_bit_writer_sps()`; AV1's
 sequence header comes back from the driver, built from the `StdVideoAV1ColorConfig` we pass, so
 only hardware shows what it wrote. A colorimetry change restarts the AV1 session (its session
-parameters cannot be updated). Image check: `deploy/image-contract.json`; the stream itself is
+parameters cannot be updated). From 1.28.10 the H.264 base class writes a colour description
+itself (upstream `491ae9e3`), from `GstVideoInfo`, so also the size-based default for untagged
+input. The H.264 patch stays: it writes the same values for tagged input and clears upstream's
+for untagged input, so the colour description in the SPS is what it was on 1.28.8 in both cases. Image check: `deploy/image-contract.json`; the stream itself is
 checked with `ffprobe -show_streams` on a GPU.
 
 ### `vkenc-kbit-1000.patch`
@@ -1717,17 +1746,19 @@ clean session stays at or under its configured maximum, per codec. Not measured 
 
 ### `gstreamer-nvenc-h264-bitstream-restriction.patch`
 
-Quasar-authored (#1814). Stock GStreamer `1.28.8` `nvh264enc` (`sys/nvcodec/gstnvh264encoder.cpp`)
-fills the colour fields of `NV_ENC_CONFIG_H264_VUI_PARAMETERS` but never sets
-`bitstreamRestrictionFlag`, so NVENC writes `bitstream_restriction_flag = 0` in the SPS VUI and
-omits `max_num_reorder_frames` and `max_dec_frame_buffering`. Without `max_num_reorder_frames`,
+Quasar-authored (#1814). Through GStreamer `1.28.9` `nvh264enc` (`sys/nvcodec/gstnvh264encoder.cpp`)
+filled the colour fields of `NV_ENC_CONFIG_H264_VUI_PARAMETERS` but never set
+`bitstreamRestrictionFlag`, so NVENC wrote `bitstream_restriction_flag = 0` in the SPS VUI and
+omitted `max_num_reorder_frames` and `max_dec_frame_buffering`. Without `max_num_reorder_frames`,
 macOS Chrome's hardware H.264 decoder (VideoToolbox) falls back to the level's DPB size (4 frames
 at 1080p level 4.2, ~66 ms at 60 fps), even with `pic_order_cnt_type = 2`.
 
-When there are no B-frames (`config->frameIntervalP <= 1`, covering both I/P-only and all-intra
-GOPs), the patch sets `vui->bitstreamRestrictionFlag = 1` in `gst_nv_h264_encoder_set_format()`
-and logs `H.264 VUI bitstream restriction enabled` at debug level (asserted on `libgstnvcodec.so`
-in `deploy/image-contract.json`). NVENC then writes the SPS VUI bitstream restriction block
+From 1.28.10 upstream sets `vui->bitstreamRestrictionFlag = 1` in
+`gst_nv_h264_encoder_set_format()` itself (`089dd516`), with or without B-frames; the agent always
+sets `b-frames=0`, so a session gets the flag exactly as the patch gave it before. What the patch still adds
+is the debug message `H.264 VUI bitstream restriction enabled` on the line after upstream's
+(asserted on `libgstnvcodec.so` in `deploy/image-contract.json`): it applies only while upstream's
+line is there, so the string in the plugin still means the flag is set. NVENC then writes the SPS VUI bitstream restriction block
 itself (for both `NvEncGetSequenceParams()` / `avcC` `codec_data` and in-band Annex B SPS NALs),
 so downstream `h264parse`, WebRTC (`rtph264pay`) and the WebTransport tap (`description`) all
 carry the updated SPS. Hardware check: on the NVIDIA lab host with `QUASAR_ENCODER=nvenc` H.264,

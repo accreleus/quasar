@@ -1,15 +1,12 @@
-// /app/game/:id. The detail band grown to a page: the first viewport says what
-// this is, what Play will do and offers Play; history, the last session, About
-// and related titles sit below the fold. With the Classic layout switch on, the
-// URL hands the game to Home's band instead.
+// /app/game/:id. The first viewport says what this is, what Play will do and
+// offers Play; history, the last session, About and related titles sit below
+// the fold.
 
 import { useMemo } from "react";
 import type { CSSProperties } from "react";
-import { Link, Navigate, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import type { App } from "../../../api/types";
-import { Button } from "../../../components/Button";
-import { useNewDesign } from "../../../settings/OverlayPreferencesContext";
-import { HomeState } from "../home/panels";
+import { LibraryLoadError } from "../home/panels";
 import { useHeroPalette } from "../home/useHeroPalette";
 import { useLibraryCatalog } from "../libraryCatalog";
 import "../../../styles/home.css";
@@ -31,32 +28,16 @@ import {
 import { moreLikeThis } from "./related";
 import { useGamePage } from "./useGamePage";
 
-/** Router state that asks Home to open a game's band (see AppHomeNext). */
-export interface OpenBandState {
-  openApp?: string;
-}
-
 export function GamePageRoute() {
   const { id = "" } = useParams();
-  const newDesign = useNewDesign();
-  const { apps, settled, error, reload } = useLibraryCatalog();
-  if (!newDesign) return <Navigate to="/app" replace state={{ openApp: id } satisfies OpenBandState} />;
+  const { apps, settled, error, stale, reload } = useLibraryCatalog();
   const app = apps.find((a) => a.id === id);
   if (app) return <LaunchFirst key={app.id} app={app} />;
   return (
     <div className="home gp">
       <div className="gp-missing" aria-busy={!settled || undefined}>
         {error ? (
-          <HomeState
-            tone="error"
-            title="Your library didn't load"
-            body={<>The server didn't return your catalogue. It reported: “{error}”.</>}
-            action={
-              <Button variant="primary" onClick={reload}>
-                Try again
-              </Button>
-            }
-          />
+          <LibraryLoadError error={error} stale={stale} partial={apps.length > 0} onRetry={reload} />
         ) : !settled ? (
           <p className="muted">Loading…</p>
         ) : (

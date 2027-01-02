@@ -1,4 +1,4 @@
-// Library hero band palette sampler (hero-band spec B1), the algorithm ported
+// Game page hero palette sampler (hero-band spec B1), the algorithm ported
 // from design_mockups/library-expanded-hero.html's `sampleAndSet`: pure
 // `computePalette` over raw pixels + a thin canvas wrapper (`samplePalette`).
 // The tunables below carry the sampled geometry/thresholds.
@@ -6,14 +6,14 @@
 // Every getImageData read is wrapped and falls back to the brand default (a
 // misbehaving artwork provider, zero-size image, or no 2D context can still
 // throw despite same-origin art). A no-art app uses the default directly,
-// without invoking the sampler — see LibraryDetail.
+// without invoking the sampler (useHeroPalette).
 
 /** CSS custom-property values, not colours. The two separators differ on
  * purpose: `rgba(var(--scrim-rgb), a)` needs a comma triple, while
  * `rgb(var(--accent-rgb))` uses the space syntax home.css's fallback uses. */
 export interface HeroPalette {
   /** "r,g,b" — the art's average mixed 80% toward black. Always toward black: the
-   *  band's ink is pinned light in both themes, so a light scrim has no contrast. */
+   *  hero's ink is pinned light in both themes, so a light scrim has no contrast. */
   scrimRgb: string;
   /** "r g b" — the most saturated accent pixel. */
   accentRgb: string;
@@ -29,7 +29,7 @@ export const DEFAULT_HERO_PALETTE: HeroPalette = {
 
 const SAMPLE_WIDTH = 64;
 const SAMPLE_HEIGHT = 36;
-/** Only the left 55% is sampled — that's where the band's text sits. */
+/** Only the left 55% is sampled — that's where the hero's text sits. */
 const SAMPLE_FRACTION = 0.55;
 /** A candidate accent pixel must clear this brightness floor — otherwise
  * near-black noise pixels can score as "highly saturated". */

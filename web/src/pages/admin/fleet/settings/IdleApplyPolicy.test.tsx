@@ -125,6 +125,15 @@ describe("idle apply policy", () => {
     expect((screen.getByRole("button", { name: "Approve idle apply" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("shows the group remedy beside an available candidate", async () => {
+    const reoffered = view();
+    reoffered.groups.hardware.remedy = "The applied configuration stays until you approve." as never;
+    vi.mocked(api.getHostPolicy).mockResolvedValue(reoffered as never);
+    render(<IdleApplyPolicy hostId="host-1" />);
+    expect(await screen.findByText("The applied configuration stays until you approve.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Review this configuration" })).toBeTruthy();
+  });
+
   it("approves the reviewed tuple and shows waiting without claiming application", async () => {
     vi.mocked(api.approveHostIdleApply).mockResolvedValue(waiting as never);
     render(<IdleApplyPolicy hostId="host-1" />);

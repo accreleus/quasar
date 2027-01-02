@@ -60,7 +60,7 @@ export function AccessTab({
       initialData: [],
       fetch: async (ctx) => {
         try {
-          return (await adminApi.listUsers(ctx.token)).items;
+          return (await adminApi.listUsers(ctx.token, undefined, ctx.signal)).items;
         } catch (err) {
           rethrowPartialData<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
         }

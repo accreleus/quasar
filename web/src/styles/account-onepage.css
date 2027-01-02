@@ -1,4 +1,4 @@
-/* The new design's one account page: sections stacked in one column and
+/* The one account page: sections stacked in one column and
    section links that become a scrolling chip row on phones (the rail carries
    them on desktop). */
 
@@ -40,16 +40,6 @@
 .os-sec .muted.mt3 {
   color: var(--text-3);
   font-size: var(--t-sm);
-}
-
-/* The shipped password card carries its own head; on this page the section
-   head above it says the same thing. */
-.os-sec-password .sec-head {
-  display: none;
-}
-
-.os-sec-password .card {
-  margin-top: 0;
 }
 
 /* ---- profile strip ---- */

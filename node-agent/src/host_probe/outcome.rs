@@ -6,11 +6,18 @@ use std::time::{Duration, SystemTime};
 use super::decision::EvidenceStamp;
 use super::{ProbeCodec, ProbeKind, ProbeTarget};
 use crate::readiness::report::ReadinessReport;
+use crate::session::settings::{encoder_str, EncoderFallback};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
     Pass {
         summary: String,
+    },
+    /// The media probe passed, on the vendor's other encoder: the auto-selected one crashed
+    /// (#1784). A pass everywhere, plus a warning.
+    PassOnFallback {
+        summary: String,
+        fallback: EncoderFallback,
     },
     Fail {
         summary: String,
@@ -174,10 +181,14 @@ pub fn codec_probe_verdict(report: &ReadinessReport, gpu: i32, codec: ProbeCodec
     }
 }
 
-/// Which stack each held codec-probe pass was proven under (#301), kept beside the
-/// report and fed by the same updates. Agent-side only: the check on the wire is unchanged.
+/// Which stack each held codec-probe pass was proven under (#301) and which GPUs run on a
+/// fallback encoder (#1784), kept beside the report and fed by the same updates. Agent-side
+/// only.
 #[derive(Debug, Default)]
-pub struct CodecEvidence(BTreeMap<ProbeTarget, EvidenceStamp>);
+pub struct CodecEvidence {
+    passes: BTreeMap<ProbeTarget, EvidenceStamp>,
+    fallbacks: BTreeMap<i32, EncoderFallback>,
+}
 
 impl CodecEvidence {
     /// Mirrors [`record`]: a pass takes the run's stamp, a fail, unsupported or skip drops
@@ -189,21 +200,52 @@ impl CodecEvidence {
         stamp: Option<EvidenceStamp>,
     ) {
         if target.codec.is_none() {
+            if let (ProbeKind::Media, Some(gpu)) = (target.kind, target.gpu) {
+                let encoder = |ledger: &Self| ledger.fallback(gpu).map(|f| f.encoder);
+                let before = encoder(self);
+                match outcome {
+                    ProbeOutcome::Indeterminate { .. } => {}
+                    ProbeOutcome::PassOnFallback { fallback, .. } => {
+                        self.fallbacks.insert(gpu, *fallback);
+                    }
+                    _ => {
+                        self.fallbacks.remove(&gpu);
+                    }
+                }
+                // A codec proven on one encoder says nothing about the other.
+                if encoder(self) != before {
+                    self.passes.retain(|t, _| t.gpu != Some(gpu));
+                }
+            }
             return;
         }
         match (outcome, stamp) {
             (ProbeOutcome::Indeterminate { .. }, _) => {}
             (ProbeOutcome::Pass { .. }, Some(stamp)) => {
-                self.0.insert(target, stamp);
+                self.passes.insert(target, stamp);
             }
             _ => {
-                self.0.remove(&target);
+                self.passes.remove(&target);
             }
         }
     }
 
+    /// Keeps a GPU's fallback: a session launched before the re-probe concludes must not
+    /// go back to the encoder that crashed.
     pub fn forget(&mut self, target: ProbeTarget) {
-        self.0.remove(&target);
+        self.passes.remove(&target);
+    }
+
+    /// The device at `gpu` left or was replaced: nothing held describes what is there now.
+    pub fn forget_gpu(&mut self, gpu: i32) {
+        self.fallbacks.remove(&gpu);
+        self.passes.retain(|t, _| t.gpu != Some(gpu));
+    }
+
+    /// What the last concluded media probe on `gpu` found. The caller checks it still
+    /// [`EncoderFallback::applies`].
+    pub fn fallback(&self, gpu: i32) -> Option<EncoderFallback> {
+        self.fallbacks.get(&gpu).copied()
     }
 
     /// The held codec-probe verdict for (`gpu`, `codec`) is a pass proven under
@@ -217,7 +259,52 @@ impl CodecEvidence {
     ) -> bool {
         codec_probe_verdict(report, gpu, codec) == Some(true)
             && current.is_some()
-            && self.0.get(&ProbeTarget::codec(gpu, codec)) == current
+            && self.passes.get(&ProbeTarget::codec(gpu, codec)) == current
+    }
+}
+
+/// The media probe's outcome on a fallback encoder. A failure names both encoders.
+pub(super) fn on_fallback(outcome: ProbeOutcome, fallback: EncoderFallback) -> ProbeOutcome {
+    match outcome {
+        ProbeOutcome::Pass { summary } => ProbeOutcome::PassOnFallback { summary, fallback },
+        ProbeOutcome::Fail {
+            summary,
+            remediation,
+        } => ProbeOutcome::Fail {
+            summary: format!(
+                "{summary}. That was the {} encoder, tried because the default {} encoder \
+                 crashed with {}",
+                encoder_str(fallback.encoder),
+                encoder_str(fallback.crashed),
+                fallback.signal
+            ),
+            remediation,
+        },
+        other => other,
+    }
+}
+
+pub const FALLBACK_CHECK_PREFIX: &str = "encoder_fallback_gpu";
+
+fn fallback_check(gpu: i32, fallback: EncoderFallback) -> crate::messages::ReadinessCheck {
+    let crashed = encoder_str(fallback.crashed);
+    let encoder = encoder_str(fallback.encoder);
+    crate::messages::ReadinessCheck {
+        id: format!("{FALLBACK_CHECK_PREFIX}{gpu}"),
+        status: crate::readiness::WARN.into(),
+        summary: format!(
+            "The default {crashed} encoder crashed with {} in its probe on GPU {gpu}; \
+             sessions on this GPU encode with {encoder}",
+            fallback.signal
+        ),
+        remediation: format!(
+            "Sessions work. Set this host's encoder to {encoder} (recommended): the agent forgets \
+             the fallback when it restarts, and until its first probe ends a session can start on \
+             {crashed} and crash it."
+        ),
+        observed_at: None,
+        source: Some("host_probe".into()),
+        blocks: None,
     }
 }
 
@@ -297,19 +384,29 @@ pub fn record(
     let id = target.check_id();
     // `blocks` rides on the check whatever the outcome: it says what a fail would block.
     let blocks = target.blocks();
+    if let (ProbeKind::Media, Some(gpu), None) = (target.kind, target.gpu, target.codec) {
+        match &outcome {
+            ProbeOutcome::PassOnFallback { fallback, .. } => {
+                report.retain(fallback_check(gpu, *fallback), observed_at)
+            }
+            ProbeOutcome::Indeterminate { .. } => {}
+            _ => report.forget(&format!("{FALLBACK_CHECK_PREFIX}{gpu}")),
+        }
+    }
     match outcome {
-        ProbeOutcome::Pass { summary } => report.retain(
-            crate::messages::ReadinessCheck {
-                id,
-                status: crate::readiness::PASS.into(),
-                summary,
-                remediation: String::new(),
-                observed_at: None,
-                source: Some("host_probe".into()),
-                blocks,
-            },
-            observed_at,
-        ),
+        ProbeOutcome::Pass { summary } | ProbeOutcome::PassOnFallback { summary, .. } => report
+            .retain(
+                crate::messages::ReadinessCheck {
+                    id,
+                    status: crate::readiness::PASS.into(),
+                    summary,
+                    remediation: String::new(),
+                    observed_at: None,
+                    source: Some("host_probe".into()),
+                    blocks,
+                },
+                observed_at,
+            ),
         ProbeOutcome::Fail {
             summary,
             remediation,
@@ -575,6 +672,90 @@ mod tests {
             codec_probe_verdict(&report, 0, ProbeCodec::Av1),
             Some(false)
         );
+    }
+
+    /// #1784: the GPU stays a pass for every reader of the media check, and the warning
+    /// stands beside it until a probe concludes without a fallback.
+    #[test]
+    fn a_pass_on_the_fallback_is_a_pass_and_a_warning_that_blocks_nothing() {
+        let target = ProbeTarget::gpu(ProbeKind::Media, 1);
+        let mut report = ReadinessReport::default();
+        let mut evidence = CodecEvidence::default();
+        let mut conclude = |outcome: ProbeOutcome| {
+            evidence.note(target, &outcome, None);
+            record(&mut report, target, outcome, SystemTime::UNIX_EPOCH);
+            (
+                report.retained("media_probe_gpu1").unwrap().status.clone(),
+                report.retained("encoder_fallback_gpu1").cloned(),
+                evidence.fallback(1),
+            )
+        };
+        let fallback = EncoderFallback {
+            crashed: crate::session::EncoderChoice::Vulkan,
+            signal: "SIGABRT",
+            encoder: crate::session::EncoderChoice::Nvenc,
+        };
+        let (media, warning, held) = conclude(ProbeOutcome::PassOnFallback {
+            summary: "ok".into(),
+            fallback,
+        });
+        assert_eq!(media, crate::readiness::PASS);
+        let warning = warning.expect("the warning");
+        assert_eq!(warning.status, crate::readiness::WARN);
+        assert_eq!(warning.blocks, None);
+        for part in ["vulkan", "SIGABRT", "nvenc", "GPU 1"] {
+            assert!(warning.summary.contains(part), "{}", warning.summary);
+        }
+        assert!(warning.remediation.contains("encoder to nvenc"));
+        assert_eq!(held, Some(fallback));
+
+        let (_, warning, held) = conclude(ProbeOutcome::Indeterminate {
+            reason: "pre-empted".into(),
+        });
+        assert!(warning.is_some() && held.is_some());
+
+        let (_, warning, held) = conclude(ProbeOutcome::Pass {
+            summary: "ok".into(),
+        });
+        assert!(warning.is_none() && held.is_none());
+    }
+
+    /// #1784: an HEVC pass on the encoder that crashed is not one on its fallback, and the
+    /// stamp cannot tell them apart.
+    #[test]
+    fn a_change_of_encoder_drops_only_that_gpus_codec_passes() {
+        let media = ProbeTarget::gpu(ProbeKind::Media, 0);
+        let hevc = |gpu| ProbeTarget::codec(gpu, ProbeCodec::H265);
+        let pass = || ProbeOutcome::Pass {
+            summary: "ok".into(),
+        };
+        let on_va = || ProbeOutcome::PassOnFallback {
+            summary: "ok".into(),
+            fallback: EncoderFallback {
+                crashed: crate::session::EncoderChoice::Vulkan,
+                signal: "SIGABRT",
+                encoder: crate::session::EncoderChoice::Va,
+            },
+        };
+        let stamp = crate::host_probe::decision::ProbeInputs {
+            gpus: [(0, "pci-0".to_string())].into(),
+            ..Default::default()
+        }
+        .evidence_stamp(0);
+        let mut evidence = CodecEvidence::default();
+        for gpu in [0, 1] {
+            evidence.note(hevc(gpu), &pass(), stamp.clone());
+        }
+        let held = |e: &CodecEvidence| [0, 1].map(|gpu| e.passes.contains_key(&hevc(gpu)));
+        evidence.note(media, &pass(), None);
+        assert_eq!(held(&evidence), [true, true], "same encoder");
+        evidence.note(media, &on_va(), None);
+        assert_eq!(held(&evidence), [false, true]);
+        evidence.note(hevc(0), &pass(), stamp.clone());
+        evidence.note(media, &on_va(), None);
+        assert_eq!(held(&evidence), [true, true], "still on the fallback");
+        evidence.note(media, &pass(), None);
+        assert_eq!(held(&evidence), [false, true], "back on the default");
     }
 
     /// #301: a pass counts only under the stack it was proven on; an indeterminate rerun

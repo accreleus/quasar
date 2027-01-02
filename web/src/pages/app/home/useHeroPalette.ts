@@ -1,4 +1,4 @@
-// The band's hero art and the palette sampled from it. Sampling runs on load
+// The game page's hero art and the palette sampled from it. Sampling runs on load
 // and on a cached image that is already complete, since `onLoad` never fires
 // for one served from cache.
 
@@ -13,7 +13,7 @@ export interface HeroArt {
   art: ReturnType<typeof artFor>;
   imgRef: RefObject<HTMLImageElement | null>;
   onLoad: () => void;
-  /** The band's scrim and accent. The interior ink stays pinned light in both
+  /** The hero's scrim and accent. The interior ink stays pinned light in both
    *  themes (home.css); only these two follow the art. */
   palette: HeroPalette;
 }

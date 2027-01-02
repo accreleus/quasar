@@ -41,7 +41,7 @@ export const READINESS_GROUPS: readonly ReadinessGroupDef[] = [
   {
     key: "gpu",
     label: "GPU & display",
-    ids: ["media_probe", "application_gpu_probe", "render_node", "host_render_node", "dri_node_app_access", "xid_visibility", "encoder_codecs"],
+    ids: ["media_probe", "encoder_fallback", "application_gpu_probe", "render_node", "host_render_node", "dri_node_app_access", "xid_visibility", "encoder_codecs"],
   },
   {
     key: "nvidia",

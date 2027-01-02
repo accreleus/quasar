@@ -86,6 +86,7 @@ func newLogoHarness(t *testing.T) (*harness, *fakeProvider, string) {
 }
 
 func TestResolveFetchesLogoAndIconWithTheCrops(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	byAppid := appidApp(t, h, fp, cdn, "620")
 	fp.results["Hades"] = []Candidate{{Ref: "77", Name: "Hades"}}
@@ -116,6 +117,7 @@ func TestResolveFetchesLogoAndIconWithTheCrops(t *testing.T) {
 }
 
 func TestNoTileOrHeroMeansNoLogoRequest(t *testing.T) {
+	t.Parallel()
 	h, fp, _ := newLogoHarness(t)
 	appID := h.seedExternalApp(t, "Nothing", "game", "steam", "999") // provider 404s it
 	h.svc.SweepOnce(context.Background())
@@ -129,6 +131,7 @@ func TestNoTileOrHeroMeansNoLogoRequest(t *testing.T) {
 }
 
 func TestLogoIconErrorDoesNotHoldBackTheCropsAndIsRetried(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	appID := appidApp(t, h, fp, cdn, "620")
 	fp.logoIconErr = errTransient
@@ -159,6 +162,7 @@ func TestLogoIconErrorDoesNotHoldBackTheCropsAndIsRetried(t *testing.T) {
 // A record made before amendment 38 is filled by the sweep from its own reference;
 // a locked record is never touched.
 func TestBackfillFillsOldProviderRecordsOnlyAndKeepsTheRest(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	old := appidApp(t, h, fp, cdn, "620")
@@ -191,6 +195,7 @@ func TestBackfillFillsOldProviderRecordsOnlyAndKeepsTheRest(t *testing.T) {
 
 // The orphan prune (run at boot) must count logos and icons as referenced.
 func TestOrphanPruneKeepsCachedLogoAndIcon(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")
@@ -217,6 +222,7 @@ func TestOrphanPruneKeepsCachedLogoAndIcon(t *testing.T) {
 }
 
 func TestOverridesKeepOrReplaceLogoAndIcon(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")
@@ -279,6 +285,7 @@ func lostLogoSetup(t *testing.T) (*harness, *fakeProvider, string, string, Recor
 // Only the lost crop goes, and it comes back in the same sweep from the record's
 // own reference, ahead of an older record waiting in the backfill queue.
 func TestLostLogoIsFetchedAgainAndTheIconKept(t *testing.T) {
+	t.Parallel()
 	h, _, first, _, before := lostLogoSetup(t)
 	ctx := context.Background()
 	logoURL, iconURL := h.urls(t, first)
@@ -303,6 +310,7 @@ func TestLostLogoIsFetchedAgainAndTheIconKept(t *testing.T) {
 // With the provider down the lost logo's URL is dropped at once (never a URL to a
 // missing file), the icon is kept, and a later sweep fetches the logo again.
 func TestLostLogoThatCannotBeFetchedIsDroppedThenRefetched(t *testing.T) {
+	t.Parallel()
 	h, fp, first, _, before := lostLogoSetup(t)
 	ctx := context.Background()
 	_, iconURL := h.urls(t, first)
@@ -329,6 +337,7 @@ func TestLostLogoThatCannotBeFetchedIsDroppedThenRefetched(t *testing.T) {
 // Dropping costs no provider call, so it is not held back by the sweep's batch:
 // no record keeps a URL to a missing file past one sweep.
 func TestLostLogosAreDroppedBeyondTheSweepBatch(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	a := appidApp(t, h, fp, cdn, "620")
@@ -374,6 +383,7 @@ func lockedPair(t *testing.T) (*harness, *fakeProvider, string, []string, map[st
 // every sweep retries it from the record's own reference until a fetch succeeds,
 // as the tile and hero repair (#441) does; source and lock are kept.
 func TestLockedRecordLostLogoIsRetriedUntilFetched(t *testing.T) {
+	t.Parallel()
 	h, fp, _, ids, before := lockedPair(t)
 	ctx := context.Background()
 	restored := func() int {
@@ -434,6 +444,7 @@ func TestLockedRecordLostLogoIsRetriedUntilFetched(t *testing.T) {
 // A re-save while the logo is still missing (an admin uploads a tile) must not
 // serve the kept name again.
 func TestResavingALockedRecordDoesNotServeAMissingLogo(t *testing.T) {
+	t.Parallel()
 	h, fp, _, ids, _ := lockedPair(t)
 	ctx := context.Background()
 	fp.logoIconErr = errTransient
@@ -449,6 +460,7 @@ func TestResavingALockedRecordDoesNotServeAMissingLogo(t *testing.T) {
 // Logo fetched, icon fails: the logo is named and served at once; only the icon
 // stays pending, and the next sweep fetches it.
 func TestLogoFetchedIconFailedKeepsTheLogo(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")
@@ -485,6 +497,7 @@ func TestLogoFetchedIconFailedKeepsTheLogo(t *testing.T) {
 }
 
 func TestRematchReplacesAllFourCrops(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")
@@ -527,6 +540,7 @@ func adminActions(h *harness, fp *fakeProvider, cdn string) map[string]func(t *t
 // A sweep holding a snapshot older than an admin write writes nothing for that
 // row: the guard every sweep write goes through.
 func TestSweepWriteRefusesARowAnAdminChanged(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"pick", "upload"} {
 		t.Run(name, func(t *testing.T) {
 			h, fp, cdn := newLogoHarness(t)
@@ -557,6 +571,7 @@ func TestSweepWriteRefusesARowAnAdminChanged(t *testing.T) {
 // An admin action landing while the sweep fetches (between its list and its
 // repair or backfill write) leaves the admin's row as the admin wrote it.
 func TestAdminActionDuringASweepFetchWins(t *testing.T) {
+	t.Parallel()
 	for _, pass := range []string{"repair", "backfill"} {
 		for _, name := range []string{"pick", "upload"} {
 			t.Run(pass+"/"+name, func(t *testing.T) {
@@ -601,6 +616,7 @@ func TestAdminActionDuringASweepFetchWins(t *testing.T) {
 // ENOTDIR) unserves it and changes nothing else: no unname, no fetch. When the
 // file can be found again, the next sweep serves it with no provider call.
 func TestLogoThatCannotBeCheckedIsOnlyUnservedThenServedAgain(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")
@@ -665,6 +681,7 @@ func (h *harness) updatedAts(t *testing.T, appID string) (artwork, app time.Time
 // neither its row nor its app is touched while nothing changes. The boot prune
 // is untroubled by the kept name of the missing file.
 func TestUnfetchableLockedLogoIsWrittenOnceAndSurvivesThePrune(t *testing.T) {
+	t.Parallel()
 	h, fp, _, ids, before := lockedPair(t)
 	ctx := context.Background()
 	fp.logoIconErr = errTransient
@@ -692,6 +709,7 @@ func TestUnfetchableLockedLogoIsWrittenOnceAndSurvivesThePrune(t *testing.T) {
 // Unlocked: logo fetched, icon fails. The logo is named and served, the icon is
 // forgotten and the record stays on the backfill queue, which fetches it later.
 func TestUnlockedLogoFetchedIconFailed(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")
@@ -728,6 +746,7 @@ func TestUnlockedLogoFetchedIconFailed(t *testing.T) {
 // file later. The repair fetches only the logo; the empty icon was not asked for,
 // so the record must stay on the backfill queue and the icon come back.
 func TestRepairOfOneCropDoesNotStrandAnEmptyOther(t *testing.T) {
+	t.Parallel()
 	h, fp, cdn := newLogoHarness(t)
 	ctx := context.Background()
 	appID := appidApp(t, h, fp, cdn, "620")

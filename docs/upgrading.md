@@ -208,6 +208,60 @@ loads the dump into a fresh database, starts that version's control plane and wa
 report healthy; a restart part-way continues it. Details: `docs/configuration.md` "A migrating
 control-plane update, and `restore`".
 
+### After restoring a pre-update dump
+
+Before you restore, note which host settings changed since the dump.
+
+**Only the control plane goes back.** Agents and recovery actors stay on the newer release:
+revert each host from Fleet afterwards ("Reverting an agent" below).
+
+**After a restore, the database is older than the hosts' agents.** From 0.6.9 on, the control
+plane handles both things that follow:
+
+- **Setting changes.** An agent refuses a change numbered lower than one it already took. When
+  each agent reconnects, the control plane renumbers that host's settings above the agent's.
+  Saved values do not change. A renumbered setting shows as pending until the host confirms it;
+  one that needs a host restart waits for your approval, even if the value is the same.
+  A setting you changed after the restore and before its host reconnected can still be
+  refused by the host (`revision_conflict`) when one of its values is Automatic or left to the
+  deployment setting. It shows as failed, or, if it needs a host restart, stays pending after
+  you approve it: save it again.
+  A setting that needs a host restart is offered for approval again when the restored record
+  says it is applied and the host verifiably runs something else.
+- **A host held for "Agent journal review".** A host that restarted for a setting change after
+  the dump was taken stays `draining`: its agent's journal records a change the database has no
+  record of. In Fleet, open the host and choose **Review entries** on that line, check the
+  list, and accept it as restored history. The host takes sessions again within a few seconds.
+  Accepting changes no setting and runs nothing on the host.
+  - A change the agent is still working on cannot be accepted. Open the list again when the
+    agent has finished it.
+  - An `uncertain` entry cannot be accepted, and there is no repair for it yet. Removing the
+    host and adding it again does not help: the agent keeps its journal on the machine, and the
+    re-added host stays held.
+
+**Both need the version you go back to to be 0.6.9 or later**, because the control plane that
+runs after a restore is the older one. A restore back to 0.6.8 or earlier has neither: there a
+held host stays held (uncordoning it or restarting the control plane does not clear it) until
+that control plane is updated to 0.6.9 or later again, and setting changes are refused until
+enough later edits pass the agent's numbering.
+
+After a restore, **Apply history** shows an update that had worked as failed: "The update worked
+and was then rolled back", reason `rolled_back` in the API. The dump holds that update still in
+progress, so the restored control plane asks the recovery actor how it ended. The actor is not
+part of the restore and stays on the newer release, so what counts is **its** version:
+
+- **Going back from 0.6.9 or later**, to any release: the history is right. A console older than
+  0.6.9 has no text of its own for this and words it "Failed · not restored". Nothing more to
+  do; do not run the restore again.
+- **Going back from 0.6.8 or older**: the history still says the update succeeded. The version
+  shown for the control plane is right in every case.
+
+The actor keeps its last 16 finished attempts; for an older update the history says it did not
+finish in time.
+
+For a fleet update that was in progress in the dump, the run ends failed and lifts its own hold
+on the hosts.
+
 **On Podman, a restore back to 0.4.1 or earlier (or an older `edge` build) ends `unhealthy`
 after 300 s although it worked.** Those control planes have no health check of their own and
 Podman keeps none from a published image, so the restore cannot see one report healthy
@@ -221,15 +275,6 @@ running on it.
 - The control plane gets a health check with its next update to a release after 0.4.1.
 
 Docker is not affected, and neither is a restore between two releases after 0.4.1.
-
-### After restoring a pre-update dump
-
-- **Only the control plane goes back.** Agents and recovery actors stay on the newer release. Revert each host from Fleet afterwards.
-- **The history can mislead.** The update you rolled back can still show as succeeded in Fleet ▸ Releases. The control-plane version shown there is correct (#1870).
-- **A host can stay on hold.** If an administrator approved a hardware change on a host after the dump was taken, Fleet shows "Agent journal review" and the host takes no sessions. Uncordoning it or restarting the control plane does not clear this, and 0.6.8 has no repair in the console (#1865).
-- **A setting change can stay pending.** A group of host settings changed after the dump may refuse new changes with `stale_revision` until its revision passes the one the agent already accepted (#1875).
-
-Before you restore, note which host settings changed since the dump.
 
 ### Reverting an agent
 

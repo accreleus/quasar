@@ -15,6 +15,7 @@ import (
 // A known home is a placement constraint even when its host cannot run a
 // session. An idle GPU elsewhere must never create a blank replacement.
 func TestLaunchRefusesReplacementForOfflineHomeOwner(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	h2, _ := seedSecondHost(t, pool, 16384, 2)
@@ -48,6 +49,7 @@ func TestLaunchRefusesReplacementForOfflineHomeOwner(t *testing.T) {
 }
 
 func TestLaunchRefusesHomeHeldByTerminalSession(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -84,6 +86,7 @@ func TestLaunchRefusesHomeHeldByTerminalSession(t *testing.T) {
 }
 
 func TestLaunchRefusesDivergentLegacyHomes(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	h2, _ := seedSecondHost(t, pool, 16384, 2)
@@ -101,6 +104,7 @@ func TestLaunchRefusesDivergentLegacyHomes(t *testing.T) {
 }
 
 func TestLaterLocationMismatchPersistsAfterRefusedLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	h2, _ := seedSecondHost(t, pool, 16384, 2)
@@ -129,6 +133,7 @@ func TestLaterLocationMismatchPersistsAfterRefusedLaunch(t *testing.T) {
 // a failure after the reservation commits cannot assert that the host created
 // no files, so the owner must remain pinned.
 func TestFirstHomeClaimRollbackAndPostCommitUncertainty(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	h2, _ := seedSecondHost(t, pool, 16384, 2)
@@ -167,6 +172,7 @@ func TestFirstHomeClaimRollbackAndPostCommitUncertainty(t *testing.T) {
 }
 
 func TestConcurrentFirstHomesClaimOneHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	h2, _ := seedSecondHost(t, pool, 16384, 2)
@@ -216,6 +222,7 @@ func TestConcurrentFirstHomesClaimOneHost(t *testing.T) {
 // must wait on that same claim before taking a legacy home row lock, otherwise
 // the two transactions can deadlock in opposite directions.
 func TestHomeReservationLocksClaimBeforeLegacyHome(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -264,6 +271,7 @@ func TestHomeReservationLocksClaimBeforeLegacyHome(t *testing.T) {
 }
 
 func TestRunningEvidenceRequiresAssignedAgentHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	h2, _ := seedSecondHost(t, pool, 16384, 2)

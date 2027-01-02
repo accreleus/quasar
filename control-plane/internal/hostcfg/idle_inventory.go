@@ -321,6 +321,10 @@ func (s *Store) CompleteJournalReconciliation(ctx context.Context, hostID, conne
 		return tx.Commit(ctx)
 	}
 	quarantine := false
+	// Well-formed entries whose attempt the database has no record of: accepted
+	// restored history passes and writes no attempt, the rest are listed (#1865).
+	restored := map[string]bool{}
+	unmatched := map[string]JournalInventoryEntry{}
 	seen := make(map[string]JournalInventoryEntry, len(restartEntries))
 	for _, entry := range restartEntries {
 		// Every entry validates against the pre-apply row, so two for one
@@ -334,15 +338,26 @@ func (s *Store) CompleteJournalReconciliation(ctx context.Context, hostID, conne
 			quarantine = true
 			break
 		}
-		if ok, err := validateRestartInventoryEntry(ctx, tx, hostID, entry); err != nil {
+		ok, unknown, err := validateRestartInventoryEntry(ctx, tx, hostID, entry)
+		if err != nil {
 			return err
-		} else if !ok {
+		}
+		if ok {
+			continue
+		}
+		if !unknown {
 			quarantine = true
 			break
 		}
+		if accepted, err := restoredHistoryAccepted(ctx, tx, hostID, entry); err != nil {
+			return err
+		} else if accepted {
+			restored[entry.AttemptID] = true
+		} else {
+			unmatched[entry.AttemptID] = entry
+		}
 	}
-	knownAccepted, err := tx.Query(ctx, `SELECT id::text FROM host_config_attempts
-		WHERE host_id=$1::uuid AND scope='restart' AND started_at IS NOT NULL`, hostID)
+	knownAccepted, err := tx.Query(ctx, `SELECT id FROM `+knownAcceptedAttemptsSQL+` WHERE scope='restart'`, hostID)
 	if err != nil {
 		return err
 	}
@@ -361,6 +376,10 @@ func (s *Store) CompleteJournalReconciliation(ctx context.Context, hostID, conne
 	if err != nil {
 		return err
 	}
+	if err := listUnmatchedJournalEntries(ctx, tx, hostID, unmatched, quarantine); err != nil {
+		return err
+	}
+	quarantine = quarantine || len(unmatched) > 0
 	if quarantine {
 		if _, err := tx.Exec(ctx, `UPDATE host_journal_reconciliation SET state='quarantined',completed_at=NULL WHERE host_id=$1::uuid`, hostID); err != nil {
 			return err
@@ -406,6 +425,9 @@ func (s *Store) CompleteJournalReconciliation(ctx context.Context, hostID, conne
 		return tx.Commit(ctx)
 	}
 	for _, entry := range restartEntries {
+		if restored[entry.AttemptID] {
+			continue
+		}
 		active := false
 		if len(snapshots) != 0 {
 			current := snapshots[0][entry.Group]
@@ -490,7 +512,9 @@ type JournalInventoryEntry struct {
 	VerifiedAt                                               *time.Time
 }
 
-func validateRestartInventoryEntry(ctx context.Context, tx pgx.Tx, hostID string, entry JournalInventoryEntry) (bool, error) {
+// validateRestartInventoryEntry also reports unknown: a well-formed entry whose
+// attempt has neither an attempt nor an approval row on this host.
+func validateRestartInventoryEntry(ctx context.Context, tx pgx.Tx, hostID string, entry JournalInventoryEntry) (bool, bool, error) {
 	seq, err := strconv.ParseInt(entry.Sequence, 10, 64)
 	allowed := map[string]bool{"accepted": true, "activating": true, "awaiting_startup": true, "verifying": true,
 		"failed": true, "recovery_verifying": true, "recovery_awaiting_startup": true, "applied": true,
@@ -499,11 +523,11 @@ func validateRestartInventoryEntry(ctx context.Context, tx pgx.Tx, hostID string
 		!allowed[entry.Phase] || seq == 0 && entry.Phase != "failed" ||
 		(entry.Phase == "applied" && entry.VerifiedAt == nil) ||
 		entry.Revision == "" || entry.GrantBoot == "" || entry.GrantConnection == "" {
-		return false, nil
+		return false, false, nil
 	}
 	revision, err := strconv.ParseInt(entry.Revision, 10, 64)
 	if err != nil || revision < 0 || strconv.FormatInt(revision, 10) != entry.Revision {
-		return false, nil
+		return false, false, nil
 	}
 	var group, digest, grantBoot string
 	var grantConnection *string
@@ -520,22 +544,14 @@ func validateRestartInventoryEntry(ctx context.Context, tx pgx.Tx, hostID string
 			// terminal entry passes; anything later quarantines rather than
 			// resurrect the attempt under an already released hold. The one
 			// move out of a final phase is an administrator's release.
-			return false, nil
+			return false, false, nil
 		}
 		return group == entry.Group && digest == entry.Digest && oldRevision == revision && grantBoot == entry.GrantBoot &&
 			grantConnection != nil && *grantConnection == entry.GrantConnection &&
-			seq >= oldSeq && (seq != oldSeq || phase == entry.Phase), nil
+			seq >= oldSeq && (seq != oldSeq || phase == entry.Phase), false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return false, err
-	}
-	var conflicting bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_config_attempts
-		WHERE host_id=$1::uuid AND scope='restart' AND id<>$2::uuid AND terminal_at IS NULL)`, hostID, entry.AttemptID).Scan(&conflicting); err != nil {
-		return false, err
-	}
-	if conflicting {
-		return false, nil
+		return false, false, err
 	}
 	var approvalGroup, approvalDigest, approvalBoot, approvalState string
 	var approvalRevision int64
@@ -543,13 +559,21 @@ func validateRestartInventoryEntry(ctx context.Context, tx pgx.Tx, hostID string
 		FROM host_config_approvals WHERE host_id=$1::uuid AND id=$2::uuid`, hostID, entry.AttemptID).
 		Scan(&approvalGroup, &approvalDigest, &approvalRevision, &approvalBoot, &approvalState)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return false, true, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
+	}
+	var conflicting bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_config_attempts
+		WHERE host_id=$1::uuid AND scope='restart' AND id<>$2::uuid AND terminal_at IS NULL)`, hostID, entry.AttemptID).Scan(&conflicting); err != nil {
+		return false, false, err
+	}
+	if conflicting {
+		return false, false, nil
 	}
 	return approvalGroup == entry.Group && approvalDigest == entry.Digest && approvalRevision == revision &&
-		approvalBoot == entry.GrantBoot && (approvalState == "offered" || approvalState == "cancel_pending" || approvalState == "accepted") && seq > 0, nil
+		approvalBoot == entry.GrantBoot && (approvalState == "offered" || approvalState == "cancel_pending" || approvalState == "accepted") && seq > 0, false, nil
 }
 
 func applyRestartInventoryEntry(ctx context.Context, tx pgx.Tx, hostID, connectionID string, entry JournalInventoryEntry, active bool) error {

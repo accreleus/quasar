@@ -5172,7 +5172,7 @@ index 0000000..8c8367f
 +    offset += fillers;
 +  }
 +
-+  vk_frame->picture.offset = offset;
++  vk_frame->picture.bitstream_header_size = offset;
 +
 +  ret = TRUE;
 +

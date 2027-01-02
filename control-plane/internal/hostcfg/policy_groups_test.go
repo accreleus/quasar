@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -425,5 +426,49 @@ func TestBaselineChangedRejectionKeepsANewerIngestedBaseline(t *testing.T) {
 	}
 	if offer := host.offers(t, store)["gop"]; offer == nil || offer.ResolvedSettings["gop"] != float64(90) {
 		t.Fatalf("re-offer from newer baseline = %+v", offer)
+	}
+}
+
+// Lock order against a host delete (host row, then the cascade to group rows): the invalidation
+// takes the host row first, so it waits on the delete holding nothing.
+func TestReconnectInvalidationWaitsOnAHostDelete(t *testing.T) {
+	pool := testPool(t)
+	store := NewStore(pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	host := newTypedHost(t, pool, "gop")
+	save(t, store, host.id, map[string]PolicyChoice{"gop": {Source: "explicit", Value: float64(90)}})
+	offer := host.offers(t, store)["gop"]
+	// The cycle needs an applied group: that is the row the invalidation's UPDATE locks.
+	if ok, err := store.ObservePolicyApplied(ctx, host.id, "gop", offer.Revision, offer.ContentSHA256, "next_session", host.connection); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(ctx) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, host.id); err != nil {
+		t.Fatal(err)
+	}
+	invalidated := make(chan error, 1)
+	go func() { invalidated <- store.InvalidatePolicyEvidenceOnReconnect(ctx, host.id) }()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the invalidation to wait on the delete's host row lock: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, host.id); err != nil {
+		t.Fatalf("delete a host while its reconnect invalidation runs: %v", err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-invalidated; err != nil {
+		t.Fatalf("reconnect invalidation while its host is being deleted: %v", err)
 	}
 }

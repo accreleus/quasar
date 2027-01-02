@@ -50,9 +50,8 @@ error!(target: T, token = "drvvol-provision-failed", error = %msg, "…");
   `xid-visibility-unavailable`. Name the condition, not the sentence — the prose
   is expected to be rewritten, the token is not.
 - One token names one condition. Two sites may share a token only when they mean
-  literally the same thing (the same failure reached from two match arms, or a
-  fact discovered both by the session runner and by the standalone session
-  server); list it in `SHARED_TOKENS` in the test.
+  literally the same thing (the same failure reached from two match arms);
+  list it in `SHARED_TOKENS` in the test.
 - There is no exemption list worth adding to. `ALLOWED_UNTOKENED` exists so a
   genuine exception has a home, and a third test asserts it is empty — an
   exemption is a hole in the grep surface.

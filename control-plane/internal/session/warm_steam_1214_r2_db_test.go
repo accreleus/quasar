@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
@@ -25,6 +26,7 @@ import (
 // #1214 round 2 (must 6): amendment 108 end_reason on held-stop writes and
 // claimed parks. Asserts the stored DB column AND the served GET + SSE envelopes.
 func TestEndReasonHeldStopAndClaimedPark(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
@@ -268,6 +270,7 @@ func (d *realRegistryRaceDispatcher) CurrentHomeCommandEpoch(hostID string) (age
 // full failStart cleanup (failed row + adopter-stop record + session_stop on
 // the replacement connection).
 func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -325,6 +328,7 @@ func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
 		waitFor(t, func() bool {
 			return reg.IsConnected(hostID) && reg.SupportsAdoptRestreamTransport(hostID) == restreamTransport
 		})
+		waitForSavedCapacity(t, pool, hostID)
 		return conn, hostID, secret
 	}
 
@@ -465,6 +469,7 @@ func (d *hookedWarmDispatcher) Send(hostID string, v any) error {
 //   - the register fallback (ReconcilePendingHomesAtRegister) DOES stop k1 once;
 //   - k1's retried proof clears adopt_session_id and reparking p1 uses p1's size.
 func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -569,6 +574,7 @@ func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testin
 // unappliedProofs set guards endHeldPlay from reparking at k1's size even if
 // p1 exits held before k1's retried proof arrives, with no DB stop_reason marker.
 func TestLiveProcessUnappliedProofGuardsReparkWithoutStopReasonMarker(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -622,6 +628,7 @@ func TestLiveProcessUnappliedProofGuardsReparkWithoutStopReasonMarker(t *testing
 // size instead of k1's. Reverting the immediate stop leaves adopt_session_id
 // pointing at k1 and makes p1 repark at k1's size (failing this test).
 func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -698,6 +705,7 @@ func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.
 //     healthy adopter, while still stopping Branch 1 (unadopted terminal holds) (S1);
 //   - register (ReconcilePendingHomesAtRegister) sends session_stop{k1} at most once.
 func TestHealthyAdopterNoPeriodicStopAndMovedHoldSentOnce(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -818,6 +826,7 @@ func TestHealthyAdopterNoPeriodicStopAndMovedHoldSentOnce(t *testing.T) {
 //     the agent answers with k1's proof, clearing adopt_session_id.
 //  5. p1 exits held -> endHeldPlay reparks at p1's size, not k1's.
 func TestNoManagedHomeDeclinedAdoptionImmediateStopAcrossRestart(t *testing.T) {
+	t.Parallel()
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	f.disp.setRestream(true)
@@ -954,10 +963,24 @@ func TestNoManagedHomeDeclinedAdoptionImmediateStopAcrossRestart(t *testing.T) {
 	}
 }
 
+// waitForSavedCapacity waits until the agent's capacity message (cpu_cores 8, no
+// GPUs) is saved. Saving it deletes the host's unreferenced GPUs, so a test that
+// seeds one earlier can lose it.
+func waitForSavedCapacity(t *testing.T, pool *pgxpool.Pool, hostID string) {
+	t.Helper()
+	waitFor(t, func() bool {
+		var saved bool
+		err := pool.QueryRow(context.Background(),
+			`SELECT cpu_cores = 8 FROM hosts WHERE id = $1::uuid`, hostID).Scan(&saved)
+		return err == nil && saved
+	})
+}
+
 // #1214 round 5 (M2): verify sendAdoptedRuntimeStop runs inside a real
 // agentws.Handler session_state callback (holding Registry.withCurrent) without
 // deadlocking and delivers session_stop{k1} on the reporting connection.
 func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	clearHoldsAtEnd(t, pool)
 	ctx := context.Background()
@@ -1009,6 +1032,7 @@ func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("write capacity: %v", err)
 	}
 	waitFor(t, func() bool { return reg.IsConnected(hostID) })
+	waitForSavedCapacity(t, pool, hostID)
 
 	var userID, gpuID, appID, k1, p1 string
 	must(t, pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash, role)
@@ -1055,5 +1079,129 @@ func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
 		if msg["type"] == "session_stop" && msg["session_id"] == k1 {
 			break
 		}
+	}
+}
+
+// #1804, the residual at endHeldPlay. The agent declined k1 and built p1 fresh and smaller, the
+// control plane lost k1's proof and restarted, and p1's queued `stopped{runtime_held}` arrives
+// before the one session_stop{k1} is answered. The agent's order is from node-agent/src/agent.rs:
+// queued session reports first, then the stop's answer (ack, then the qualified terminal).
+//
+// The park is then made at k1's size: that assertion is the documented residual, and a fix that
+// parks at p1's size must change it together with the comment at endHeldPlay. What must hold
+// whatever the size: one live session on the home, the home held at every step, every report
+// stored, and the row equal to what the agent built once its own compare has declined the park.
+func TestQueuedHeldStopAheadOfTheDeclineProofParksOnceAndKeepsTheHold(t *testing.T) {
+	t.Parallel()
+	for name, runningAtRestart := range map[string]bool{
+		"the stop is sent at the adopter's first report": false,
+		"the stop is sent by the register scan":          true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newWarmFixture(t, 4)
+			ctx := context.Background()
+			f.disp.setRestream(true)
+			tile := seedTile(t, f.pool, f.steam, "Celeste", "504230")
+			k1 := f.park(t)
+			built := readStream(t, f.pool, k1)
+			half := func(v int32) *int32 { h := v / 2; return &h }
+			res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{
+				AppID: tile, DeviceID: f.deviceID, Mic: true, IsAdmin: true,
+				Override: StreamOverride{Width: half(built.Width), Height: half(built.Height)},
+			})
+			if err != nil {
+				t.Fatalf("claim: %v", err)
+			}
+			p1 := res.Session.ID
+			f.disp.waitFor(t, "start")
+
+			// k1's proof reaches the control plane and is not applied.
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			k1Proof := agentws.SessionStateMsg{SessionID: k1, State: "stopped", HomeCleanupQualified: true}
+			f.coord.AgentState(canceledCtx, f.hostID, k1Proof)
+			if runningAtRestart {
+				// p1 runs before the outage; the answer to this report's stop is lost with it.
+				f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+				f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "running"})
+			}
+
+			// The control plane restarts: nothing in memory survives.
+			disp := newWarmDispatcher(true)
+			disp.setRestream(true)
+			cp := newTestCoordinator(t, NewStore(f.pool), disp, testLogger(),
+				WithHomeProvider(storage.NewLocal(f.pool, testHomeRoot)))
+			held := func(step, want string) {
+				t.Helper()
+				if got := f.holder(t); got != want {
+					t.Fatalf("%s: hold = %q, want %s", step, got, want)
+				}
+			}
+			live := func(step string) {
+				t.Helper()
+				var n int
+				must(t, f.pool.QueryRow(ctx, `SELECT count(*) FROM sessions
+					WHERE user_id = $1::uuid AND state NOT IN ('stopped','failed')`, f.userID).Scan(&n))
+				if n != 1 {
+					t.Fatalf("%s: %d live sessions on the home, want 1", step, n)
+				}
+			}
+
+			// The agent registers, then sends what it queued.
+			cp.ReconcilePendingHomesAtRegister(ctx, f.hostID, warmEpoch{disp})
+			if !runningAtRestart {
+				cp.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+				cp.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "running"})
+			}
+			if got := disp.stopsFor(k1); got != 1 {
+				t.Fatalf("session_stop{k1} sent %d times before the held stop, want 1 (the bound is one round trip)", got)
+			}
+			held("before the held stop", p1)
+			cp.AgentState(ctx, f.hostID, heldStop(p1))
+
+			if got := readRow(t, f.pool, p1); got.State != "stopped" || got.Detail != "game exited" {
+				t.Fatalf("p1 row %+v, want stopped / game exited", got)
+			}
+			k2 := f.parkedID(t)
+			if k2 == "" {
+				t.Fatal("no park on exit")
+			}
+			live("after the held stop")
+			held("after the held stop", p1)
+			if got := readStream(t, f.pool, k2); got.Width != built.Width || got.Height != built.Height || got.FPS != built.FPS {
+				t.Fatalf("park stream %+v, want k1's %dx%d@%d: the #1804 residual no longer reproduces; "+
+					"if that is a fix, update this assertion and the comment at endHeldPlay",
+					got, built.Width, built.Height, built.FPS)
+			}
+			a := disp.assignFor(t, k2)
+			if a.AdoptSessionID != p1 || a.Stream.Width != built.Width || a.Stream.Height != built.Height {
+				t.Fatalf("park assign adopts %q at %dx%d, want %s at k1's %dx%d",
+					a.AdoptSessionID, a.Stream.Width, a.Stream.Height, p1, built.Width, built.Height)
+			}
+			disp.waitFor(t, "start")
+
+			// The stop's answer, one round trip late: it changes nothing.
+			cp.AgentState(ctx, f.hostID, k1Proof)
+			held("after k1's late proof", p1)
+			if got := f.parkedID(t); got != k2 {
+				t.Fatalf("live park = %q after k1's late proof, want %s", got, k2)
+			}
+
+			// The assign asks for more than p1's runtime was built with, so the agent declines it:
+			// p1's proof first, then the fresh build's reports under k2 (agent-api.md, amendment 59).
+			cp.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "stopped", HomeCleanupQualified: true})
+			held("after p1's proof", k2)
+			cp.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: k2, State: "starting"})
+			cp.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: k2, State: "running"})
+			if got := readRow(t, f.pool, k2); got.State != "running" {
+				t.Fatalf("k2 row %+v, want running", got)
+			}
+			live("after the fresh park")
+			held("after the fresh park", k2)
+			// The row now states what the agent built: the fresh park is at the assign's size.
+			if got := readStream(t, f.pool, k2); got.Width != a.Stream.Width || got.Height != a.Stream.Height {
+				t.Fatalf("park stream %+v, want the assign's %dx%d", got, a.Stream.Width, a.Stream.Height)
+			}
+		})
 	}
 }

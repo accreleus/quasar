@@ -37,6 +37,7 @@ func legacyOverride() StreamOverride {
 // TestLaunchByProfileResolvesParams: profile_id=1080p60 with no probe resolves to
 // the profile's concrete stream values and persists profile_id on the session.
 func TestLaunchByProfileResolvesParams(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -83,6 +84,7 @@ func TestLaunchByProfileResolvesParams(t *testing.T) {
 // TestLaunchByProfileIneligibleRejected: a fresh probe whose bandwidth is below the
 // profile minimum makes that profile ineligible → 409 (ErrProfileIneligible), no row.
 func TestLaunchByProfileIneligibleRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -101,6 +103,7 @@ func TestLaunchByProfileIneligibleRejected(t *testing.T) {
 // TestLaunchByProfileAdminBypassesEligibility: an admin caller launches an
 // otherwise-ineligible profile; resolution still comes from the profile.
 func TestLaunchByProfileAdminBypassesEligibility(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -125,6 +128,7 @@ func TestLaunchByProfileAdminBypassesEligibility(t *testing.T) {
 // TestLaunchByProfileOverrideBypassesAndBeats: an explicit stream override bypasses
 // the eligibility gate (back-compat escape) and beats the profile field-by-field.
 func TestLaunchByProfileOverrideBypassesAndBeats(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -163,6 +167,7 @@ func TestLaunchByProfileOverrideBypassesAndBeats(t *testing.T) {
 
 // TestLaunchByProfileUnknownRejected: a profile_id absent from the catalog → 400.
 func TestLaunchByProfileUnknownRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -177,6 +182,7 @@ func TestLaunchByProfileUnknownRejected(t *testing.T) {
 // debug) cannot be launched on the user path → ErrProfileIneligible. With an admin
 // bypass it launches.
 func TestLaunchByProfileDebugNotUserSelectable(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -194,6 +200,7 @@ func TestLaunchByProfileDebugNotUserSelectable(t *testing.T) {
 // TestLaunchByProfileAssignsABRFloor (AS10-04): a profile-launched session's
 // session_assign carries the profile's ABR floor in the stream block.
 func TestLaunchByProfileAssignsABRFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	disp := newFakeDispatcher(true)
@@ -222,6 +229,7 @@ func TestLaunchByProfileAssignsABRFloor(t *testing.T) {
 // UI-P4: the ABR floor now comes from the RESOLVED RUNG, and a legacy launch
 // resolves none — so the floor stays 0 exactly as before.
 func TestLaunchLegacyPathOmitsABRFloor(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	disp := newFakeDispatcher(true)
@@ -246,6 +254,7 @@ func TestLaunchLegacyPathOmitsABRFloor(t *testing.T) {
 // profile ids NULL on the session — the launch resolved neither a chain nor a
 // rung, so there is nothing to record for either question.
 func TestLaunchLegacyPathNilProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	coord := newTestCoordinator(t, NewStore(pool), newFakeDispatcher(true), testLogger())
@@ -266,6 +275,7 @@ func TestLaunchLegacyPathNilProfile(t *testing.T) {
 // Migration 0036 asserts zero such apps and narrows the DB CHECK; this is the
 // backstop proving the constraint is actually in place.
 func TestProfilePolicyCustomIsRejected(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	_, appID, _ := seed1080pApp(t, pool)
 	_, err := pool.Exec(context.Background(),

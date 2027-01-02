@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react";
 import * as authApi from "../../../api/auth";
 import { useAuth } from "../../../auth/context";
-import { deviceLabel } from "../../../pages/app/account/DeviceCard";
+import { deviceLabel } from "../../../pages/app/account/device";
 import { deviceSettings, type SettingEntry } from "./settingsIndex";
 
 export function useDeviceSettings(wanted: boolean): SettingEntry[] {

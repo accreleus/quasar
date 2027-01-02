@@ -4,32 +4,16 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"os"
 	"testing"
-	"time"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL unset")
-	}
-	if err := migrate.Run(migrations.FS, url); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 // Re-run 0088 in a rollback-only transaction against the previous shape.

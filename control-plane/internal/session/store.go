@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,12 +16,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/telemetry"
+	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
 // Lifecycle sentinels. Status codes and remedies are control-api.md §Errors;
 // the notes here are only what the mapping cannot show.
 var (
 	ErrNotFound = errors.New("not found")
+	// The key already names one of the user's sessions, made by a different request.
+	ErrIdempotencyKeyReused = errors.New("idempotency key reused for a different launch")
 	// No online GPU whose TOTALS could ever serve the launch: "nothing could",
 	// not "everything is busy". 503 no_host_available.
 	ErrNoHostAvailable = errors.New("no host available")
@@ -316,6 +320,8 @@ type Session struct {
 	// SharedHomeAppID is the Steam parent whose home this session also mounts
 	// (migration 0110), nil otherwise.
 	SharedHomeAppID *string
+	// IdempotencyKey is the launch request's Idempotency-Key (migration 0126), nil for none.
+	IdempotencyKey *string
 	// Transport is webrtc | webtransport (migration 0111): what the stream plan chose at
 	// launch. TransportReason says why a wanted WebTransport was not chosen;
 	// TransportFallbackReason is the client's last reported fallback. semantics: control-api.md §Transport
@@ -789,15 +795,25 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	// An adopting row's report can update one claim twice (the hold move, then the
+	// materialization), and the second update re-checks the claim's host, user and app keys. So
+	// an adopter takes its host row before its own row (lock order: crud deleteHost); a user or
+	// app delete locks this session before it takes the users or apps row.
+	if reportHostID != "" {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = (SELECT host_id FROM sessions
+			WHERE id = $1::uuid AND adopt_session_id IS NOT NULL) FOR KEY SHARE`, id); err != nil {
+			return Session{}, "", fmt.Errorf("lock adopting session host: %w", err)
+		}
+	}
 	var cur State
 	var curDetail *string
 	var assignedHost *string
 	var sessionUser, sessionApp string
-	var boundHome, boundDigest, adopts *string
+	var boundHome, boundDigest, adopts, curEndReason *string
 	err = tx.QueryRow(ctx, `SELECT state,state_detail,host_id::text,user_id::text,app_id::text,
-		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text
+		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,end_reason
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
-		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts)
+		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &curEndReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, "", ErrNotFound
 	}
@@ -823,7 +839,8 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	// `stopping` row is a clean stop. Record `stopped`, keep non-SCTP evidence in
 	// state_detail, discard the expected SCTP teardown signature, and clear errMsg
 	// so the session is not user-visibly a failure.
-	if eff := CoerceReport(cur, to); eff != to {
+	keep := reportHostID != "" && keepsNeverConnectedFailure(curEndReason, failureCode)
+	if eff := CoerceReport(cur, to); eff != to && !keep {
 		if errMsg != nil && *errMsg != "" && detail == nil && !isExpectedSCTPTeardown(*errMsg) {
 			detail = errMsg
 		}
@@ -1050,20 +1067,27 @@ func (s *Store) commitSwap(ctx context.Context, id, newAppID, newSharedAppID, de
 // StateDetail: decoding more would let one unreadable row block the reap of the
 // whole host. `where` is a literal of this file and may use $4 onward.
 // endReason is recorded only on a row it fails; a stopping row keeps its own, else other.
+//
+// A `stopping` row it ends is held (teardown_held): its host was already tearing
+// it down and may still be. That host's next session list, or its own end
+// report, releases it (#1880).
 func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, where string, args ...any) ([]Session, error) {
 	if !isValidUUID(hostID) {
 		return nil, nil // no such host's sessions to reap
 	}
+	// Locked in id order (lock order: crud deleteHost).
 	rows, err := s.pool.Query(ctx, `
+		WITH t AS (SELECT id FROM sessions WHERE host_id = $1::uuid AND `+where+` ORDER BY id FOR UPDATE)
 		UPDATE sessions SET
 		    state         = CASE WHEN state = 'stopping' THEN 'stopped' ELSE 'failed' END,
 		    state_detail  = CASE WHEN state = 'stopping' THEN state_detail ELSE 'host_lost' END,
 		    error_message = CASE WHEN state = 'stopping' THEN error_message ELSE $2 END,
 		    ended_at      = now(),
 		    launch_progress = NULL,
-		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
-		WHERE host_id = $1::uuid AND `+where+`
-		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
+		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END,
+		    teardown_held = (sessions.state = 'stopping')
+		FROM t WHERE sessions.id = t.id
+		RETURNING sessions.id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("reap sessions: %w", err)
@@ -1294,19 +1318,26 @@ func (s *Store) NonTerminalSessionIDsOnHost(ctx context.Context, hostID string) 
 //     counts, through either home: the agent proves the outgoing container's
 //     exit before the target starts (control-api.md §Storage, amendment 62).
 //
+//  4. A session that ended before its host said so still holds the home while
+//     that host lists it (sessions.teardown_held): its container may still be
+//     mounted.
+//
 // It returns the conflicting SESSION ID, not a count (§2.1's 409 body carries
 // it), with its kind and whether it is stopping (homeInUse). $3 (excludeID) is
 // "" at the launch call site, so the exclusion must stay a short-circuited text
 // comparison: an unconditional `::uuid` cast would error on the empty string
 // instead of being the always-true no-op that path needs.
 const liveHomeSessionSQL = `
-	SELECT s.id::text, s.kind, s.state = 'stopping', COALESCE(a.parent_app_id, a.id) <> $2::uuid
+	SELECT s.id::text, s.kind, s.state = 'stopping', COALESCE(a.parent_app_id, a.id) <> $2::uuid,
+	       s.teardown_held,
+	       COALESCE((SELECT h.status IN ('online','draining') FROM hosts h WHERE h.id = s.host_id), false)
 	FROM sessions s
 	JOIN apps a ON a.id = s.app_id
 	WHERE s.user_id = $1::uuid
 	  AND (COALESCE(a.parent_app_id, a.id) = $2::uuid OR s.shared_home_app_id = $2::uuid)
 	  AND ($3 = '' OR s.id != $3::uuid)
-	  AND s.state IN ('pending','assigned','starting','running','stopping')
+	  AND (s.state IN ('pending','assigned','starting','running','stopping') OR s.teardown_held)
+	ORDER BY s.teardown_held
 	LIMIT 1`
 
 // HasLiveUserAppSession is the swap-path single-writer guard (P5-04): the
@@ -1345,18 +1376,59 @@ func (s *Store) HasLiveUserAppSession(ctx context.Context, userID, homeAppID, ex
 // parked holder is never named (control-api.md §Warm Steam, "Claim").
 func homeInUse(ctx context.Context, q rowQuerier, userID, homeAppID, excludeID string) (*HomeInUseError, error) {
 	var id, kind string
-	var stopping, shares bool
-	err := q.QueryRow(ctx, liveHomeSessionSQL, userID, homeAppID, excludeID).Scan(&id, &kind, &stopping, &shares)
+	var stopping, shares, held, connected bool
+	err := q.QueryRow(ctx, liveHomeSessionSQL, userID, homeAppID, excludeID).Scan(&id, &kind, &stopping, &shares, &held, &connected)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	if held {
+		slog.WarnContext(ctx, "home refused: its last session ended, and the host has not finished ending it",
+			"session_id", id, "user_id", userID, "home_app_id", homeAppID, "host_connected", connected)
+		// Ended, so nothing to go to. A connected host frees it with its next
+		// heartbeat or end report: waited out as a settling hold is.
+		if connected {
+			return nil, &homeHoldSettlingError{holder: id, teardown: true}
+		}
+		return nil, ErrHomeConflict
+	}
 	if kind == KindParked {
 		return &HomeInUseError{Stopping: stopping, parkedID: id}, nil
 	}
 	return &HomeInUseError{SessionID: id, Stopping: stopping, holderShares: shares}, nil
+}
+
+// IdempotentReplayError names the session an earlier launch with the same key made.
+type IdempotentReplayError struct{ SessionID string }
+
+func (e *IdempotentReplayError) Error() string {
+	return "launch already made session " + e.SessionID
+}
+
+// idempotentReplay answers a launch whose key this user has already used:
+// *IdempotentReplayError for the same request, ErrIdempotencyKeyReused for a
+// different one, nil for a free key. semantics: control-api.md §Launch idempotency key
+func idempotentReplay(ctx context.Context, q rowQuerier, userID, key string, requestHash []byte) error {
+	if key == "" {
+		return nil
+	}
+	var id string
+	var stored []byte
+	err := q.QueryRow(ctx, `
+		SELECT id::text, idempotency_request_hash FROM sessions
+		WHERE user_id = $1::uuid AND idempotency_key = $2`, userID, key).Scan(&id, &stored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("idempotency key lookup: %w", err)
+	}
+	if !bytes.Equal(stored, requestHash) {
+		return ErrIdempotencyKeyReused
+	}
+	return &IdempotentReplayError{SessionID: id}
 }
 
 // rowQuerier is the QueryRow half of a pool or a transaction.
@@ -1549,29 +1621,102 @@ func parseDeviceProbe(rawCaps []byte) *DeviceProbe {
 	return p
 }
 
-// HostCodecs is the wire codec set the host's encoder path can produce
-// (hosts.codecs, §3.1.2). A missing row, empty column or parse failure degrades
-// to ["h264"], so the resolver never over-clamps a launch to nothing.
-func (s *Store) HostCodecs(ctx context.Context, hostID string) ([]string, error) {
-	if !isValidUUID(hostID) {
-		return []string{wireCodecH264}, nil
+// HostStreamCaps is the single-query projection of the host and placed-GPU
+// capability columns read on every session launch (gatherStreamInputs). It
+// replaces six sequential point reads against hosts and gpus while preserving
+// each individual method's floor and degradation semantics.
+type HostStreamCaps struct {
+	HostCodecs        []string
+	GPUCodecs         []string
+	HostEncoder       hostEncoderCaps
+	GPUDriverIdentity string
+	WTHost            wtendpoint.Host
+	HostFound         bool
+}
+
+// HostStreamCapabilities reads a host's codec set, hardware encoder flag,
+// codec throughput hints, WebTransport endpoint columns, and (when gpuIndex is
+// non-nil) the placed GPU's codec set and driver identity in one query.
+// Missing rows and malformed columns fail safe asymmetrically: unknown codecs
+// floor at ["h264"] (dispatching an unencodable codec is a dead session), while
+// unknown encoder caps, pixel rates, and driver identity leave their clamps
+// open (clamping on missing data would break hosts that have not reported yet).
+func (s *Store) HostStreamCapabilities(ctx context.Context, hostID string, gpuIndex *int32) (HostStreamCaps, error) {
+	fallback := HostStreamCaps{
+		HostCodecs: []string{wireCodecH264},
+		GPUCodecs:  []string{wireCodecH264},
 	}
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `SELECT codecs FROM hosts WHERE id = $1::uuid`, hostID).Scan(&raw)
+	if !isValidUUID(hostID) {
+		return fallback, nil
+	}
+	var gpuArg any
+	if gpuIndex != nil {
+		gpuArg = *gpuIndex
+	}
+	var (
+		hostCodecsRaw                       []byte
+		enc                                 *string
+		pixelRatesRaw                       []byte
+		online                              bool
+		transports, addresses, certificates []byte
+		wtPort                              *int
+		publicURL                           *string
+		publicCert                          string
+		gpuCodecsRaw                        []byte
+		driverIdentity                      *string
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT h.codecs,
+		       h.effective_settings ->> 'encoder',
+		       h.codec_pixel_rates,
+		       (h.status = 'online' AND h.agent_disconnected_at IS NULL),
+		       h.transports, h.wt_port, h.wt_addresses, h.wt_certificates,
+		       h.wt_public_url, h.wt_public_certificate,
+		       CASE WHEN g.host_id IS NOT NULL THEN `+gpuCodecSetSQL("g", "h", true)+` END,
+		       g.driver_identity
+		FROM hosts h
+		LEFT JOIN gpus g ON g.host_id = h.id AND g.index = $2
+		WHERE h.id = $1::uuid
+	`, hostID, gpuArg).Scan(
+		&hostCodecsRaw, &enc, &pixelRatesRaw,
+		&online, &transports, &wtPort, &addresses, &certificates, &publicURL, &publicCert,
+		&gpuCodecsRaw, &driverIdentity,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return []string{wireCodecH264}, nil
+		return fallback, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("query host codecs: %w", err)
+		return HostStreamCaps{}, fmt.Errorf("query host stream capabilities: %w", err)
 	}
-	if len(raw) == 0 {
-		return []string{wireCodecH264}, nil // NULL column ⇒ h264-only default
+
+	out := HostStreamCaps{
+		HostCodecs: []string{wireCodecH264},
+		GPUCodecs:  []string{wireCodecH264},
+		WTHost:     wtendpoint.DecodeHost(online, transports, wtPort, addresses, certificates, publicURL, publicCert),
+		HostFound:  true,
 	}
-	var codecs []string
-	if err := json.Unmarshal(raw, &codecs); err != nil || len(codecs) == 0 {
-		return []string{wireCodecH264}, nil
+	if len(hostCodecsRaw) > 0 {
+		var hc []string
+		if json.Unmarshal(hostCodecsRaw, &hc) == nil && len(hc) > 0 {
+			out.HostCodecs = hc
+		}
 	}
-	return codecs, nil
+	if len(gpuCodecsRaw) > 0 {
+		var gc []string
+		if json.Unmarshal(gpuCodecsRaw, &gc) == nil {
+			out.GPUCodecs = gc
+		}
+	}
+	if enc != nil && *enc != "" {
+		out.HostEncoder.Known = true
+		out.HostEncoder.HardwareEncoder = *enc != "openh264"
+		out.HostEncoder.Name = *enc
+	}
+	out.HostEncoder.PixelRates = parseCodecPixelRates(pixelRatesRaw)
+	if driverIdentity != nil {
+		out.GPUDriverIdentity = *driverIdentity
+	}
+	return out, nil
 }
 
 // GPUCodecs is the wire codec set gpuCodecSetSQL resolves for one GPU (#296
@@ -1599,31 +1744,6 @@ func (s *Store) GPUCodecs(ctx context.Context, hostID string, gpuIndex int32) ([
 		return []string{wireCodecH264}, nil
 	}
 	return codecs, nil
-}
-
-// HostCodecPixelRates is per-codec sustained encode throughput in Mpix/s, keyed
-// by wire codec (#506, hosts.codec_pixel_rates from agent-api.md
-// `capacity.codec_throughput`).
-//
-// Every degradation path returns nil, meaning unknown, gating nothing — the
-// opposite posture from HostCodecs, where an unreadable codec SET must degrade
-// to the h264 floor because dispatching an unencodable codec is a dead session,
-// while an unreadable throughput hint can only cost a tier. It parses per codec
-// rather than expecting a flat number, because the agent sends
-// `{"h265": {"max_pixel_rate_mpix_s": 395}}` and the store keeps that verbatim.
-func (s *Store) HostCodecPixelRates(ctx context.Context, hostID string) (map[string]float64, error) {
-	if !isValidUUID(hostID) {
-		return nil, nil
-	}
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `SELECT codec_pixel_rates FROM hosts WHERE id = $1::uuid`, hostID).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("query host codec pixel rates: %w", err)
-	}
-	return parseCodecPixelRates(raw), nil
 }
 
 // parseCodecPixelRates projects `capacity.codec_throughput` down to the one
@@ -1654,36 +1774,6 @@ func parseCodecPixelRates(raw []byte) map[string]float64 {
 		return nil
 	}
 	return out
-}
-
-// HostHardwareEncoder is clamp 5's input: whether the placed host has a hardware
-// encoder, and whether that is known. There is no dedicated column — the signal
-// is the agent-reported `encoder` in hosts.effective_settings, openh264
-// (software) or va | nvenc | vulkan (hardware).
-//
-// known=false until the agent reports effective settings, and the caller then
-// SKIPS clamp 5 (unknown allows). Rejecting on unknown would break every
-// hardware-required launch against a host that has simply not reported yet.
-// The name is returned as well as the hardware verdict: certification rows are
-// keyed on the encoder, and a measurement taken under one does not describe
-// another (#144). Empty means the host has not reported one.
-func (s *Store) HostHardwareEncoder(ctx context.Context, hostID string) (known bool, hardware bool, encoder string, err error) {
-	if !isValidUUID(hostID) {
-		return false, false, "", nil
-	}
-	var enc *string
-	qErr := s.pool.QueryRow(ctx,
-		`SELECT effective_settings ->> 'encoder' FROM hosts WHERE id = $1::uuid`, hostID).Scan(&enc)
-	if errors.Is(qErr, pgx.ErrNoRows) {
-		return false, false, "", nil
-	}
-	if qErr != nil {
-		return false, false, "", fmt.Errorf("query host encoder: %w", qErr)
-	}
-	if enc == nil || *enc == "" {
-		return false, false, "", nil
-	}
-	return true, *enc != "openh264", *enc, nil
 }
 
 // UpdateSessionCodec persists the resolved codec after placement, when
@@ -1776,7 +1866,8 @@ const sessionCols = `id::text, user_id::text, app_id::text, host_id::text, gpu_i
 	transport, transport_reason, transport_fallback_reason,
 	pyrowave, pyrowave_slot,
 	end_reason, agent_lifecycle, generation, swap_id::text, last_swap,
-	revision, reveal_deadline_at, reveal_reason`
+	revision, reveal_deadline_at, reveal_reason,
+	idempotency_key`
 
 // selectSessionSQL is the column list + FROM shared by all session reads.
 const selectSessionSQL = `SELECT ` + sessionCols + ` FROM sessions`
@@ -1841,6 +1932,7 @@ func scanSessionRow(r row, extra ...any) (Session, error) {
 		&pyrowave, &s.PyroWaveSlot,
 		&s.EndReason, &s.AgentLifecycle, &s.Generation, &s.SwapID, &s.LastSwap,
 		&s.Revision, &s.RevealDeadlineAt, &s.RevealReason,
+		&s.IdempotencyKey,
 	}
 	if err := r.Scan(append(dest, extra...)...); err != nil {
 		return Session{}, err

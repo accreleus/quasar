@@ -10,8 +10,7 @@
 //   - the first grid's first row: the roving-focus model steps up and down by
 //     "tiles in the first rendered row" (rovingFocus.ts),
 //   - 2 rows either side of the focused tile, in whichever grid it is, so an
-//     arrow key lands on the same tile as with every tile rendered,
-//   - the open band's tile and the tile it hangs after (useDetailBand).
+//     arrow key lands on the same tile as with every tile rendered.
 // Known loss: the browser's find-in-page only sees rendered tiles.
 
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -44,18 +43,16 @@ let lastMetrics: Metrics | null = null;
 // rows an arrow lands on next exist before the next key press.
 const grids = new Set<() => void>();
 
-/** Rows [start, end) covering the viewport ± `screens` screens; `slack` widens
- *  the top for an open band above the viewport, which pushes later rows down. */
+/** Rows [start, end) covering the viewport ± `screens` screens. */
 export function rowsAround(
   m: Metrics,
   gridTop: number,
   rows: number,
   screens: number,
-  slack: number,
   viewportH: number,
 ): [number, number] {
   const y = -gridTop;
-  const start = Math.floor((y - screens * viewportH) / m.pitch) - slack;
+  const start = Math.floor((y - screens * viewportH) / m.pitch);
   const end = Math.ceil((y + viewportH + screens * viewportH) / m.pitch);
   return [Math.max(0, Math.min(rows, start)), Math.max(0, Math.min(rows, end))];
 }
@@ -63,11 +60,9 @@ export function rowsAround(
 export function WindowedGrid({
   list,
   tile,
-  pinIds,
 }: {
   list: readonly App[];
   tile: (app: App) => ReactNode;
-  pinIds: readonly (string | null)[];
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const measured = useRef<Metrics | null>(null);
@@ -110,15 +105,13 @@ export function WindowedGrid({
     const vh = window.innerHeight;
     const rows = Math.ceil(list.length / m.cols);
     const top = g.getBoundingClientRect().top;
-    const band = g.querySelector<HTMLElement>(":scope > .detail");
-    const slack = band ? Math.ceil(band.offsetHeight / m.pitch) + 1 : 0;
     let fStart = 0;
     let fEnd = 0;
     const a = document.activeElement;
     if (a?.classList.contains("lib-tile-surface")) {
       const fr = a.getBoundingClientRect();
       const clamp = (r: number) => Math.max(0, Math.min(rows, r));
-      fStart = clamp(Math.floor((fr.top - top - 2 * m.pitch) / m.pitch) - slack);
+      fStart = clamp(Math.floor((fr.top - top - 2 * m.pitch) / m.pitch));
       fEnd = clamp(Math.ceil((fr.bottom - top + 2 * m.pitch) / m.pitch));
     }
     const firstGrid = g.closest(".home-lib")?.querySelector(".lib-grid") === g;
@@ -126,9 +119,9 @@ export function WindowedGrid({
     apply((prev) => {
       // Hysteresis: keep the rendered rows while they still cover ±1 screen and
       // lie within ±3, then re-cut at ±2, so a scroll re-renders about once a screen.
-      const [ns, ne] = rowsAround(m, top, rows, 1, slack, vh);
+      const [ns, ne] = rowsAround(m, top, rows, 1, vh);
       const covers = !!prev && prev.cols === m.cols && prev.pitch === m.pitch && prev.start <= ns && prev.end >= ne;
-      const [os, oe] = rowsAround(m, top, rows, 3, slack, vh);
+      const [os, oe] = rowsAround(m, top, rows, 3, vh);
       if (
         covers &&
         prev.start >= os &&
@@ -138,7 +131,7 @@ export function WindowedGrid({
         prev.firstGrid === firstGrid
       )
         return prev;
-      const [start, end] = rowsAround(m, top, rows, 2, slack, vh);
+      const [start, end] = rowsAround(m, top, rows, 2, vh);
       return { ...m, start, end, fStart, fEnd, firstGrid };
     });
   }, [list]);
@@ -176,10 +169,6 @@ export function WindowedGrid({
   for (let r = win.start; r < Math.min(win.end, rows); r++) keep.add(r);
   for (let r = win.fStart; r < Math.min(win.fEnd, rows); r++) keep.add(r);
   if (win.firstGrid) keep.add(0);
-  for (const id of pinIds) {
-    const i = id ? list.findIndex((a) => a.id === id) : -1;
-    if (i >= 0) keep.add(Math.floor(i / cols));
-  }
   const out: ReactNode[] = [];
   const spacer = (from: number, to: number) => (
     <div key={`gap-${from}`} className="lib-gap" aria-hidden style={{ height: (to - from) * pitch - gap }} />

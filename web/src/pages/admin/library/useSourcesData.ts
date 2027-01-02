@@ -58,7 +58,7 @@ export function useSourcesData(artworkSecretName: string): UseSourcesDataResult 
     {
       label: "apps",
       initialData: [],
-      fetch: (ctx) => adminApi.listAllAdminApps(ctx.token),
+      fetch: (ctx) => adminApi.listAllAdminApps(ctx.token, ctx.signal),
     },
     [],
   );

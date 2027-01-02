@@ -40,6 +40,7 @@ func managedLaunchParams(s seedIDs, appID string) CreateParams {
 // TestSingleWriterDenySecondLaunch: second launch of same (user, managed app) is refused
 // with ErrHomeInUse; no extra row persisted.
 func TestSingleWriterDenySecondLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 10)
@@ -67,6 +68,7 @@ func TestSingleWriterDenySecondLaunch(t *testing.T) {
 // TestSingleWriterAllowDifferentApps: same user with two different managed apps can hold
 // both concurrently (separate homes, separate writer slots).
 func TestSingleWriterAllowDifferentApps(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 10)
@@ -87,6 +89,7 @@ func TestSingleWriterAllowDifferentApps(t *testing.T) {
 // TestSingleWriterAllowDifferentUsers: two users launching the same managed app do not
 // block each other — the guard is per-(user, app), not per-app.
 func TestSingleWriterAllowDifferentUsers(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -113,6 +116,7 @@ func TestSingleWriterAllowDifferentUsers(t *testing.T) {
 // TestSingleWriterAllowNonManaged: non-managed app can be launched twice by the same user
 // (existing behavior preserved — guard only fires for managed_home=true apps).
 func TestSingleWriterAllowNonManaged(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 10)
@@ -133,6 +137,7 @@ func TestSingleWriterAllowNonManaged(t *testing.T) {
 // (user, managed app) — exactly one wins, one gets ErrHomeInUse.
 // Follows the TestUpdateUserLastAdminRace pattern.
 func TestSingleWriterConcurrentLaunch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 10)
@@ -181,6 +186,7 @@ func TestSingleWriterConcurrentLaunch(t *testing.T) {
 // TestSingleWriterSameAppSwapAllowed: swapping a session to the same managed app it is
 // currently running must succeed (the single running session does not count against itself).
 func TestSingleWriterSameAppSwapAllowed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -209,6 +215,7 @@ func TestSingleWriterSameAppSwapAllowed(t *testing.T) {
 // TestSingleWriterDenySwapToOccupied: if a user already has a live session of managed app B,
 // swapping another session to app B is refused with ErrHomeInUse.
 func TestSingleWriterDenySwapToOccupied(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 10)

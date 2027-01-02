@@ -26,6 +26,7 @@ import (
 // --- unit tests (pure, no DB, always run) --------------------------------------
 
 func TestBuildProbeEnvelope_nil(t *testing.T) {
+	t.Parallel()
 	env := buildProbeEnvelope(nil)
 	if env.SafeCeilingKbps != 0 || env.Playout0BumpMs != 0 {
 		t.Errorf("nil probe: expected zero envelope, got %+v", env)
@@ -33,6 +34,7 @@ func TestBuildProbeEnvelope_nil(t *testing.T) {
 }
 
 func TestBuildProbeEnvelope_unmeasured(t *testing.T) {
+	t.Parallel()
 	env := buildProbeEnvelope(&DeviceProbe{}) // all-zero fields = unmeasured
 	if env.SafeCeilingKbps != 0 || env.Playout0BumpMs != 0 {
 		t.Errorf("unmeasured probe: expected zero envelope, got %+v", env)
@@ -40,6 +42,7 @@ func TestBuildProbeEnvelope_unmeasured(t *testing.T) {
 }
 
 func TestBuildProbeEnvelope_LAN(t *testing.T) {
+	t.Parallel()
 	// rtt=5 ms (≤ rttLANMs=15) → no playout0 bump. bw=20000 → ceiling=14000.
 	env := buildProbeEnvelope(&DeviceProbe{BandwidthKbps: 20000, RTTMs: 5})
 	if env.SafeCeilingKbps != 14000 {
@@ -51,6 +54,7 @@ func TestBuildProbeEnvelope_LAN(t *testing.T) {
 }
 
 func TestBuildProbeEnvelope_metroWAN(t *testing.T) {
+	t.Parallel()
 	// rtt=30 ms (> rttLANMs, ≤ rttMetroMs) → metro bump.
 	env := buildProbeEnvelope(&DeviceProbe{BandwidthKbps: 20000, RTTMs: 30})
 	if env.SafeCeilingKbps != 14000 {
@@ -62,6 +66,7 @@ func TestBuildProbeEnvelope_metroWAN(t *testing.T) {
 }
 
 func TestBuildProbeEnvelope_hostileWAN(t *testing.T) {
+	t.Parallel()
 	// rtt=100 ms (> rttMetroMs) → hostile-WAN bump.
 	env := buildProbeEnvelope(&DeviceProbe{BandwidthKbps: 20000, RTTMs: 100})
 	if env.SafeCeilingKbps != 14000 {
@@ -73,6 +78,7 @@ func TestBuildProbeEnvelope_hostileWAN(t *testing.T) {
 }
 
 func TestApplyEnvelopeToBitrate_clamped(t *testing.T) {
+	t.Parallel()
 	env := ProbeEnvelope{SafeCeilingKbps: 8000}
 	if got := applyEnvelopeToBitrate(12000, env); got != 8000 {
 		t.Errorf("got %d, want 8000 (clamped to safe ceiling)", got)
@@ -80,6 +86,7 @@ func TestApplyEnvelopeToBitrate_clamped(t *testing.T) {
 }
 
 func TestApplyEnvelopeToBitrate_passthrough(t *testing.T) {
+	t.Parallel()
 	// Resolved bitrate already below ceiling: no clamp.
 	env := ProbeEnvelope{SafeCeilingKbps: 15000}
 	if got := applyEnvelopeToBitrate(12000, env); got != 12000 {
@@ -88,6 +95,7 @@ func TestApplyEnvelopeToBitrate_passthrough(t *testing.T) {
 }
 
 func TestApplyEnvelopeToBitrate_noCeiling(t *testing.T) {
+	t.Parallel()
 	// Zero safe_ceiling → no constraint.
 	env := ProbeEnvelope{}
 	if got := applyEnvelopeToBitrate(12000, env); got != 12000 {
@@ -96,6 +104,7 @@ func TestApplyEnvelopeToBitrate_noCeiling(t *testing.T) {
 }
 
 func TestApplyEnvelopeToPlayout0(t *testing.T) {
+	t.Parallel()
 	env := ProbeEnvelope{Playout0BumpMs: 25}
 	if got := applyEnvelopeToPlayout0(50, env); got != 75 {
 		t.Errorf("got %d, want 75 (50 + 25 metro bump)", got)
@@ -120,6 +129,7 @@ func upsertProbeUnmeasuredBoth(t *testing.T, pool *pgxpool.Pool, userID string, 
 // 720p60 nominal = 8000 kbps > 7000 → clamped to 7000.
 // 10000 kbps passes 720p60 eligibility (MinOfferBandwidthKbps=9600).
 func TestEnvelopeLowDownlink(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -151,6 +161,7 @@ func TestEnvelopeLowDownlink(t *testing.T) {
 // bw=50000 kbps → safe_ceiling=35000 kbps. 1080p60 nominal=12000 < 35000 → no clamp.
 // LAN rtt=5 ms → no playout0 bump.
 func TestEnvelopeHighDownlinkLAN(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -178,6 +189,7 @@ func TestEnvelopeHighDownlinkLAN(t *testing.T) {
 // bw=15000 → ceiling=10500 (15000*0.70) < 1080p60 nominal 12000 → clamp.
 // rtt=30 ms (> 15, ≤ 50) → metro bump +25 ms.
 func TestEnvelopeMetroWANBump(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -205,6 +217,7 @@ func TestEnvelopeMetroWANBump(t *testing.T) {
 // bw=50000 → ceiling=35000 > 12000 → no bitrate clamp.
 // rtt=80 ms (> rttMetroMs) → hostile bump +50 ms.
 func TestEnvelopeHostileWANBump(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -231,6 +244,7 @@ func TestEnvelopeHostileWANBump(t *testing.T) {
 // TestEnvelopeMissingProbe (scenario c, missing): no user_devices row → nil probe
 // → envelope is a no-op → session gets profile nominal values.
 func TestEnvelopeMissingProbe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -256,6 +270,7 @@ func TestEnvelopeMissingProbe(t *testing.T) {
 // TestEnvelopeUnmeasuredProbe (scenario c, unmeasured): probe exists but
 // bandwidth=0 (sanitized <100 kbps, #146) and rtt=0 → envelope is a no-op.
 func TestEnvelopeUnmeasuredProbe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -282,6 +297,7 @@ func TestEnvelopeUnmeasuredProbe(t *testing.T) {
 // TestEnvelopeStaleProbe (scenario c, stale): probe older than probeMaxAgeDays →
 // the probe resolves to nil → envelope never built → session gets profile defaults.
 func TestEnvelopeStaleProbe(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -310,6 +326,7 @@ func TestEnvelopeStaleProbe(t *testing.T) {
 // TestEnvelopeAdminBypassesEnvelope (scenario d): IsAdmin=true → envelope skipped
 // entirely, even with a limiting probe.
 func TestEnvelopeAdminBypassesEnvelope(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -340,6 +357,7 @@ func TestEnvelopeAdminBypassesEnvelope(t *testing.T) {
 // TestEnvelopeExplicitOverrideBypassesEnvelope (scenario d): an explicit stream
 // override → envelope skipped entirely.
 func TestEnvelopeExplicitOverrideBypassesEnvelope(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)

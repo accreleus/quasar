@@ -15,8 +15,10 @@ package profile
 // The counterweight, without which the inversion would silently recommend a "4K"
 // profile that always streams 1080p: a launch profile whose TOP rung is
 // ineligible while a lower one is not is classified `risky`, NOT `eligible`.
-// recommend() only ever picks a fully eligible entry, so a launch profile that
-// is *going* to fall through can never become the recommendation.
+// With a fresh probe recommendLaunch picks a fully eligible entry when there is
+// one, so a launch profile that is *going* to fall through is not recommended
+// over it. With no fresh probe, or nothing eligible, it names a fallback
+// whatever its verdict, with low confidence.
 
 // LaunchProfile is an ordered chain of stream-profile rungs, best first. Rungs
 // is in `position` order (position 1 = tried first) and is never empty for a
@@ -154,10 +156,11 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 	// active failure the walk can only end on a failed rung as its floor. The
 	// chain is refused on that history instead; its other rungs keep their own
 	// verdicts (an unmeasured codec stays unknown → allow per rung).
+	perfFailed := Reason{ReasonHistoricalClientPerfFailed,
+		"this client previously failed performance certification at this profile"}
 	if in.HistoricalFailures[lp.ID] || (in.Probe == nil && everyH264RungFailed(lp.Rungs, in.HistoricalRungFailures)) {
 		out.Eligibility = EligibilityIneligible
-		out.Reasons = []Reason{{ReasonHistoricalClientPerfFailed,
-			"this client previously failed performance certification at this profile"}}
+		out.Reasons = []Reason{perfFailed}
 		return out
 	}
 
@@ -190,6 +193,11 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 			out.Eligibility = EligibilityIneligible
 		}
 		out.Reasons = top.Reasons
+	}
+	if in.HistoricalRetryDue[lp.ID] && out.Eligibility != EligibilityIneligible {
+		out.Eligibility = EligibilityRisky
+		// First, because the launch panel's row shows only the first reason.
+		out.Reasons = append([]Reason{perfFailed}, out.Reasons...)
 	}
 	if out.Reasons == nil {
 		out.Reasons = []Reason{}

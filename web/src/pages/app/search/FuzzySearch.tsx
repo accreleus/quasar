@@ -1,7 +1,6 @@
 // The topbar search field with a results popover (APG combobox + listbox).
 //
-// Same box, same place, same `.search` class as the classic field (so `/` still
-// focuses it). Typing still filters the grid below; the popover adds the six
+// `/` focuses it by its `.search` class (useHomeKeys). Typing filters the grid below; the popover adds the six
 // best hits with icon, genre and last played, and Enter opens the top one's
 // page. Focus on an empty box offers Recently played and Favourites.
 

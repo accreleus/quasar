@@ -12,6 +12,7 @@ import type { App, ProfilesResponse, Session } from "../../../api/types";
 import { AuthContext } from "../../../auth/context";
 import { ensureDeviceProbeForLaunch } from "../../../auth/deviceProbe";
 import { useToast } from "../../../components/Toast";
+import { randomUuidV4 } from "../../../webrtc/capability";
 import { playoutOverride } from "../../../webrtc/playoutOverride";
 import { pyrowavePreference, rememberUrlSwitches, transportPreference } from "../../../webtransport/transportSwitch";
 import {
@@ -62,6 +63,10 @@ function abortableSleep(
   });
 }
 
+/** Repeats of one launch whose POST got no answer, and the pause before each. */
+const MAX_LOST_ANSWER_REPEATS = 3;
+const LOST_ANSWER_REPEAT_DELAY_MS = 1000;
+
 /** Which bounce a waiting launch is retrying: "slot" (capacity_exhausted),
  *  "host" (no_host_available) or "closing" (home_in_use while the player's own
  *  previous session is still `stopping`, #754). */
@@ -72,14 +77,13 @@ export interface UseLaunchOptions {
   apps: readonly App[];
   /** The caller's live session, if any — resume beats launch (see quickLaunch). */
   liveSession: Session | null;
-  /** Whether this browser can decode h264 at all. Without it one-click opens the
-   *  band instead: the server's recommendation assumes H.264 always decodes. */
+  /** Whether this browser can decode h264 at all. Without it one-click opens
+   *  the game's options instead: the server's recommendation assumes H.264 always decodes. */
   canDecodeH264: boolean;
-  /** Evaluates launch profiles for `app`; the detail band owns the state, so
-   *  the result lands there as well as here. */
+  /** Evaluates launch profiles for `app`; null when the read failed. */
   fetchProfiles: (app: App) => Promise<ProfilesResponse | null>;
-  /** Opens `app`'s detail band — where a gated launch has to end up. */
-  revealDetail: (app: App, expandOptions: boolean) => void;
+  /** Where a gated launch ends up: the game page, or its options sheet. */
+  revealDetail: (app: App) => void;
 }
 
 export interface UseLaunch {
@@ -114,7 +118,9 @@ export function useLaunch({
   const navigate = useNavigate();
   const { search } = useLocation();
   const { addToast, removeToast } = useToast();
-  const userId = useContext(AuthContext)?.user?.id;
+  const auth = useContext(AuthContext);
+  const userId = auth?.user?.id;
+  const mayRepeat = auth?.launchIdempotency === true;
   useEffect(() => rememberUrlSwitches(search), [search]);
   const [launching, setLaunching] = useState(false);
   const [waitingForSlot, setWaitingForSlot] = useState(false);
@@ -174,13 +180,18 @@ export function useLaunch({
       // unmount aborts whichever is current.
       const controller = new AbortController();
       launchAbortRef.current = controller;
+      // One key for this click and every POST of it below. Only a server that
+      // advertises launch_idempotency_v1 honours it; an older one ignores the header
+      // (control-api.md §Launch idempotency key).
+      const idempotencyKey = randomUuidV4();
+      let lostAnswers = 0;
 
       // capacity_exhausted ("full right now") and no_host_available (a host
       // mid-(re)connect) are both transient 503s that clear on their own, so
       // the first bounce of either retries quietly instead of erroring.
       // `firstBounceAt` anchors the retry budget to the whole wait, not each
       // attempt. `waitingToastId`/`waitingToastReason` cover quickLaunch paths
-      // (tile, rail) with no detail panel open, and let the toast be replaced
+      // (tile, rail) with no game page open, and let the toast be replaced
       // if the reason changes mid-wait.
       let firstBounceAt: number | null = null;
       let firstClosingAt: number | null = null;
@@ -198,13 +209,15 @@ export function useLaunch({
       if (token && userId) await ensureDeviceProbeForLaunch(token, userId);
       for (;;) {
         try {
-          const { session, signaling, notice, transport_options } = await libraryApi.launchSession(
-            token,
-            req,
-            controller.signal,
-          );
+          const res = await libraryApi.launchSession(token, req, controller.signal, idempotencyKey);
           dismissWaitingToast();
           launchAbortRef.current = null;
+          // An earlier request with this key made the session: join it as a reload does.
+          if (!("signaling" in res)) {
+            navigate(`/app/session/${res.session.id}`);
+            return;
+          }
+          const { session, signaling, notice, transport_options } = res;
           // steam_library_not_shared: the desktop opened without the user's library.
           if (notice) addToast({ variant: "info", title: notice.message });
           navigate(`/app/session/${session.id}`, {
@@ -228,6 +241,18 @@ export function useLaunch({
           });
           return;
         } catch (err) {
+          // No answer at all (network): the launch may have happened. With the capability
+          // the same key cannot launch twice, so ask again; without it, fail as before.
+          const noAnswer = !(err instanceof ApiError) && !controller.signal.aborted;
+          if (mayRepeat && noAnswer && lostAnswers < MAX_LOST_ANSWER_REPEATS) {
+            lostAnswers += 1;
+            await abortableSleep(LOST_ANSWER_REPEAT_DELAY_MS, controller.signal, retryTimeoutRef).catch(() => {});
+            if (!mountedRef.current) {
+              dismissWaitingToast();
+              return;
+            }
+            continue;
+          }
           // #754: home_in_use naming a `stopping` session ends by itself (Steam's
           // cloud upload). The server never names a terminal holder, so one read
           // here means it finished since the 409: retry. Once waiting, a failed
@@ -364,7 +389,7 @@ export function useLaunch({
         }
       }
     },
-    [token, userId, launching, navigate, addToast, removeToast, apps],
+    [token, userId, mayRepeat, launching, navigate, addToast, removeToast, apps],
   );
 
   // ── One-click launch, gated on the eligibility warning (#385 item 2) ──────
@@ -385,7 +410,7 @@ export function useLaunch({
       }
       if (!token || launching || resolvingId) return;
       if (!canDecodeH264) {
-        revealDetail(app, false);
+        revealDetail(app);
         return;
       }
       // #647: the profile fetch below is an await; spend the click first.
@@ -400,7 +425,7 @@ export function useLaunch({
       setResolvingId(null);
       if (!data || !isRecommendationEligible(data)) {
         leaveLaunchFullscreen();
-        revealDetail(app, false);
+        revealDetail(app);
         return;
       }
       await launchApp(app);

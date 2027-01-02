@@ -4,6 +4,7 @@
 // at its deadline with what did; a block nothing received covers is concealed by the decoder.
 
 import { serialAfter, type VideoFragment } from "../webtransport/framing";
+import type { FrameClosed } from "../webtransport/transport";
 
 /** The PyroWave header in front of every PyroWave datagram payload. */
 export const PYROWAVE_HEADER = 12;
@@ -46,6 +47,9 @@ interface Pending {
   deadline: number;
   seen: Uint8Array;
   have: number;
+  firstAt: number;
+  lastAt: number;
+  bytes: number;
   covered: Uint8Array;
   packets: Uint8Array[];
   /** Keyed by the frag_index of each block's part 0. */
@@ -69,6 +73,7 @@ export class PyroWaveReceiver {
     readonly configId: number,
     private readonly n: number,
     readonly frameMs: number,
+    private readonly onClosed?: FrameClosed,
   ) {}
 
   /** Takes one video fragment of this configuration; returns the frame it completed, if any. */
@@ -88,6 +93,9 @@ export class PyroWaveReceiver {
         deadline: now + this.frameMs,
         seen: new Uint8Array(f.fragCount),
         have: 0,
+        firstAt: now,
+        lastAt: now,
+        bytes: 0,
         covered: new Uint8Array(this.n),
         packets: [],
         oversized: new Map(),
@@ -98,6 +106,8 @@ export class PyroWaveReceiver {
     if (f.fragCount !== p.fragCount || f.ts90k !== p.ts90k || p.seen[f.fragIndex]) return null;
     p.seen[f.fragIndex] = 1;
     p.have += 1;
+    p.lastAt = now;
+    p.bytes += f.payload.length;
     this.accept(p, f);
     if (p.have < p.fragCount) return null;
     return this.finish(f.frameSeq, p, true);
@@ -124,10 +134,17 @@ export class PyroWaveReceiver {
       if (k !== seq && !serialAfter(seq, k, 16)) continue;
       this.lost += q.fragCount - q.have;
       this.pending.delete(k);
+      this.close(k, q);
     }
     this.lastDone = seq;
     const { configId, ts90k, captureUs, packets, covered } = p;
     return { configId, frameSeq: seq, ts90k, captureUs, packets, covered, complete };
+  }
+
+  /** PyroWave is never repaired, and every frame is intra. */
+  private close(seq: number, p: Pending): void {
+    const missing = p.fragCount - p.have;
+    this.onClosed?.(seq, p.captureUs, true, missing === 0, p.firstAt, p.lastAt, p.bytes, missing, 0);
   }
 
   private dropOldest(): void {
@@ -138,6 +155,7 @@ export class PyroWaveReceiver {
     this.lost += p.fragCount - p.have;
     this.pendingDrops += 1;
     this.pending.delete(oldest);
+    this.close(oldest, p);
     // Closed: a late datagram must not reopen it and have its gaps counted again.
     this.lastDone = oldest;
   }

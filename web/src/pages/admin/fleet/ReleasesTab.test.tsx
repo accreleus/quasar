@@ -6,13 +6,14 @@
 // read, and the per-host apply: the button's gating, the force confirmation
 // naming N, live attempt state, a refused apply, and the history.
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as adminApi from "../../../api/admin";
 import { ApiError } from "../../../api/client";
 import type {
   PlatformApplyAttempt,
+  PlatformApplyRun,
   PlatformPreflight,
   PlatformRelease,
   PlatformReleaseTarget,
@@ -741,6 +742,80 @@ describe("ReleasesTab", () => {
       openPerHostDetail();
       expect(screen.queryByRole("button", { name: /^Apply$/ })).not.toBeInTheDocument();
       unmount();
+    }
+  });
+
+  it("carries a fleet run through the control plane's restart without a reload, then stops polling", async () => {
+    vi.useFakeTimers();
+    try {
+      const advance = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      const cpAttempt = attempt({
+        run_id: "run-1",
+        target: "control_plane",
+        host_id: null,
+        node_name: null,
+        state: "recreating",
+        sessions_remaining: null,
+      });
+      const activeRun = {
+        id: "run-1",
+        release_id: "r1",
+        state: "running",
+        cancel_requested: false,
+        current_target: "control_plane",
+        current_host_id: null,
+        error: null,
+        skipped: [],
+        attempts: [cpAttempt],
+      } as unknown as PlatformApplyRun;
+      const before = view();
+      const done = view({
+        installed: {
+          control_plane: {
+            ...before.installed.control_plane,
+            version: "0.2.0",
+            source_commit: NEW_COMMIT,
+            schema_version: 75,
+          },
+          hosts: [{ ...before.installed.hosts[0], agent_version: "0.2.0", source_commit: NEW_COMMIT }],
+        },
+        targets: before.targets.map((t) => ({ ...t, eligible: false, reason: "up_to_date" as const })),
+        active_apply: null,
+      });
+      mocked.getPlatformReleases
+        .mockResolvedValueOnce(view({ active_apply: { run: activeRun, attempts: [cpAttempt] } }))
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockResolvedValue(done);
+
+      renderTab();
+      await advance(0);
+      expect(mocked.getPlatformReleases).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Fleet update")).toBeInTheDocument();
+      expect(screen.getByText("Nothing has been applied on this instance yet.")).toBeInTheDocument();
+
+      await advance(3000);
+      expect(mocked.getPlatformReleases).toHaveBeenCalledTimes(2);
+      expect(screen.getByText(/The control plane is restarting on the new release/)).toBeInTheDocument();
+      expect(screen.getByText("Fleet update")).toBeInTheDocument();
+      expect(screen.queryByText("could not load platform releases")).not.toBeInTheDocument();
+
+      mocked.listPlatformAttempts.mockResolvedValue({ attempts: [{ ...cpAttempt, state: "succeeded" }] });
+      await advance(3000);
+      expect(mocked.getPlatformReleases).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("Up to date.")).toBeInTheDocument();
+      expect(screen.getByText("all on v0.2.0")).toBeInTheDocument();
+      expect(screen.queryByText("Fleet update")).not.toBeInTheDocument();
+      expect(screen.queryByText(/The control plane is restarting/)).not.toBeInTheDocument();
+
+      await advance(60_000);
+      expect(mocked.getPlatformReleases).toHaveBeenCalledTimes(3);
+      expect(screen.getByText(/· Updated$/)).toBeInTheDocument();
+      expect(screen.queryByText("Nothing has been applied on this instance yet.")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
     }
   });
 

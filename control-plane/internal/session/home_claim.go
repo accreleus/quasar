@@ -104,8 +104,12 @@ const homeHoldPollInterval = 200 * time.Millisecond
 
 // homeHoldSettlingError is a home_conflict that waiting may resolve. It
 // unwraps to ErrHomeConflict, so every caller that does not wait answers as
-// before.
-type homeHoldSettlingError struct{ holder string }
+// before. teardown: the holder is a session its host has not finished ending
+// (sessions.teardown_held); the refusal keeps this type so the handler can say so.
+type homeHoldSettlingError struct {
+	holder   string
+	teardown bool
+}
 
 func (e *homeHoldSettlingError) Error() string { return ErrHomeConflict.Error() }
 func (e *homeHoldSettlingError) Unwrap() error { return ErrHomeConflict }
@@ -115,7 +119,7 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 	var host *string
 	var connected, recent bool
 	var kind string
-	var released, shares bool
+	var released, shares, held bool
 	// A hold on a runtime that a row adopts answers as that row while it lives.
 	// Once it ended unadopted the runtime is being released, timed from its end, as is
 	// a failed adopter holding it with its stop in flight (one that never ran: a
@@ -125,13 +129,13 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 		COALESCE(a.ended_at, k.ended_at, k.updated_at) > now() - ($2::int * interval '1 second'), s.kind,
 		COALESCE(k.stop_reason = $3, false) OR a.id IS NOT NULL
 		  OR (k.state IN ('stopped','failed') AND k.adopt_session_id IS NOT NULL AND k.started_at IS NULL),
-		COALESCE(s.shared_home_app_id = $4::uuid, false)
+		COALESCE(s.shared_home_app_id = $4::uuid, false), s.teardown_held OR COALESCE(a.teardown_held, false)
 		FROM sessions k
 		LEFT JOIN sessions a ON a.adopt_session_id = k.id
 		JOIN sessions s ON s.id = CASE WHEN a.state NOT IN ('stopped','failed') THEN a.id ELSE k.id END
 		LEFT JOIN hosts h ON h.id=s.host_id
 		WHERE k.id=$1::uuid`, holder, int(homeHoldSettleWindow/time.Second), stopReasonRuntimeReleased, claimApp).
-		Scan(&holder, &state, &host, &connected, &recent, &kind, &released, &shares)
+		Scan(&holder, &state, &host, &connected, &recent, &kind, &released, &shares, &held)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrHomeConflict
 	}
@@ -144,6 +148,9 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 			return &HomeInUseError{Stopping: state == StateStopping, parkedID: holder}
 		}
 		return &HomeInUseError{SessionID: holder, Stopping: state == StateStopping, holderShares: shares}
+	case host != nil && *host == claimHost && connected && held:
+		// Not bounded by the settle window: the host still lists the session.
+		return &homeHoldSettlingError{holder: holder, teardown: true}
 	case host != nil && *host == claimHost && connected && recent && released:
 		// A released held runtime: Steam is shutting down (control-api.md §Warm
 		// Steam, "Park on exit"), so the launch path answers 503, never a conflict.
@@ -156,13 +163,14 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 }
 
 // awaitHomeHoldRelease polls, outside any transaction, until holder no longer
-// holds any of the user's claims (true) or until passes (false). A sharing
+// holds any of the user's claims nor a teardown hold (true) or until passes (false). A sharing
 // session holds two, and one qualified terminal clears both together.
 func (s *Store) awaitHomeHoldRelease(ctx context.Context, p CreateParams, holder string, until time.Time) bool {
 	for {
 		var held bool
 		err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM managed_home_claims
-			WHERE user_id=$1::uuid AND pending_home_session_id=$2::uuid)`,
+			WHERE user_id=$1::uuid AND pending_home_session_id=$2::uuid)
+			OR EXISTS (SELECT 1 FROM sessions WHERE id=$2::uuid AND teardown_held)`,
 			p.UserID, holder).Scan(&held)
 		if err != nil {
 			return false
@@ -229,7 +237,7 @@ func claimSelectedHome(ctx context.Context, tx pgx.Tx, p CreateParams, hostID st
 		SELECT uh.host_id::text,uh.gc_after IS NOT NULL
 		FROM user_homes uh JOIN apps a ON a.id=uh.app_id
 		WHERE uh.user_id=$1::uuid AND COALESCE(a.parent_app_id,a.id)=$2::uuid
-		FOR UPDATE OF uh
+		ORDER BY uh.id FOR UPDATE OF uh
 	`, p.UserID, p.homeAppID())
 	if err != nil {
 		return fmt.Errorf("lock legacy home locations: %w", err)
@@ -586,6 +594,18 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 		return swapHomeGuard{}, fmt.Errorf("begin swap home claim: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// User lock, app locks, then host row, then session row: scheduleAttempt's and endHeldPlay's order.
+	// The host row precedes the session row (lock order: crud deleteHost); a first home
+	// claim's FK takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, userID); err != nil {
+		return swapHomeGuard{}, fmt.Errorf("lock swap user: %w", err)
+	}
+	if err := lockAppsShared(ctx, tx, p.homeAppID(), p.AppID, p.SharedHomeAppID); err != nil {
+		return swapHomeGuard{}, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return swapHomeGuard{}, fmt.Errorf("lock swap host: %w", err)
+	}
 	// Existing-session operations lock session before claim before home. This
 	// row is also the durable swap guard's owner; the in-memory target map may
 	// disappear on restart, so it cannot be the sole GC protection.
@@ -599,9 +619,6 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 	if lockedUser != userID || lockedHost != hostID || lockedState != "running" ||
 		(lockedDetail != nil && *lockedDetail == swapDetailInProgress) {
 		return swapHomeGuard{}, ErrSessionNotSwappable
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, userID); err != nil {
-		return swapHomeGuard{}, fmt.Errorf("lock swap user: %w", err)
 	}
 	appIDs := []string{p.homeAppID()}
 	if p.AppID != p.homeAppID() {

@@ -54,6 +54,16 @@ var hostImageStates = map[string]bool{
 	"failed":   true,
 }
 
+// lockReportingHost takes the host row before a report's host_images and history rows (lock
+// order: crud deleteHost); a first row's FK takes it anyway.
+func lockReportingHost(ctx context.Context, db dbExecutor, hostID string) error {
+	err := db.QueryRow(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID).Scan(new(int))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // deleted: the upsert's FK refuses the report
+	}
+	return err
+}
+
 // upsertHostImage records one (host, image) presence report. bytes is a
 // pointer so "unknown" stays NULL, never a fabricated 0. Returns whether a row
 // was actually written — false means the image_id isn't in image_catalog and
@@ -261,14 +271,14 @@ type installedImage struct {
 	BuildArgs   json.RawMessage
 }
 
-// installedNonLazyQuery is the SELECT installedNonLazy and adoptionFor share.
-// Every build-defining input is read from installed_images (frozen at
-// adoption), never live image_catalog — the template twin of the #440
-// fleet-split bug: a later sync could otherwise rebuild different bits under
-// the adopted version. The join supplies only ic.kind, for logging; the build
-// never reads the catalog once an adoption exists. An empty frozen ContextSHA
-// shouldn't normally occur (Install/Update refuse an unresolved one), but
-// every dispatch site treats it as "skip and log", never a panic.
+// installedNonLazyQuery is the SELECT requiredImagesForHost uses to read
+// adopted images. Every build-defining input is read from installed_images
+// (frozen at adoption), never live image_catalog — the template twin of the
+// #440 fleet-split bug: a later sync could otherwise rebuild different bits
+// under the adopted version. The join supplies only ic.kind, for logging; the
+// build never reads the catalog once an adoption exists. An empty frozen
+// ContextSHA shouldn't normally occur (Install/Update refuse an unresolved
+// one), but every dispatch site treats it as "skip and log", never a panic.
 const installedNonLazyQuery = `
 	SELECT ii.image_id, ii.version, ii.registry_ref, ic.kind, ii.local_tag,
 	       ii.context_repo, ii.context_sha, ii.dockerfile, ii.build_args
@@ -287,42 +297,6 @@ func scanInstalledImage(row pgx.Row) (installedImage, error) {
 	}
 	ii.BuildArgs = buildArgs
 	return ii, nil
-}
-
-// installedNonLazy lists the images this instance has adopted eagerly. A lazy
-// row is excluded (pulled/built on demand), and so is a row with neither a
-// concrete registry_ref nor local_tag (a defensive floor — Install refuses an
-// unresolved digest/context).
-//
-// registry_ref/local_tag come from installed_images, not image_catalog: both
-// catalog columns move on every sync, but the version dispatched is the
-// adopted version frozen at install. Reading the catalog's columns would let a
-// sync move the ref out from under an unchanged version, splitting the fleet.
-func installedNonLazy(ctx context.Context, db dbExecutor) ([]installedImage, error) {
-	rows, err := db.Query(ctx, installedNonLazyQuery+`
-		WHERE ii.lazy = false
-		  AND (
-		        (ii.registry_ref IS NOT NULL AND ii.registry_ref <> '')
-		     OR (ii.local_tag IS NOT NULL AND ii.local_tag <> '')
-		      )
-		ORDER BY ii.image_id
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("query installed_images: %w", err)
-	}
-	defer rows.Close()
-	var out []installedImage
-	for rows.Next() {
-		ii, err := scanInstalledImage(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan installed_images row: %w", err)
-		}
-		out = append(out, ii)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate installed_images: %w", err)
-	}
-	return out, nil
 }
 
 // requiredImagesForHost derives RH05 preparation intent from committed app
@@ -384,47 +358,6 @@ func requiredAdoptionForHost(ctx context.Context, db dbExecutor, hostID, imageID
 		}
 	}
 	return installedImage{}, false, nil
-}
-
-// adoptionState is what adoptionFor reports about one image's current adoption.
-type adoptionState int
-
-const (
-	adoptionActive adoptionState = iota // adopted, non-lazy, with a concrete ref to pull
-	adoptionLazy                        // adopted but not eagerly pushed (lazy, or no concrete ref)
-	adoptionAbsent                      // no installed_images row: desired state is "not present"
-)
-
-// adoptionFor reads the current adoption for imageID. The ensure worker calls
-// this immediately before dispatching, so an ensure queued behind another op
-// reflects the adoption as it is now — an image uninstalled meanwhile
-// resolves to adoptionAbsent (becomes a remove), never a resurrection.
-func adoptionFor(ctx context.Context, db dbExecutor, imageID string) (installedImage, adoptionState, error) {
-	// installedNonLazyQuery doesn't carry `lazy` (already filtered lazy=false);
-	// read it separately so a lazy row reports as adoptionLazy with no third
-	// query shape.
-	var lazy bool
-	err := db.QueryRow(ctx, `SELECT lazy FROM installed_images WHERE image_id = $1`, imageID).Scan(&lazy)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return installedImage{}, adoptionAbsent, nil
-	}
-	if err != nil {
-		return installedImage{}, adoptionAbsent, fmt.Errorf("read adoption lazy image=%s: %w", imageID, err)
-	}
-	if lazy {
-		return installedImage{}, adoptionLazy, nil
-	}
-	ii, err := scanInstalledImage(db.QueryRow(ctx, installedNonLazyQuery+` WHERE ii.image_id = $1`, imageID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return installedImage{}, adoptionAbsent, nil
-	}
-	if err != nil {
-		return installedImage{}, adoptionAbsent, fmt.Errorf("read adoption image=%s: %w", imageID, err)
-	}
-	if ii.RegistryRef == "" && ii.LocalTag == "" {
-		return installedImage{}, adoptionLazy, nil // nothing concrete to dispatch; treat like lazy
-	}
-	return ii, adoptionActive, nil
 }
 
 // newCmdID generates a command id for ack correlation (agent-api.md requires

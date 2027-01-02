@@ -23,6 +23,7 @@ func sessionState(t *testing.T, store *Store, id string) State {
 // (#503): a user still covered by a personal row keeps their session, and a
 // stopped session cannot be reconnected to.
 func TestRevokingTheAllRowStopsOnlyTheUsersItUncovers(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -37,7 +38,7 @@ func TestRevokingTheAllRowStopsOnlyTheUsersItUncovers(t *testing.T) {
 	kept := insertSessionRow(t, pool, covered, s.appID, &s.hostID, "running")
 	other := insertApp(t, pool, "other", 512, 1)
 	elsewhere := insertSessionRow(t, pool, s.userID, other, &s.hostID, "running")
-	mintedBefore, err := store.MintSignalingToken(ctx, lost)
+	mintedBefore, err := store.MintSignalingToken(ctx, lost, "")
 	if err != nil {
 		t.Fatalf("mint before the revoke: %v", err)
 	}
@@ -71,10 +72,10 @@ func TestRevokingTheAllRowStopsOnlyTheUsersItUncovers(t *testing.T) {
 	if got := sessionState(t, store, elsewhere); got != StateRunning {
 		t.Errorf("the same user's session on another app: %s, want running", got)
 	}
-	if _, err := store.MintSignalingToken(ctx, lost); !errors.Is(err, ErrSessionTerminal) {
+	if _, err := store.MintSignalingToken(ctx, lost, ""); !errors.Is(err, ErrSessionTerminal) {
 		t.Errorf("signaling token for the stopped session: %v, want ErrSessionTerminal", err)
 	}
-	if _, err := store.ConsumeSignalingToken(ctx, mintedBefore.Plaintext); !errors.Is(err, ErrSessionTerminal) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, mintedBefore.Plaintext); !errors.Is(err, ErrSessionTerminal) {
 		t.Errorf("consuming a token minted before the revoke: %v, want ErrSessionTerminal", err)
 	}
 }
@@ -82,6 +83,7 @@ func TestRevokingTheAllRowStopsOnlyTheUsersItUncovers(t *testing.T) {
 // TestRestrictingTheParentStopsADerivedTileSession — amendment 22's parent rule
 // applied to a live session: the tile's own row is untouched.
 func TestRestrictingTheParentStopsADerivedTileSession(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -118,6 +120,7 @@ func TestRestrictingTheParentStopsADerivedTileSession(t *testing.T) {
 // entitlement check and before the commit, so the route's sweep listed the
 // session under its old app. The periodic, unfiltered sweep is what ends it.
 func TestSweepStopsASessionSwappedIntoARevokedApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -158,6 +161,7 @@ func TestSweepStopsASessionSwappedIntoARevokedApp(t *testing.T) {
 // between the sweep's entitlement check and its stop is left alone, and so is
 // one whose swap resolved between the sweep's list and its stop.
 func TestStopIsConditionalOnTheEvaluatedApp(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -190,6 +194,7 @@ func TestStopIsConditionalOnTheEvaluatedApp(t *testing.T) {
 // it by keeping sessions.updated_at fresh, and a row with no record (a restart)
 // is past it.
 func TestHeartbeatResendsAStopTheAgentNeverTook(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -255,6 +260,7 @@ func TestHeartbeatResendsAStopTheAgentNeverTook(t *testing.T) {
 // this path can release its slot and home. The row is not made terminal here:
 // the agent's `stopped` does that.
 func TestHeartbeatStopsAPreRunningSessionTheAgentNeverLists(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -298,6 +304,7 @@ func TestHeartbeatStopsAPreRunningSessionTheAgentNeverLists(t *testing.T) {
 // (a restart) has no swap on record for it; a swap on record is given
 // swapUnresolvedAfter.
 func TestSweepStopsASessionWhoseSwapNeverResolved(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -342,6 +349,7 @@ func TestSweepStopsASessionWhoseSwapNeverResolved(t *testing.T) {
 // `swapping` marker: it is the only thing telling the sweep that app_id is not
 // what the agent runs, when the commit then fails or a restart loses the swap.
 func TestSwapMarkerSurvivesProgressCallbacks(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -416,6 +424,7 @@ func (noAgentDispatcher) CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpo
 // marker: the agent may have taken the swap, and its "swap complete" then has to
 // commit app_id, or the row names an app the session no longer runs.
 func TestUncertainUnmanagedSwapAckKeepsTheSwapPending(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		dispatch func(*fakeDispatcher) Dispatcher
@@ -481,13 +490,14 @@ func TestUncertainUnmanagedSwapAckKeepsTheSwapPending(t *testing.T) {
 // TestTokenConsumeWaitsForAStopInFlight — the consume locks the session row, so
 // it cannot read `running`, lose the race to a stop, and still attach.
 func TestTokenConsumeWaitsForAStopInFlight(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
 	ctx := context.Background()
 
 	sid := insertSessionRow(t, pool, s.userID, s.appID, &s.hostID, "running")
-	tok, err := store.MintSignalingToken(ctx, sid)
+	tok, err := store.MintSignalingToken(ctx, sid, "")
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
@@ -504,7 +514,7 @@ func TestTokenConsumeWaitsForAStopInFlight(t *testing.T) {
 
 	consumed := make(chan error, 1)
 	go func() {
-		_, err := store.ConsumeSignalingToken(ctx, tok.Plaintext)
+		_, _, err := store.ConsumeSignalingToken(ctx, tok.Plaintext)
 		consumed <- err
 	}()
 	select {

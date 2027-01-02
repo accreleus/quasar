@@ -168,10 +168,7 @@ mod tests {
     #[test]
     fn force_idr_is_accepted_by_a_live_encoder() {
         gst::init().unwrap();
-        if gst::ElementFactory::find("openh264enc").is_none() {
-            eprintln!(
-                "SKIP force_idr_is_accepted_by_a_live_encoder: openh264enc not in this image"
-            );
+        if !super::super::elements_or_skip(&["openh264enc"]) {
             return;
         }
         let pipeline = gst::Pipeline::new();

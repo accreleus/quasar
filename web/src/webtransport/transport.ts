@@ -6,6 +6,7 @@
 
 import type { AudioPacket } from "./framing";
 import type { Lateness } from "./feedback";
+import type { HostFrames } from "../webrtc/clockOffset";
 import type { PyroWaveFrame } from "../pyrowave/receiver";
 import type { InputWire } from "./inputSender";
 
@@ -79,9 +80,9 @@ export interface MediaSink {
   pyrowave(frame: PyroWaveFrame): void;
   /** Called once, after connect resolved, when the transport is gone. */
   end(end: TransportEnd): void;
-  /** A pong, once a second while connected (§Ping and pong): the round trip in ms, and the
-   *  agent's wall clock (`tw`, Unix ms) when it answered. */
-  rtt?(ms: number, agentWallMs?: number): void;
+  /** A pong, once a second while connected (§Ping and pong): the round trip in ms, the agent's
+   *  wall clock (`tw`, Unix ms) when it answered, and its `frames` (null when it carried none). */
+  rtt?(ms: number, agentWallMs?: number, hostFrames?: HostFrames | null): void;
   /** §Feedback `decoded`: the newest `frame_seq` the decoder was given with its whole chain since
    *  its last configure; null while there is none. Sent on `feedback` and `keyframe_request`. */
   decoded?(): number | null;
@@ -96,7 +97,17 @@ export interface MediaSink {
   /** Video fragments REBUILT from FEC repair datagrams since connect, cumulative (amendment
    *  85). A repaired fragment is never NACKed, so it is never in `lost`. */
   repaired?(fragments: number): void;
+  /** Each frame once, when it is whole or given up; one no fragment of which arrived is never
+   *  seen. Called before the frame's `unit` or `pyrowave`. Absent: nothing is counted for it. */
+  frameClosed?: FrameClosed;
 }
+
+/** `frameSeq` as on the wire; `firstMs` and `lastMs` are its fragments' arrivals on the monotonic
+ *  clock, `bytes` the payload received. Positional, so a call per frame allocates nothing. */
+export type FrameClosed = (
+  frameSeq: number, captureUs: number, keyframe: boolean, complete: boolean,
+  firstMs: number, lastMs: number, bytes: number, lost: number, repaired: number,
+) => void;
 
 export interface MediaTransport {
   /** Resolves at the first `hello_ack`; rejects with a {@link TransportError}. */

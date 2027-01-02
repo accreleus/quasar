@@ -149,7 +149,7 @@ async function pickAndPlay(page, ctx) {
   const { params } = ctx;
   const [, height, fps] = /^(\d+)p(\d+)$/.exec(params.profile);
   if (!new URL(page.url(), ctx.baseUrl).pathname.startsWith("/app/game/")) {
-    throw new Error(`the page did not open the game page for ${params.app} (it is at ${new URL(page.url(), ctx.baseUrl).pathname}; an account with the Classic layout on is sent to the library instead)`);
+    throw new Error(`the page did not open the game page for ${params.app} (it is at ${new URL(page.url(), ctx.baseUrl).pathname})`);
   }
   await press(page.getByRole("button", { name: "Change", exact: true }), ctx, "Change (Launch options)");
   const sheet = page.getByRole("dialog", { name: /^Launch options/ });

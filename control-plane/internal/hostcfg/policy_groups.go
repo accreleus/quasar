@@ -531,6 +531,10 @@ func (s *Store) InvalidateNextSessionEvidenceOnReconnect(ctx context.Context, ho
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// Host row first: group rows first deadlocks (40P01) with a host delete's cascade.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id=$1::uuid FOR NO KEY UPDATE`, hostID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE host_setting_groups SET status='pending',evidence_connection=NULL WHERE host_id=$1::uuid AND scope='next_session' AND status IN ('applied','failed')`, hostID); err != nil {
 		return err
 	}

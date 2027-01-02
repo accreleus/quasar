@@ -210,7 +210,7 @@ export function PlacementTab({ appId, parent, image = null, draft, setDraft }: P
     [appId],
   );
   const hosts = useResource<Host[]>(
-    { label: "hosts", initialData: [], fetch: (ctx) => adminApi.listAllHosts(ctx.token) },
+    { label: "hosts", initialData: [], fetch: (ctx) => adminApi.listAllHosts(ctx.token, ctx.signal) },
     [],
   );
   const hasImage = image != null;

@@ -1,4 +1,4 @@
-// The Ctrl+K palette's game search in the new design: the same matcher and the
+// The Ctrl+K palette's game search in the user area: the same matcher and the
 // same result line as the topbar popover. Games lead when the query names one;
 // a non-admin's chosen game opens its page.
 

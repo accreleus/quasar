@@ -33,6 +33,8 @@ import {
   type SessionRuntimeSnapshot,
 } from "./sessionRuntime";
 import { createWebTransportRuntime } from "./webTransportRuntime";
+import { RecoveryEpisode } from "../../webrtc/recoveryEpisode";
+import { frameRecordings } from "../../frames/frameRecorder";
 import { TraceEventEmitter } from "../../webrtc/traceEvents";
 // Aliased: `fallbackCause` is also this page's state for the overlay's row.
 import { fallbackCause as describeFallback, rememberedFallback, rememberedFallbackCause, rememberFallback } from "../../webtransport/fallback";
@@ -60,7 +62,7 @@ import {
   SessionBannerHost,
 } from "./sessionAlerts";
 import { LOCK_TO_STREAM_MS, SessionLoader } from "./SessionLoader";
-import { accessRevokedFailure, isBannerVerdict, isRevealReady, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import { accessRevokedFailure, isBannerVerdict, isRevealReady, refusedFailure, takenOverFailure, unreachableFailure } from "./sessionFailure";
 import {
   isRecoveryActive,
   isSessionOver,
@@ -263,6 +265,9 @@ function SessionPageBody() {
   const telemetrySubsRef = useRef<Set<(snap: TelemetrySnapshot) => void>>(new Set());
   // One for the page view: every runtime built here (re-seat, fallback) continues it.
   const postedCountersRef = useRef(newPostedCounters());
+  const [frames] = useState(frameRecordings);
+  // Same lifetime: a recovery outlives the runtime it started in (sessionRuntime L7).
+  const [recoveryEpisode] = useState(() => new RecoveryEpisode());
 
   const [signalCoords, setSignalCoords] = useState(() => ({
     // Empty after a remembered fallback: the launch token was meant for WebTransport's fallback
@@ -599,18 +604,18 @@ function SessionPageBody() {
   useEffect(() => {
     if (!authToken || !polledAppId || polledAppId === currentAppIdRef.current) return;
     const from = currentAppIdRef.current;
-    let live = true;
+    const load = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
     const seat = () =>
-      listApps(authToken).then(
+      listApps(authToken, load.signal).then(
         (apps) => {
-          if (!live) return;
+          if (load.signal.aborted) return;
           const name = apps.items.find((a) => a.id === polledAppId)?.name ?? "Session";
           // A swap commit the page saw while the lookup ran wins.
           setCurrentApp((prev) => (prev.id === from ? { id: polledAppId, name } : prev));
         },
         (err: unknown) => {
-          if (!live) return;
+          if (load.signal.aborted) return;
           if (err instanceof PartialLoadError) {
             const match = (err.data as AppsResponse).items.find((a) => a.id === polledAppId);
             if (match) {
@@ -623,7 +628,7 @@ function SessionPageBody() {
       );
     void seat();
     return () => {
-      live = false;
+      load.abort();
       clearTimeout(retry);
     };
   }, [authToken, polledAppId]);
@@ -832,6 +837,7 @@ function SessionPageBody() {
           pyrowave: launchState?.pyrowave === true || resumedPyrowave,
           tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           counters: postedCountersRef.current,
+          frames,
           callbacks: {
             ...inputCallbacks,
             onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
@@ -853,15 +859,18 @@ function SessionPageBody() {
       // Parsed from tier "W×H@fps"; undefined falls back to an absolute decode ceiling.
       tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
       counters: postedCountersRef.current,
+      frames,
+      episode: recoveryEpisode,
       callbacks: {
         ...inputCallbacks,
-        onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
+        onDisconnectSuspected: () => statusCallbacksRef.current.pollEndReason(),
         onReplacementSignaling: ({ url, token, iceServers }) =>
           setSignalCoords({ url, token, replacement: true, iceServers }),
-        // A refused mint (409) is how a session the control plane stopped
-        // looks from here, so ask it why before settling on "unreachable".
+        // Any other refusal may still be a session the control plane stopped,
+        // so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
+          const kind = runtimeRef.current?.getSnapshot().recovery?.failureKind;
+          statusCallbacksRef.current.noteFailure(kind === "refused" ? refusedFailure(detail) : unreachableFailure(detail));
           void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the
@@ -892,7 +901,9 @@ function SessionPageBody() {
       runtimeRef.current = null;
       setRuntimeSnap(IDLE_SNAPSHOT);
     };
-  }, [signalCoords, webtransport, resumedPyrowave]);
+  }, [signalCoords, webtransport, resumedPyrowave, recoveryEpisode, frames]);
+  // After the runtime's own teardown: this is for a re-seat the page left before it committed.
+  useEffect(() => () => recoveryEpisode.dispose(), [recoveryEpisode]);
 
   // Mic spec §3.4: release the device and reset to off on transport
   // rebuild/teardown — never carried across a reconnect.
@@ -911,6 +922,16 @@ function SessionPageBody() {
     recoveryPhase: recovery?.phase ?? null,
     channelOpen,
   });
+
+  // Per-frame records go up once the stream is over: when `sessionOver` turns, or when the page is
+  // left, after the runtime's own teardown (this effect is declared after it).
+  useEffect(() => {
+    if (!frames) return;
+    return () => {
+      const { authToken: token, sessionId: sid } = runtimeSetupRef.current;
+      if (token && sid) void frames.upload(sid, token);
+    };
+  }, [frames, sessionOver]);
 
   // #726: the player quit the game; the session ended normally, so go back to the library.
   const gameExited = launchFailure?.kind === "game_exited";
@@ -1592,7 +1613,10 @@ function SessionPageBody() {
                 variant={recovery.phase === "failed" ? "critical" : "warning"}
                 title={
                   recovery.phase === "failed"
-                    ? "Connection recovery stopped"
+                    ? // #1879: a refused message ran no recovery.
+                      recovery.failureKind === "refused"
+                      ? "The server closed the connection"
+                      : "Connection recovery stopped"
                     : // #128: signalling and media are independent. While only
                       // signalling is down the stream is still playing, so the
                       // banner must not imply the picture is at risk.
@@ -1613,7 +1637,8 @@ function SessionPageBody() {
                     <Button variant="primary" onClick={() => navigate("/app")}>
                       Back to library
                     </Button>
-                  ) : recovery.phase === "signaling-lost" ? null : (
+                  ) : recovery.phase === "signaling-lost" || !loaderInert ? null : (
+                    // Not under the loader, which has its own exit: Tab would still reach it.
                     <Button variant="ghost" onClick={() => runtimeRef.current?.cancelRecovery()}>
                       Cancel
                     </Button>

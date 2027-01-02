@@ -4,7 +4,7 @@
 import { useState } from "react";
 import type { SteamWarmRewarm } from "../../../api/types";
 import { Button } from "../../../components/Button";
-import { Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
 import type { UseSettingsResult } from "../settings/useSettings";
 
 export const MIN_IDLE_MINUTES = 1;

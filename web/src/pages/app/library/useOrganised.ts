@@ -1,5 +1,4 @@
-// Sort and genre state for the library section. Called unconditionally by the
-// page (hooks cannot branch on the design); only the new design reads it.
+// Sort and genre state for the library section.
 
 import { useCallback, useMemo, useState } from "react";
 import type { App } from "../../../api/types";

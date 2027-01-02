@@ -56,6 +56,7 @@ func i32(v int32) *int32 { return &v }
 // clobber-to-NULL here would be survivable (the veto abstains) but would make
 // the admin UI flicker to "unknown" on every mixed-version fleet heartbeat.
 func TestVramSamplePersistsAndAbsentKeyDoesNotClobber(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -107,6 +108,7 @@ func TestVramSamplePersistsAndAbsentKeyDoesNotClobber(t *testing.T) {
 // heartbeats for up to the 20 s read deadline — and its pre-restart numbers,
 // stamped with a fresh DB now(), would look authoritative.
 func TestVramSampleMonotonicGuard(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -151,6 +153,7 @@ func TestVramSampleMonotonicGuard(t *testing.T) {
 // (review finding #16). The timestamps still advance: we DID hear from the agent,
 // it just told us nothing usable.
 func TestVramSampleImplausibleStoresNull(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -215,6 +218,7 @@ func TestVramSampleImplausibleStoresNull(t *testing.T) {
 // reported inventory, so an agent cannot make the control plane issue an
 // unbounded number of UPDATEs by inflating one heartbeat field.
 func TestVramSampleCappedAtReportedGPUCount(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)
@@ -249,6 +253,7 @@ func TestVramSampleCappedAtReportedGPUCount(t *testing.T) {
 // A routine capacity report must NOT invalidate — see the sub-test below. That
 // distinction was learned the hard way on the aux host.
 func TestVramSampleInvalidatedOnReconnect(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
 	ctx := context.Background()
@@ -356,6 +361,7 @@ func TestVramSampleInvalidatedOnReconnect(t *testing.T) {
 // the 20 s read deadline marks the host offline and REAPS its sessions —
 // telemetry must never be able to cause that.
 func TestVramQueueDrainsAndCoalesces(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	store := storeWithMintedTokens(pool, nil)
 	hostID := seedHost(t, pool)

@@ -74,6 +74,9 @@ test("the directory check: what is refused at start", () => {
     ["no index.html", () => build({ "index.html": null }), /no index\.html/],
     ["an index.html only in a sub-directory", () => build({ "index.html": null, "sub/index.html": "x" }), /no index\.html/],
     ["an extension with no content type", () => build({ "assets/thing.xyz": "x" }), /no content type/],
+    ["an orphan .br with no original beside it", () => build({ "assets/orphan.js.br": "x" }), /no content type/],
+    ["an orphan .gz with no original beside it", () => build({ "assets/orphan.js.gz": "x" }), /no content type/],
+    ["a .br beside an unknown-type file", () => build({ "assets/thing.xyz": "x", "assets/thing.xyz.br": "y" }), /no content type/],
     ["no directory", () => path.join(TMP, "missing"), /not a directory that exists/],
     ["a file, not a directory", () => path.join(build(), "index.html"), /not a directory/],
     ["a link out of the directory", () => { const d = build(); const out = path.join(TMP, "secret.js"); fs.writeFileSync(out, "x"); fs.symlinkSync(out, path.join(d, "assets/link.js")); return d; }, /not a regular file/],
@@ -98,6 +101,12 @@ test("the digest names the content, not the place: same files same digest, one b
   const a = loadWebDist(build());
   assert.match(a.sha256, /^[0-9a-f]{64}$/);
   assert.equal(a.sha256, loadWebDist(build()).sha256, "another directory, same files");
+  assert.equal(
+    a.sha256,
+    loadWebDist(build({ "assets/index-abc.js.br": "br", "assets/index-abc.js.gz": "gz", "assets/index-abc.css.br": "br" })).sha256,
+    "precompressed siblings beside real assets do not change digest or count",
+  );
+  assert.equal(loadWebDist(build({ "assets/index-abc.js.br": "br", "assets/index-abc.js.gz": "gz" })).count, a.count);
   assert.notEqual(a.sha256, loadWebDist(build({ "assets/index-abc.js": "export{};" })).sha256, "a byte");
   assert.notEqual(a.sha256, loadWebDist(build({ "assets/index-abc.js": null, "assets/index-abd.js": "export{}" })).sha256, "a name");
   assert.notEqual(a.sha256, loadWebDist(build({ "extra.txt": "x" })).sha256, "a file added");

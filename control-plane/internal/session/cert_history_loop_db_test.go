@@ -53,6 +53,7 @@ func smoothPass(t *testing.T, coord *Coordinator, pool *pgxpool.Pool, sessionID,
 // next launch tries it again and loops. An admin retest on the failed rung
 // itself does clear it.
 func TestLowerSameCodecPassKeepsTheHigherFail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -94,6 +95,7 @@ func TestLowerSameCodecPassKeepsTheHigherFail(t *testing.T) {
 // first HEVC rung this device failed. The hop takes the next unfailed HEVC rung,
 // or, with none, keeps the approved rung.
 func TestCertCapHopHonoursTheCodecGate(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		lower []chainRung
@@ -155,6 +157,7 @@ func TestCertCapHopHonoursTheCodecGate(t *testing.T) {
 // rung still carries the codec that failed. An admin re-codecing the rung to
 // HEVC makes a different encode, which must not inherit the H.264 ban.
 func TestRecodedRungStartsClean(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)

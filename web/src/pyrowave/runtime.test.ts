@@ -9,6 +9,7 @@ import { resolve } from "node:path";
 import { blockLayout, parsePwv1 } from "./bitstream";
 import { PyroWaveError } from "./bitstream";
 import type { Presenter } from "../webtransport/presenter";
+import { FrameRecordings } from "../frames/frameRecorder";
 import { WebTransportMedia } from "../webtransport/webTransportMedia";
 import { createWebTransportRuntime, type WebTransportRuntimeDeps } from "../pages/app/webTransportRuntime";
 import { avcC, b64, COORDS, FakeAgent, FakeChunk, FakeDecoder, helloAck, packPyroWave, packetize, pyroWaveDatagrams, bytes } from "../webtransport/testSupport";
@@ -45,7 +46,7 @@ const pyroAck = (configId: number, reason = "launch") => ({
   codec_switch_reason: reason,
 });
 
-function setup(opts: { offer?: boolean; warm?: boolean; keyRequired?: boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
+function setup(opts: { offer?: boolean; warm?: boolean; keyRequired?: boolean; frames?: FrameRecordings; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
   const agent = new FakeAgent();
   agent.replies = [[pyroAck(0)]];
@@ -82,6 +83,7 @@ function setup(opts: { offer?: boolean; warm?: boolean; keyRequired?: boolean; d
     coords: COORDS,
     canvas: document.createElement("canvas"),
     pyrowave: opts.offer ?? true,
+    frames: opts.frames,
     callbacks: { onDisconnectSuspected: vi.fn(), onSessionTakenOver: vi.fn(), onTransportFailed: vi.fn(), onFallback: vi.fn() },
     deps: {
       createTransport: (o) =>
@@ -187,6 +189,28 @@ describe("a PyroWave session in the WebTransport runtime", () => {
     // codec-pyrowave.md §Loss: PyroWave loss is concealed, never NACKed or answered with a keyframe.
     expect(agent.sent("keyframe_request")).toEqual([]);
     expect(agent.sent("nack")).toEqual([]);
+    rt.destroy();
+  });
+
+  it("carries a pong's host frame counters into the telemetry snapshot (amendment 122)", async () => {
+    vi.useFakeTimers();
+    const { agent, rt, clock } = setup({
+      deps: { telemetry: { fetch: (async () => new Response("{}")) as unknown as typeof fetch } },
+    });
+    const snaps: { hostFrames?: unknown }[] = [];
+    rt.registerTelemetry((s) => snaps.push(s));
+    rt.start();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(rt.getSnapshot().channelOpen).toBe(true);
+
+    agent.last.control({ type: "pong", id: 1, tc: clock.now, ts: 5, tw: 1762400000000, frames: { captured: 120, encoded: 118 } });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(snaps.at(-1)?.hostFrames).toEqual({ captured: 120, encoded: 118 });
+
+    // An older agent's pong: the counters are not kept from the one before.
+    agent.last.control({ type: "pong", id: 2, tc: clock.now, ts: 6, tw: 1762400001000 });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(snaps.at(-1)?.hostFrames).toBeUndefined();
     rt.destroy();
   });
 
@@ -424,5 +448,53 @@ describe("a PyroWave session in the WebTransport runtime", () => {
       expect(s.metrics).not.toHaveProperty("frames_dropped");
     }
     delete (window as unknown as Record<string, unknown>).__qBench;
+  });
+});
+
+describe("per-frame records in the WebTransport runtime (#1323)", () => {
+  /** What the runtime told the recorder, in order, by capture time. */
+  function spied() {
+    const frames = new FrameRecordings();
+    const r = frames.recorder("webtransport");
+    const told: string[] = [];
+    const { closed } = r;
+    // Own properties, over the recorder's: the runtime reads them when it is built and connects.
+    Object.assign(r, {
+      closed: (...a: Parameters<typeof closed>) => {
+        told.push("closed");
+        closed(...a);
+      },
+    });
+    for (const k of ["decodeIn", "decodeOut", "presented", "displayed"] as const) {
+      const real = r[k].bind(r);
+      Object.assign(r, {
+        [k]: (v: number) => {
+          told.push(k);
+          real(v);
+        },
+      });
+    }
+    return { frames, told };
+  }
+
+  it("follows a standard-codec frame from arrival to the display frame", async () => {
+    const { frames, told } = spied();
+    const { agent, rt } = setup({ offer: false, frames });
+    agent.replies = [[helloAck(0, avcC())]];
+    rt.start();
+    await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+    agent.last.datagrams(packetize({ configId: 0, frameSeq: 0, keyframe: true, data: bytes(10, 0) }));
+    await vi.waitFor(() => expect(told).toEqual(["closed", "decodeIn", "decodeOut", "presented", "displayed"]));
+    rt.destroy();
+  });
+
+  it("follows a PyroWave frame; its decode length is not known", async () => {
+    const { frames, told } = spied();
+    const { agent, rt } = setup({ frames });
+    rt.start();
+    await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+    agent.last.datagrams(datagrams(0, 1));
+    await vi.waitFor(() => expect(told).toEqual(["closed", "decodeIn", "presented", "displayed"]));
+    rt.destroy();
   });
 });

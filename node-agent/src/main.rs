@@ -8,17 +8,6 @@ use session::SessionConfig;
 enum Mode {
     /// The production role: connect to the control plane (register / capacity / heartbeat).
     Agent,
-    /// Dev path: one session behind a direct WebSocket signaling server. `--image` (or
-    /// `QUASAR_APP_IMAGE`) launches that container; otherwise `--test-src` streams
-    /// videotestsrc.
-    Session {
-        addr: String,
-        use_test_src: bool,
-        stun: Option<String>,
-        image: Option<String>,
-    },
-    /// Reach ICE-connected against a running `session` server without a browser.
-    SessionAnswerer { url: String },
     /// Synthetic input events into a live compositor; no browser or GPU needed.
     InjectSelfTest,
     /// Create the uinput devices, print their evdev nodes, emit events. Needs /dev/uinput.
@@ -70,12 +59,7 @@ impl Mode {
     fn uses_gstreamer(&self) -> bool {
         matches!(
             self,
-            Mode::Agent
-                | Mode::Session { .. }
-                | Mode::SessionAnswerer { .. }
-                | Mode::InjectSelfTest
-                | Mode::MediaProbe(_)
-                | Mode::ProbeEncoder { .. }
+            Mode::Agent | Mode::InjectSelfTest | Mode::MediaProbe(_) | Mode::ProbeEncoder { .. }
         )
     }
 }
@@ -116,26 +100,6 @@ fn parse_args() -> Mode {
 
 fn parse_mode(args: &[String]) -> Result<Mode, String> {
     let mode = match args.first().map(String::as_str) {
-        Some("session") => {
-            let addr = arg_value(args, "--addr").unwrap_or_else(|| "0.0.0.0:8443".to_string());
-            let stun = arg_value(args, "--stun");
-            let use_test_src = args.iter().any(|a| a == "--test-src");
-            let image = arg_value(args, "--image");
-            Mode::Session {
-                addr,
-                use_test_src,
-                stun,
-                image,
-            }
-        }
-        Some("session-answerer") => {
-            let url = args
-                .get(1)
-                .filter(|s| !s.starts_with("--"))
-                .cloned()
-                .unwrap_or_else(|| "ws://127.0.0.1:8443".to_string());
-            Mode::SessionAnswerer { url }
-        }
         Some(quasar_node_agent::nvidia_volume::EGL_SELFTEST_ARG) => Mode::EglSelfTest {
             vendor_lib: args.get(1).filter(|s| !s.starts_with("--")).cloned(),
             open_device: args.iter().any(|a| a == "--open-device"),
@@ -196,7 +160,7 @@ fn parse_mode(args: &[String]) -> Result<Mode, String> {
     Ok(mode)
 }
 
-/// Fetch the value following `flag` (e.g. `--addr 0.0.0.0:8443`).
+/// Fetch the value following `flag` (e.g. `--codec h264`).
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     let pos = args.iter().position(|a| a == flag)?;
     args.get(pos + 1).filter(|s| !s.starts_with("--")).cloned()
@@ -250,13 +214,6 @@ fn prepare_environment(mode: &Mode) {
         "MESA_LOADER_DRIVER_OVERRIDE",
         "LIBGL_ALWAYS_SOFTWARE",
     ]);
-    // `--image` is sugar for QUASAR_APP_IMAGE, which `SessionConfig::from_env` reads.
-    if let Mode::Session {
-        image: Some(image), ..
-    } = mode
-    {
-        std::env::set_var("QUASAR_APP_IMAGE", image);
-    }
     if mode.uses_gstreamer() {
         session::prepare_gst_env();
     }
@@ -270,13 +227,6 @@ async fn run(mode: Mode) {
             install_shutdown_handler();
             spawn_agent().await
         }
-        Mode::Session {
-            addr,
-            use_test_src,
-            stun,
-            image: _,
-        } => run_session(addr, use_test_src, stun).await,
-        Mode::SessionAnswerer { url } => run_session_answerer(url).await,
         Mode::HomesGc { dry_run } => run_homes_gc(dry_run),
         Mode::ConsoleVt { args } => std::process::exit(session::console_vt::helper_main(&args)),
         Mode::LibraryScanHelper { args } => {
@@ -491,38 +441,6 @@ fn label_runtime_dir() {
     }
 }
 
-async fn run_session(addr: String, use_test_src: bool, stun: Option<String>) {
-    let cfg = SessionConfig::from_env(use_test_src, stun);
-    if let Err(e) = session::init_gstreamer(&cfg) {
-        eprintln!("gstreamer init failed: {e:#}");
-        std::process::exit(1);
-    }
-    tracing::info!(
-        "quasar node-agent {} — P1-5 session (direct signaling)",
-        quasar_node_agent::buildinfo::version()
-    );
-    if let Err(e) = session::server::serve_direct(&addr, cfg).await {
-        tracing::error!(
-            token = "session-server-exited",
-            "session server exited: {e:#}"
-        );
-        std::process::exit(1);
-    }
-}
-
-async fn run_session_answerer(url: String) {
-    let cfg = SessionConfig::from_env(false, None);
-    if let Err(e) = session::init_gstreamer(&cfg) {
-        eprintln!("gstreamer init failed: {e:#}");
-        std::process::exit(1);
-    }
-    tracing::info!("quasar node-agent — loopback answerer");
-    if let Err(e) = session::server::run_answerer(&url).await {
-        tracing::error!(token = "answerer-exited", "answerer exited: {e:#}");
-        std::process::exit(1);
-    }
-}
-
 /// `quasar-node-agent homes-gc [--dry-run]`. Non-zero exit means the sweep could not run at
 /// all, so the DX verb can tell that apart from "ran, deleted nothing".
 fn run_homes_gc(dry_run: bool) {
@@ -558,7 +476,7 @@ fn run_probe_encoder(codec: &str, width: i32, height: i32, fps: i32, seconds: u6
     };
     // Must init GStreamer exactly as a session does (GST_REGISTRY for VA included), or the
     // probe answers a different question than the one the host will face.
-    let cfg = SessionConfig::from_env(true, None);
+    let cfg = SessionConfig::from_env(true);
     if let Err(e) = session::init_gstreamer(&cfg) {
         eprintln!("gstreamer init failed: {e:#}");
         std::process::exit(1);
@@ -605,7 +523,7 @@ fn run_probe_encoder(codec: &str, width: i32, height: i32, fps: i32, seconds: u6
 }
 
 fn run_inject_selftest() {
-    let cfg = SessionConfig::from_env(false, None);
+    let cfg = SessionConfig::from_env(false);
     if let Err(e) = session::init_gstreamer(&cfg) {
         eprintln!("gstreamer init failed: {e:#}");
         std::process::exit(1);
@@ -652,7 +570,7 @@ fn exercise_virtual_input() -> Result<(), String> {
         "created: keyboard={}, mouse={}, gamepad={}",
         devices.keyboard_path.display(),
         devices.mouse_path.display(),
-        devices.gamepad_path.display()
+        devices.pads[0].path.display()
     );
 
     let step = |name: &str, result: anyhow::Result<()>| -> Result<(), String> {
@@ -687,8 +605,8 @@ fn exercise_virtual_input() -> Result<(), String> {
     )?;
     step(
         "gamepad A + left stick",
-        write_if_grabbed(ExclusiveGrab::take(&devices.gamepad_path), || {
-            devices.gamepad(&[1.0], &[0.5, -0.5])
+        write_if_grabbed(ExclusiveGrab::take(&devices.pads[0].path), || {
+            devices.gamepad(0, &[1.0], &[0.5, -0.5])
         }),
     )?;
     Ok(())
@@ -830,7 +748,9 @@ mod tests {
             vec!["media-probe-from-the-future"],
             vec!["--gpu", "0"],
             vec![""],
-            vec!["session-answerer-typo"],
+            // Retired with the direct signaling listener.
+            vec!["session"],
+            vec!["session-answerer"],
             vec!["Agent"],
         ] {
             let e = parse_mode(&argv(&args)).expect_err(&format!("{args:?} must be refused"));
@@ -842,8 +762,6 @@ mod tests {
     fn every_known_subcommand_still_parses() {
         // The mode's Debug name, so one list covers "parses" and "parses as itself".
         for (arg, expected) in [
-            ("session", "Session"),
-            ("session-answerer", "SessionAnswerer"),
             (
                 quasar_node_agent::nvidia_volume::EGL_SELFTEST_ARG,
                 "EglSelfTest",

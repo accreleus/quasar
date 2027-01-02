@@ -101,11 +101,11 @@ func currentRevision(t *testing.T, store *Store, hostID string) string {
 // pending and offered as exactly that group, an invalid value writes nothing,
 // and a deployment choice is offered with the current-connection baseline.
 func TestTypedPatchEveryNextSessionKeySavesValidatesAndOffers(t *testing.T) {
-	store := NewStore(testPool(t))
 	baseline := deploymentBaseline()
 	for _, group := range NextSessionPolicyGroups() {
 		t.Run(group, func(t *testing.T) {
 			pool := testPool(t)
+			store := NewStore(pool)
 			host := newTypedHost(t, pool, group)
 			dispatcher := &offerDispatcher{store: store, connection: host.connection, snapshots: host.snapshots}
 			mux := policyMux(NewHandler(store, dispatcher, nil))

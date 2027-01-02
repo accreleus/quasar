@@ -138,7 +138,7 @@ export function AppEditorPage() {
     {
       label: "Steam providers",
       fetch: async (ctx) =>
-        (await adminApi.listAllAdminApps(ctx.token)).filter(
+        (await adminApi.listAllAdminApps(ctx.token, ctx.signal)).filter(
           (a) => a.library_provider === "steam" && a.enabled && !a.parent_app_id,
         ).length,
     },

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -264,11 +265,12 @@ type tokenFacts struct {
 }
 
 // authenticate validates a token hash and returns the owning user plus the
-// token's facts. Every
-// invalid case (missing, revoked, expired, user disabled) is ErrUserNotFound;
-// the caller maps it to 401 without distinction. last_used_at is touched only
-// when NULL or older than lastUsedAtThrottle (#421), so the common case is one
-// round trip.
+// token's facts. Every invalid case (missing, revoked, expired, user disabled)
+// is ErrUserNotFound; the caller maps it to 401 without distinction. Any other
+// error is a store failure (mapped to 503 by RequireAuth). last_used_at is
+// touched only when NULL or older than lastUsedAtThrottle (#421), so the common
+// case is one round trip; because it is advisory, a touch failure is logged and
+// never fails authentication.
 func (s *store) authenticate(ctx context.Context, tokenHash string) (User, tokenFacts, error) {
 	var u User
 	var deviceID *string
@@ -297,7 +299,7 @@ func (s *store) authenticate(ctx context.Context, tokenHash string) (User, token
 		if _, err := s.pool.Exec(ctx, `
 			UPDATE auth_tokens SET last_used_at = now() WHERE token_hash = $1
 		`, tokenHash); err != nil {
-			return User{}, tokenFacts{}, fmt.Errorf("touch token last_used_at: %w", err)
+			slog.WarnContext(ctx, "auth: touch token last_used_at failed", "token_id", f.id, "err", err)
 		}
 	}
 
@@ -696,51 +698,56 @@ func (s *store) updateUser(ctx context.Context, id string, role *string, disable
 //
 // Self-deletion is refused at the handler (it knows the caller identity).
 //
-// Returns the hosts to nudge AND the deleted account's username: the audit row
-// the caller writes is the only place that name still exists once this commits,
-// and read-time resolution can never recover it.
-func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, error) {
+// record, unless nil, runs in the delete's transaction with the username, which
+// nothing can read back afterwards; its error keeps the user. Returns the hosts
+// to nudge.
+func (s *store) deleteUser(ctx context.Context, id string, record func(tx pgx.Tx, username string) error) ([]string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("begin delete tx: %w", err)
+		return nil, fmt.Errorf("begin delete tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, adminDemoteAdvisoryLock); err != nil {
-		return nil, "", fmt.Errorf("delete advisory lock: %w", err)
+		return nil, fmt.Errorf("delete advisory lock: %w", err)
 	}
 
 	var role, username string
 	err = tx.QueryRow(ctx, `SELECT role, username FROM users WHERE id::text = $1`, id).Scan(&role, &username)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, "", ErrUserNotFound
+		return nil, ErrUserNotFound
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("check user: %w", err)
+		return nil, fmt.Errorf("check user: %w", err)
 	}
 	if role == RoleAdmin {
 		var admins int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
-			return nil, "", fmt.Errorf("count admins: %w", err)
+			return nil, fmt.Errorf("count admins: %w", err)
 		}
 		if admins <= 1 {
-			return nil, "", ErrLastAdmin
+			return nil, ErrLastAdmin
 		}
 	}
 
+	// The user lock (session lockNamespaceUser), before any row: a launch holds this user's
+	// entitlements, claims and homes in its own order and then takes the users row.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1, hashtext($1::text))`, id); err != nil {
+		return nil, fmt.Errorf("lock user: %w", err)
+	}
 	// Lock historical held-session rows as well as active rows before claims,
 	// in the same order as qualified terminal reconciliation.
 	sessionRows, err := tx.Query(ctx, `SELECT id::text,state FROM sessions
 		WHERE user_id=$1::uuid ORDER BY id FOR UPDATE`, id)
 	if err != nil {
-		return nil, "", fmt.Errorf("lock user sessions: %w", err)
+		return nil, fmt.Errorf("lock user sessions: %w", err)
 	}
 	var active int
 	for sessionRows.Next() {
 		var sid, state string
 		if err := sessionRows.Scan(&sid, &state); err != nil {
 			sessionRows.Close()
-			return nil, "", err
+			return nil, err
 		}
 		if state != "stopped" && state != "failed" {
 			active++
@@ -749,44 +756,48 @@ func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, er
 	err = sessionRows.Err()
 	sessionRows.Close()
 	if err != nil {
-		return nil, "", fmt.Errorf("read user sessions: %w", err)
+		return nil, fmt.Errorf("read user sessions: %w", err)
 	}
 	if active > 0 {
-		return nil, "", ErrUserHasActiveSessions
+		return nil, ErrUserHasActiveSessions
 	}
 	claimRows, err := tx.Query(ctx, `SELECT pending_home_token IS NOT NULL FROM managed_home_claims
 		WHERE user_id=$1::uuid ORDER BY user_id,canonical_app_id FOR UPDATE`, id)
 	if err != nil {
-		return nil, "", fmt.Errorf("lock user home claims: %w", err)
+		return nil, fmt.Errorf("lock user home claims: %w", err)
 	}
 	var held bool
 	for claimRows.Next() {
 		var pending bool
 		if err := claimRows.Scan(&pending); err != nil {
 			claimRows.Close()
-			return nil, "", err
+			return nil, err
 		}
 		held = held || pending
 	}
 	err = claimRows.Err()
 	claimRows.Close()
 	if err != nil {
-		return nil, "", fmt.Errorf("read user home claims: %w", err)
+		return nil, fmt.Errorf("read user home claims: %w", err)
 	}
 	if held {
-		return nil, "", ErrHomeCleanupPending
+		return nil, ErrHomeCleanupPending
 	}
 
-	// Tombstone all of the user's homes before deleting the user row (P5-05).
-	// The FK ON DELETE SET NULL then orphans those rows (user_id → NULL), which
-	// makes them reapable at once — storage.gcReapable skips the 24h grace for
-	// an orphan. RETURNING carries the hosts back so the caller can nudge each
-	// one's home.gc job instead of waiting for its 6h tick (#92).
+	// Tombstone and orphan the user's homes before deleting the user row (P5-05):
+	// storage.gcReapable skips the 24h grace for an orphan. The orphaning must be
+	// this statement, not the FK's SET NULL, on every home, tombstoned ones too: a
+	// second update of a row would take its host row, and the FK locks in no order
+	// (lock order: crud deleteHost). RETURNING carries the hosts
+	// back so the caller can nudge each one's home.gc job instead of waiting for
+	// its 6h tick (#92).
 	var hostIDs []string
 	if err := tx.QueryRow(ctx, `
-		WITH tombstoned AS (
-			UPDATE user_homes SET gc_after = now()
-			WHERE user_id = $1::uuid AND gc_after IS NULL
+		WITH t AS (
+			SELECT id FROM user_homes WHERE user_id = $1::uuid ORDER BY id FOR UPDATE
+		), tombstoned AS (
+			UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), user_id = NULL
+			FROM t WHERE user_homes.id = t.id
 			RETURNING host_id
 		)
 		SELECT COALESCE(
@@ -794,14 +805,19 @@ func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, er
 			ARRAY[]::text[])
 		FROM tombstoned
 	`, id).Scan(&hostIDs); err != nil {
-		return nil, "", fmt.Errorf("tombstone user homes: %w", err)
+		return nil, fmt.Errorf("tombstone user homes: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id::text = $1`, id); err != nil {
-		return nil, "", fmt.Errorf("delete user: %w", homeCleanupDeleteError(err))
+		return nil, fmt.Errorf("delete user: %w", homeCleanupDeleteError(err))
+	}
+	if record != nil {
+		if err := record(tx, username); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return hostIDs, username, nil
+	return hostIDs, nil
 }

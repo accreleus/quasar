@@ -41,6 +41,7 @@ import type {
   HostWebTransport,
   HostWebTransportWrite,
   DiagnosticBundle,
+  TraceEvent,
   SecretResponse,
   SecretsResponse,
   SettingsResponse,
@@ -326,19 +327,19 @@ export function accessCheck(token: string, signal?: AbortSignal): Promise<Access
 
 // ── App catalog (P2-08) ───────────────────────────────────────────────────────
 
-function fetchAdminAppsPage(token: string, cursor?: string): Promise<AdminAppsResponse> {
+function fetchAdminAppsPage(token: string, cursor?: string, signal?: AbortSignal): Promise<AdminAppsResponse> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-  return apiFetch<AdminAppsResponse>(`/admin/apps${params}`, { token });
+  return apiFetch<AdminAppsResponse>(`/admin/apps${params}`, { token, signal });
 }
 
-export function listAdminApps(token: string, cursor?: string): Promise<AdminAppsResponse> {
-  if (cursor !== undefined) return fetchAdminAppsPage(token, cursor);
-  return collectCursorEnvelope((c) => fetchAdminAppsPage(token, c), "listAdminApps");
+export function listAdminApps(token: string, cursor?: string, signal?: AbortSignal): Promise<AdminAppsResponse> {
+  if (cursor !== undefined) return fetchAdminAppsPage(token, cursor, signal);
+  return collectCursorEnvelope((c) => fetchAdminAppsPage(token, c, signal), "listAdminApps", signal);
 }
 
 /** Every catalogue app, following `next_cursor` (a page is 50, newest first). */
-export function listAllAdminApps(token: string): Promise<AdminApp[]> {
-  return collectCursorPages((c) => fetchAdminAppsPage(token, c), "listAllAdminApps");
+export function listAllAdminApps(token: string, signal?: AbortSignal): Promise<AdminApp[]> {
+  return collectCursorPages((c) => fetchAdminAppsPage(token, c, signal), "listAllAdminApps", signal);
 }
 
 export function getApp(token: string, id: string): Promise<{ app: AdminApp }> {
@@ -377,8 +378,8 @@ export function updateAppPlacement(
 }
 
 /** Every host, following `next_cursor`: the placement read carries host ids only. */
-export function listAllHosts(token: string): Promise<Host[]> {
-  return collectCursorPages((c) => fetchHostsPage(token, c), "listAllHosts");
+export function listAllHosts(token: string, signal?: AbortSignal): Promise<Host[]> {
+  return collectCursorPages((c) => fetchHostsPage(token, c, signal), "listAllHosts", signal);
 }
 
 export function listAppEntitlements(token: string, appId: string): Promise<EntitlementsResponse> {
@@ -660,14 +661,14 @@ export function retryHostImage(token: string, hostId: string, imageId: string): 
 
 // ── Hosts / capacity (P2-09, P3-07) ─────────────────────────────────────────
 
-function fetchHostsPage(token: string, cursor?: string): Promise<HostsResponse> {
+function fetchHostsPage(token: string, cursor?: string, signal?: AbortSignal): Promise<HostsResponse> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-  return apiFetch<HostsResponse>(`/hosts${params}`, { token });
+  return apiFetch<HostsResponse>(`/hosts${params}`, { token, signal });
 }
 
-export function listHosts(token: string, cursor?: string): Promise<HostsResponse> {
-  if (cursor !== undefined) return fetchHostsPage(token, cursor);
-  return collectCursorEnvelope((c) => fetchHostsPage(token, c), "listHosts");
+export function listHosts(token: string, cursor?: string, signal?: AbortSignal): Promise<HostsResponse> {
+  if (cursor !== undefined) return fetchHostsPage(token, cursor, signal);
+  return collectCursorEnvelope((c) => fetchHostsPage(token, c, signal), "listHosts", signal);
 }
 
 export function getHost(token: string, id: string): Promise<{ host: Host }> {
@@ -778,14 +779,14 @@ export function getSessionMetrics(
 
 // ── User management (P2-11) ───────────────────────────────────────────────────
 
-function fetchUsersPage(token: string, cursor?: string): Promise<AdminUsersResponse> {
+function fetchUsersPage(token: string, cursor?: string, signal?: AbortSignal): Promise<AdminUsersResponse> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-  return apiFetch<AdminUsersResponse>(`/users${params}`, { token });
+  return apiFetch<AdminUsersResponse>(`/users${params}`, { token, signal });
 }
 
-export function listUsers(token: string, cursor?: string): Promise<AdminUsersResponse> {
-  if (cursor !== undefined) return fetchUsersPage(token, cursor);
-  return collectCursorEnvelope((c) => fetchUsersPage(token, c), "listUsers");
+export function listUsers(token: string, cursor?: string, signal?: AbortSignal): Promise<AdminUsersResponse> {
+  if (cursor !== undefined) return fetchUsersPage(token, cursor, signal);
+  return collectCursorEnvelope((c) => fetchUsersPage(token, c, signal), "listUsers", signal);
 }
 
 export function updateUser(
@@ -799,6 +800,11 @@ export function updateUser(
 /** Hard delete; terminal history cascades. semantics: control-api.md §errors */
 export function deleteUser(token: string, id: string): Promise<void> {
   return apiFetch<void>(`/users/${id}`, { method: "DELETE", token });
+}
+
+/** Deletes the user's recorded playback failures, on every device. */
+export function clearPerformanceHistory(token: string, id: string): Promise<{ cleared: number }> {
+  return apiFetch<{ cleared: number }>(`/admin/users/${id}/performance-history`, { method: "DELETE", token });
 }
 
 // ── App + host delete ────────────────────────────────────────────────────────
@@ -817,6 +823,7 @@ export function deleteHost(token: string, id: string): Promise<void> {
 function fetchAdminHomesPage(
   token: string,
   opts: { userId?: string; appId?: string; pendingGc?: boolean; cursor?: string },
+  signal?: AbortSignal,
 ): Promise<AdminHomesResponse> {
   const params = new URLSearchParams();
   if (opts.userId) params.set("user_id", opts.userId);
@@ -824,17 +831,19 @@ function fetchAdminHomesPage(
   if (opts.pendingGc !== undefined) params.set("pending_gc", String(opts.pendingGc));
   if (opts.cursor) params.set("cursor", opts.cursor);
   const qs = params.toString();
-  return apiFetch<AdminHomesResponse>(`/admin/storage/homes${qs ? `?${qs}` : ""}`, { token });
+  return apiFetch<AdminHomesResponse>(`/admin/storage/homes${qs ? `?${qs}` : ""}`, { token, signal });
 }
 
 export function listAdminHomes(
   token: string,
   opts: { userId?: string; appId?: string; pendingGc?: boolean; cursor?: string } = {},
+  signal?: AbortSignal,
 ): Promise<AdminHomesResponse> {
-  if (opts.cursor !== undefined) return fetchAdminHomesPage(token, opts);
+  if (opts.cursor !== undefined) return fetchAdminHomesPage(token, opts, signal);
   return collectCursorEnvelope(
-    (c) => fetchAdminHomesPage(token, { ...opts, cursor: c }),
+    (c) => fetchAdminHomesPage(token, { ...opts, cursor: c }, signal),
     "listAdminHomes",
+    signal,
   );
 }
 
@@ -894,6 +903,24 @@ export function cancelHostIdleApply(token: string, hostId: string, attemptId: st
  *  `acknowledge` says the operator knows the host's configuration was never verified. */
 export function releaseHostRecoveryHold(token: string, hostId: string, attemptId: string): Promise<IdleApplyAttempt> {
   return apiFetch<IdleApplyAttempt>(`/admin/hosts/${hostId}/idle-apply/${attemptId}/release-recovery`, { token, method: "POST", body: { acknowledge: "unverified" } });
+}
+/** Restart-scope entries of a host's agent journal that the database has no record of
+ *  (#1865). Hand-typed until the pinned OpenAPI carries the draft amendment.
+ *  `review` names the listed set and is null when accepting is not possible. */
+export type JournalReview = {
+  state: "pending" | "complete" | "quarantined";
+  review: string | null;
+  entries: {
+    attempt_id: string; group: string; revision: string; content_sha256: string;
+    phase: string; journal_sequence: string; reported_at: string;
+  }[];
+};
+export function getHostJournalReview(token: string, hostId: string, signal?: AbortSignal): Promise<JournalReview> {
+  return apiFetch<JournalReview>(`/admin/hosts/${hostId}/journal-review`, { token, signal });
+}
+/** `acknowledge` says the operator restored this database from an earlier dump. */
+export function acceptHostRestoredJournal(token: string, hostId: string, review: string): Promise<JournalReview> {
+  return apiFetch<JournalReview>(`/admin/hosts/${hostId}/journal-review/accept-restored`, { token, method: "POST", body: { acknowledge: "database_restored", review } });
 }
 /** Re-arm one next-session group whose transient retry budget is exhausted.
  *  A control plane that does not serve the route yet answers 404. */
@@ -1055,6 +1082,15 @@ export function releaseHomeClaim(
 
 export function getDiagnosticBundle(token: string, sessionId: string): Promise<DiagnosticBundle> {
   return apiFetch<DiagnosticBundle>(`/admin/sessions/${sessionId}/diagnostic-bundle`, { token });
+}
+
+/** The session's events of one type, over the server's default window (the last 5 minutes). */
+export async function getTraceEvents(token: string, sessionId: string, type: string): Promise<TraceEvent[]> {
+  const { events } = await apiFetch<{ events: TraceEvent[] }>(
+    `/admin/sessions/${sessionId}/trace/events?types=${encodeURIComponent(type)}`,
+    { token },
+  );
+  return events;
 }
 
 // ── Cover artwork (UI-P7) ─────────────────────────────────────────────────────

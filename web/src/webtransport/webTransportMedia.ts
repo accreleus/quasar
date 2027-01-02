@@ -19,6 +19,7 @@ import {
   type VideoFragment,
 } from "./framing";
 import { blockLayout } from "../pyrowave/bitstream";
+import { parseHostFrames } from "../webrtc/clockOffset";
 import { PyroWaveReceiver } from "../pyrowave/receiver";
 import type { WebTransportCoords } from "../api/types";
 import { FEEDBACK_MS, FeedbackRecorder, MAX_REORDER_MS } from "./feedback";
@@ -537,7 +538,7 @@ export class WebTransportMedia implements MediaTransport {
             // Floored at 1 ms so a 0 ms first pong cannot trap 2 * pathRttMs at 0 on later growth.
             const sample = Math.max(1, rtt);
             pathRttMs = pathRttMs === null ? sample : sample > pathRttMs ? Math.min(sample, 2 * pathRttMs) : (7 * pathRttMs + sample) / 8;
-            sink.rtt?.(rtt, typeof m.tw === "number" ? m.tw : undefined);
+            sink.rtt?.(rtt, typeof m.tw === "number" ? m.tw : undefined, parseHostFrames(m.frames));
           }
           else if (m.type === "ping") {
             this.send({ type: "pong", id: m.id, ts: m.ts, tw: m.tw, tc: this.now() });
@@ -630,7 +631,7 @@ export class WebTransportMedia implements MediaTransport {
     retransmitWindowMs: () => number,
     pathRttMs: () => number | null,
   ): Router {
-    const assembler = new FrameAssembler(this.now, (now) => feedback.reorderMs(now), pathRttMs);
+    const assembler = new FrameAssembler(this.now, (now) => feedback.reorderMs(now), pathRttMs, sink.frameClosed);
     const configs = new Map<number, VideoConfig>();
     let latest: number | null = null;
     // A held first NACK reaches the agent one frame interval (until a later datagram shows the gap),
@@ -702,7 +703,7 @@ export class WebTransportMedia implements MediaTransport {
             ? pyro
             : ((pyroLost += pyro?.lost ?? 0),
               (pyroPendingDrops += pyro?.pendingDrops ?? 0),
-              (pyro = new PyroWaveReceiver(c.configId, blockLayout(c.width, c.height).totalBlocks, 1000 / (c.fps || 60))));
+              (pyro = new PyroWaveReceiver(c.configId, blockLayout(c.width, c.height).totalBlocks, 1000 / (c.fps || 60), sink.frameClosed)));
         // No `due` here: the timer closes frames and defers after a stall, so a tail read late lands.
         const done = r.push(f, this.now());
         if (done) sink.pyrowave(done);

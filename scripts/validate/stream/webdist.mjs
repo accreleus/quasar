@@ -34,11 +34,23 @@ export function loadWebDist(dir, max = MAX_BYTES) {
   const files = new Map();
   let bytes = 0;
   const walk = (rel) => {
-    for (const e of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
+    const dirPath = path.join(root, rel);
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    const regularByName = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
+    for (const e of entries) {
       const r = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) { walk(r); continue; }
       if (!e.isFile()) throw new Error(`WEB_DIST: ${r} is not a regular file (a link or special file is refused)`);
-      const type = TYPES[path.extname(e.name).toLowerCase()];
+      const ext = path.extname(e.name).toLowerCase();
+      // Precompressed .br/.gz siblings emitted by Vite ride beside their uncompressed
+      // original for the control plane's SPAHandler; skip them when their original
+      // sits beside them so the digest and file count describe what this runner serves.
+      // An orphan .br/.gz with no original beside it is still refused below.
+      if (ext === ".br" || ext === ".gz") {
+        const orig = e.name.slice(0, -ext.length);
+        if (regularByName.has(orig) && TYPES[path.extname(orig).toLowerCase()]) continue;
+      }
+      const type = TYPES[ext];
       if (!type) throw new Error(`WEB_DIST: ${r} has an extension this runner has no content type for`);
       bytes += fs.lstatSync(path.join(root, r)).size;
       if (bytes > max) throw new Error(`WEB_DIST holds more than ${max / 1024 / 1024} MB`);

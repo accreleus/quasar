@@ -10,7 +10,8 @@ import type { LaunchProfile, LaunchProfileWrite, StreamProfile } from "../../../
 import { Button } from "../../../components/Button";
 import { Drawer } from "../../../components/Drawer";
 import { TextareaField, TextField } from "../../../components/TextField";
-import { moveRung, RungEditor } from "./RungEditor";
+import { moveItem } from "../../../lib/moveItem";
+import { RungEditor } from "./RungEditor";
 
 interface LaunchProfileDrawerProps {
   token: string;
@@ -134,7 +135,7 @@ export function LaunchProfileDrawer({ token, streamProfiles, onClose, onSaved }:
             rungs={rungs}
             availableToAdd={availableToAdd}
             disabled={saving}
-            onMove={(from, to) => setRungs((prev) => moveRung(prev, from, to))}
+            onMove={(from, to) => setRungs((prev) => moveItem(prev, from, to))}
             onRemove={(index) => setRungs((prev) => prev.filter((_, i) => i !== index))}
             onAdd={(profileId) => {
               const sp = streamProfiles.find((p) => p.id === profileId);

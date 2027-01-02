@@ -588,10 +588,16 @@ func TestClaimAdoptsTheParkedSessionInOneTransaction(t *testing.T) {
 		t.Fatalf("hold = %s, want the parked session's dispatch hold", holder)
 	}
 	parked := readRow(t, f.pool, k)
+	hadClock := assignClockBegan(f.coord, k)
 
 	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: tile, DeviceID: f.deviceID, Mic: true})
 	if err != nil {
 		t.Fatalf("claim launch: %v", err)
+	}
+	// The claim ends the parked row by SQL: nothing else drops its in-memory entries.
+	if !hadClock || assignClockBegan(f.coord, k) {
+		t.Errorf("parked session's assign-clock entry: before the claim %v, after it %v; want true then false",
+			hadClock, assignClockBegan(f.coord, k))
 	}
 	play := res.Session
 	if play.State != StateAssigned || deref(play.GPUID) != parked.GPUID || play.Kind != KindPlay {
@@ -967,7 +973,7 @@ func TestCrossTransportAdoptDispatchGuard(t *testing.T) {
 		if hasStart(f.disp, parkID) {
 			t.Fatalf("park session_start went out after assign was withheld")
 		}
-		if r := f.disp.stopReason(play); r != "error" {
+		if r := f.disp.waitStop(t, play); r != "error" {
 			t.Errorf("unadopted held play stop reason = %q, want error", r)
 		}
 	})

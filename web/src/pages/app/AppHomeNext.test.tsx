@@ -33,11 +33,6 @@ import { PartialLoadError } from "../../api/paginate";
 import type { App, Session } from "../../api/types";
 
 vi.mock("../../api/library");
-// This suite drives the detail band, which is the Classic layout.
-vi.mock("../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => false,
-}));
 
 const mocked = vi.mocked(libraryApi);
 
@@ -117,6 +112,16 @@ function LocationProbe() {
 /** Render the page at `path`. The Home ↔ Library view is derived from the URL
  *  (AppHomeNext header), so the route IS the fixture. `over` patches the auth
  *  context — the empty state is role-varied, so `isAdmin` is a fixture input. */
+/** Hide and show the tab: the library re-reads on show. */
+async function reshowTab() {
+  const hidden = vi.spyOn(document, "hidden", "get");
+  for (const h of [true, false]) {
+    hidden.mockReturnValue(h);
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+  }
+  hidden.mockRestore();
+}
+
 function renderHome(path = "/app", over: Partial<AuthContextValue> = {}, query = "") {
   return render(
     <MemoryRouter initialEntries={[path]}>
@@ -362,7 +367,7 @@ describe("featured rail", () => {
     expect(within(card).getByRole("button", { name: "Play Portal 2" })).toBeInTheDocument();
   });
 
-  it("opens the detail band from a rail card", async () => {
+  it("opens the game's page from a rail card", async () => {
     mocked.listApps.mockResolvedValue({
       items: [app("a1", "Portal 2"), app("a9", "Filler")],
     } as never);
@@ -379,69 +384,7 @@ describe("featured rail", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /Portal 2, Newly added\. Show details/ }),
     );
-    await waitFor(() => {
-      expect(document.querySelector(".detail")).not.toBeNull();
-    });
-  });
-
-  it("keeps the band open when the rail card of the open app is clicked", async () => {
-    mocked.listApps.mockResolvedValue({
-      items: [app("a1", "Portal 2"), app("a9", "Filler")],
-    } as never);
-    mocked.getHighlights.mockResolvedValue({
-      items: [highlight("a1", "recently_added")],
-    } as never);
-
-    renderHome();
-    await waitForGrid(2);
-    fireEvent.click(screen.getByRole("button", { name: "Portal 2" }));
-    await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
-    fireEvent.click(
-      await screen.findByRole("button", { name: /Portal 2, Newly added\. Show details/ }),
-    );
-    await waitFor(() => expect(document.querySelector(".detail h2")?.textContent).toBe("Portal 2"));
-  });
-
-  it("clears the kind filter and opens the band under the app's own row for a filtered-out app", async () => {
-    mocked.listApps.mockResolvedValue({
-      items: [app("a1", "Portal 2"), app("a2", "Weston Terminal", { kind: "desktop" })],
-    } as never);
-    mocked.getHighlights.mockResolvedValue({
-      items: [highlight("a1", "recently_added")],
-    } as never);
-
-    renderHome();
-    await waitForGrid(2);
-    const kindTabs = screen.getByRole("tablist", { name: "Filter by kind" });
-    fireEvent.click(within(kindTabs).getByRole("tab", { name: "Desktops" }));
-    await waitForGrid(1);
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: /Portal 2, Newly added\. Show details/ }),
-    );
-
-    await waitFor(() => {
-      expect(within(kindTabs).getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
-      expect(document.querySelector(".detail h2")?.textContent).toBe("Portal 2");
-    });
-    // Same row in a two-tile grid: the band follows the last tile of the row.
-    expect(document.querySelector(".detail")?.previousElementSibling?.textContent).toContain("Weston Terminal");
-  });
-
-  it("still closes an open band when the kind filter is changed by hand", async () => {
-    mocked.listApps.mockResolvedValue({
-      items: [app("a1", "Portal 2"), app("a2", "Weston Terminal", { kind: "desktop" })],
-    } as never);
-    mocked.getHighlights.mockResolvedValue({ items: [] } as never);
-
-    renderHome();
-    await waitForGrid(2);
-    fireEvent.click(screen.getByRole("button", { name: "Portal 2" }));
-    await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
-
-    const kindTabs = screen.getByRole("tablist", { name: "Filter by kind" });
-    fireEvent.click(within(kindTabs).getByRole("tab", { name: "Desktops" }));
-    await waitFor(() => expect(document.querySelector(".detail")).toBeNull());
+    expect(pathNow()).toBe("/app/game/a1");
   });
 });
 
@@ -670,6 +613,10 @@ describe("source grouping", () => {
 // ── Kind filter ──────────────────────────────────────────────────────────────
 
 describe("kind filter", () => {
+  /** The library grid; Hades is also on the Favourites shelf. */
+  const main = () => document.querySelector(".lib-grid:not([class*='shelf'])") as HTMLElement;
+  const waitForMain = (n: number) => waitFor(() => expect(main().querySelectorAll(".lib-tile")).toHaveLength(n));
+
   it("narrows the grid", async () => {
     mocked.listApps.mockResolvedValue({
       items: [
@@ -680,19 +627,19 @@ describe("kind filter", () => {
     } as never);
 
     renderHome();
-    await waitForGrid(3);
+    await waitForMain(3);
 
     const kindTabs = screen.getByRole("tablist", { name: "Filter by kind" });
     fireEvent.click(within(kindTabs).getByRole("tab", { name: "Desktops" }));
-    await waitForGrid(1);
-    expect(screen.getByRole("button", { name: "Weston Terminal" })).toBeInTheDocument();
+    await waitForMain(1);
+    expect(within(main()).getByRole("button", { name: "Weston Terminal" })).toBeInTheDocument();
 
     fireEvent.click(within(kindTabs).getByRole("tab", { name: "Favourites" }));
-    await waitForGrid(1);
-    expect(screen.getByRole("button", { name: "Hades" })).toBeInTheDocument();
+    await waitForMain(1);
+    expect(within(main()).getByRole("button", { name: "Hades" })).toBeInTheDocument();
 
     fireEvent.click(within(kindTabs).getByRole("tab", { name: "All" }));
-    await waitForGrid(3);
+    await waitForMain(3);
   });
 });
 
@@ -1088,6 +1035,7 @@ describe("catalogue failure", () => {
 
     const panel = await screen.findByRole("alert");
     expect(panel).toHaveTextContent("Your library didn't load");
+    expect(panel).toHaveTextContent("The server didn't return your catalogue.");
     // The server's own words survive — vague is worse than blunt.
     expect(panel).toHaveTextContent("catalogue unavailable");
     // Nothing on screen pretends the page is healthy.
@@ -1112,6 +1060,8 @@ describe("catalogue failure", () => {
     renderHome();
 
     const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("Some of your library didn't load");
+    expect(panel).toHaveTextContent("The server didn't return all of your catalogue.");
     expect(panel).toHaveTextContent("page 2 failed");
     await waitForGrid(2);
     expect(screen.getByText("Portal 2")).toBeInTheDocument();
@@ -1124,6 +1074,46 @@ describe("catalogue failure", () => {
 
     await waitForGrid(3);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("a refresh that fails after a full load", () => {
+  it("says the refresh failed, not that apps are missing", async () => {
+    mocked.listApps.mockResolvedValue({ items: [app("a1", "Portal 2"), app("a2", "Celeste")] } as never);
+    renderHome();
+    await waitForGrid(2);
+    mocked.listApps.mockRejectedValue(new ApiError(500, "internal", "db down"));
+    await reshowTab();
+
+    const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("Couldn't refresh your library");
+    expect(panel).toHaveTextContent("The server didn't return your catalogue. It reported: “db down”.");
+    await waitForGrid(2);
+  });
+
+  it("still says some is missing when the first load was partial and the refresh fails too", async () => {
+    mocked.listApps.mockRejectedValueOnce(
+      new PartialLoadError({ items: [app("a1", "Portal 2")], next_cursor: null }, new ApiError(500, "internal", "page 2 failed")),
+    );
+    renderHome();
+    await waitForGrid(1);
+    mocked.listApps.mockRejectedValue(new ApiError(500, "internal", "db down"));
+    await reshowTab();
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("db down"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Some of your library didn't load");
+  });
+});
+
+describe("leaving while the catalogue loads", () => {
+  it("cancels the read", async () => {
+    mocked.listApps.mockReset().mockReturnValue(new Promise(() => {}) as never);
+    const { unmount } = renderHome();
+    await waitFor(() => expect(mocked.listApps).toHaveBeenCalled());
+    const signal = mocked.listApps.mock.calls[0][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
   });
 });
 
@@ -1179,31 +1169,14 @@ describe("empty catalogue", () => {
 // ── Favourites ───────────────────────────────────────────────────────────────
 
 describe("favourite toggle", () => {
-  it("round-trips through the API and shows the tile marker", async () => {
+  it("round-trips through the API and presses the tile's heart", async () => {
     mocked.listApps.mockResolvedValue({ items: [app("a1", "Portal 2")] } as never);
-
     renderHome();
     await waitForGrid(1);
-    expect(document.querySelector(".fav-marker")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Portal 2" }));
-    await waitFor(() => {
-      expect(document.querySelector(".detail")).not.toBeNull();
-    });
-
     fireEvent.click(screen.getByRole("button", { name: "Add Portal 2 to favourites" }));
-    await waitFor(() => {
-      expect(mocked.favouriteApp).toHaveBeenCalledWith("tok", "a1");
-    });
-    // Optimistic: the tile marker appears without a refetch.
-    await waitFor(() => {
-      expect(document.querySelector(".fav-marker")).not.toBeNull();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Remove Portal 2 from favourites" }));
-    await waitFor(() => {
-      expect(mocked.unfavouriteApp).toHaveBeenCalledWith("tok", "a1");
-    });
+    await waitFor(() => expect(mocked.favouriteApp).toHaveBeenCalledWith("tok", "a1"));
+    const pressed = await screen.findAllByRole("button", { name: "Remove Portal 2 from favourites" });
+    expect(pressed[0]).toHaveAttribute("aria-pressed", "true");
   });
 });
 

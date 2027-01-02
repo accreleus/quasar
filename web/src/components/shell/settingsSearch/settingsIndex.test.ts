@@ -40,16 +40,6 @@ describe("settings search", () => {
     expect(hit[0]).toMatchObject({ label: "iPhone · Safari", target: { sel: "#os-dev-d1" } });
   });
 
-  it("finds the Classic layout switch by the words people type", () => {
-    for (const q of ["classic", "layout", "old design", "previous design", "turn off new design"]) {
-      expect(labels(q), q).toContain("Classic layout");
-    }
-    expect(searchSettings("classic", ACCOUNT_SETTINGS)[0]).toMatchObject({
-      to: "/app/account/appearance",
-      target: { sel: "#classic-layout" },
-    });
-  });
-
   it("finds the Region section and its timezone setting", () => {
     expect(labels("timezone")[0]).toBe("Timezone");
     expect(labels("clock")).toEqual(expect.arrayContaining(["Region", "Timezone"]));
@@ -80,7 +70,7 @@ describe("palette order: the current place first", () => {
   it("account with no query lists the sections first", () => {
     const g = arrangeWithSettings(searchPalette("", sources), "", placeOf("/app/account", ADMIN));
     expect(titles(g)).toEqual(["Settings", "Actions"]);
-    expect(g[0].items.map((i) => i.label)).toEqual(["Profile", "Stream quality", "Region", "Input", "In-session overlay", "Home", "Appearance", "Devices", "Password", "Storage", "My sessions"]);
+    expect(g[0].items.map((i) => i.label)).toEqual(["Profile", "Stream quality", "Region", "Input", "In-session overlay", "Home", "Devices", "Password", "Storage", "My sessions"]);
   });
 
   it("home: games, then Settings", () => {

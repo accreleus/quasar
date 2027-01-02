@@ -70,6 +70,12 @@ type LifecycleEvents interface {
 	AgentLifecycle(ctx context.Context, hostID string, m SessionLifecycleMsg)
 }
 
+// MediaClientEvents is the optional Events extension that takes media_client
+// reports (amendment 121).
+type MediaClientEvents interface {
+	AgentMediaClient(ctx context.Context, hostID string, m MediaClientMsg)
+}
+
 // noopEvents is used when no coordinator is wired (e.g. focused tests).
 type noopEvents struct{}
 

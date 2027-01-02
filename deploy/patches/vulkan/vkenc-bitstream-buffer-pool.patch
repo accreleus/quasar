@@ -1,7 +1,8 @@
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
+index 7366160a..e0caa945 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
-@@ -64,6 +64,10 @@
+@@ -64,6 +64,10 @@ struct _GstVulkanEncoderPrivate
    gboolean started;
    gboolean session_reset;
  
@@ -12,7 +13,7 @@ diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-privat
    /* PATCH (intra-refresh): request set before start via
     * gst_vulkan_encoder_set_intra_refresh(); mode/cycle negotiated in start(). */
    gboolean intra_refresh_requested;
-@@ -125,6 +129,7 @@
+@@ -125,6 +129,7 @@ gst_vulkan_encoder_finalize (GObject * object)
      priv->callbacks_notify = NULL;
    }
  
@@ -20,7 +21,7 @@ diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-privat
    gst_clear_object (&self->queue);
  
    G_OBJECT_CLASS (parent_class)->finalize (object);
-@@ -209,6 +214,227 @@
+@@ -209,6 +214,227 @@ gst_vulkan_encoder_new_video_session_parameters (GstVulkanEncoder * self,
        priv->vk.DestroyVideoSessionParameters);
  }
  
@@ -132,8 +133,8 @@ diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-privat
 + * gst_vulkan_encoder_encode() stamps the byte count it produced on
 + * GST_BUFFER_OFFSET_END before handing the buffer back, and by induction every
 + * byte at or above that offset is still zero: the buffer starts out zeroed, the
-+ * headers are written below pic->offset and the encoder writes up to
-+ * pic->offset + data_size, which is exactly the stamped value. The floor covers
++ * headers are written below pic->bitstream_header_size and the encoder writes up to
++ * pic->bitstream_header_size + data_size, which is exactly the stamped value. The floor covers
 + * the case where the next frame's header region is longer than the previous
 + * frame's whole bitstream, and any driver padding written past the reported
 + * byte count. A buffer released without that stamp (an encode that failed part
@@ -248,7 +249,7 @@ diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-privat
  /**
   * gst_vulkan_encode_picture_init:
   * @pic: the #GstVulkanEncoderPicture to initialize
-@@ -249,10 +475,33 @@
+@@ -252,10 +478,33 @@ gst_vulkan_encoder_picture_init (GstVulkanEncoderPicture * pic,
        return FALSE;
    }
    pic->in_buffer = gst_buffer_ref (in_buffer);
@@ -285,7 +286,7 @@ diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-privat
      gst_clear_buffer (&pic->dpb_buffer);
      return FALSE;
    }
-@@ -467,6 +716,13 @@
+@@ -473,6 +722,13 @@ gst_vulkan_encoder_stop (GstVulkanEncoder * self)
    gst_clear_buffer (&priv->layered_buffer);
    gst_clear_object (&priv->dpb_pool);
  
@@ -299,17 +300,18 @@ diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-privat
    /* PATCH (output-state-on-resize): priv->slots[] holds BORROWED pointers to
     * pictures whose DPB images come from the pool just destroyed above. Every
     * picture should already have been released through
-@@ -1421,9 +1677,45 @@
+@@ -1464,10 +1720,45 @@ gst_vulkan_encoder_encode (GstVulkanEncoder * self, GstVideoInfo * info,
      goto bail;
    }
    if (encode_res->status == VK_QUERY_RESULT_STATUS_COMPLETE_KHR) {
-+    gsize out_size = encode_res->data_size + pic->offset;
+-    guint64 buffer_size = encode_res->data_size + pic->bitstream_header_size;
++    gsize out_size = encode_res->data_size + pic->bitstream_header_size;
 +    GstBuffer *out;
 +    GstMapInfo map;
 +
      GST_INFO_OBJECT (self, "The frame %p has been encoded with size %"
--        G_GUINT64_FORMAT, pic, encode_res->data_size + pic->offset);
--    gst_buffer_set_size (pic->out_buffer, encode_res->data_size + pic->offset);
+-        G_GUINT64_FORMAT, pic, buffer_size);
+-    gst_buffer_set_size (pic->out_buffer, buffer_size);
 +        G_GSIZE_FORMAT, pic, out_size);
 +
 +    /* Quasar #507: hand downstream a plain copy and give the pooled Vulkan

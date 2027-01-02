@@ -68,6 +68,20 @@ describe("actionSentence", () => {
     expect(actionSentence(synced)).toBe("salty2011 synced the image catalogue");
   });
 
+  it.each([
+    ["host.policy.update", "changed policy settings on"],
+    ["host.policy.retry", "retried a settings group on"],
+    ["host.readiness_override.set", "overrode a readiness check on"],
+    ["host.readiness_override.cleared", "cleared a readiness override on"],
+    ["host.readiness_override.lapsed", "ended a readiness override no longer needed on"],
+    ["host.idle_apply.approve", "approved an idle apply on"],
+    ["host.idle_apply.cancel", "cancelled an idle apply on"],
+  ])("says what %s did to the host", (action, verb) => {
+    expect(actionSentence(item({ action, names: { [HOST]: "gpu-test" } }))).toBe(
+      `salty2011 ${verb} host gpu-test`,
+    );
+  });
+
   it("humanises an action it has never seen, rather than dropping it", () => {
     expect(actionVerb("widget.frobnicated")).toBe("widget frobnicated");
   });

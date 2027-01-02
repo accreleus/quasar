@@ -61,6 +61,7 @@ func setSessionRung(t *testing.T, pool *pgxpool.Pool, sessionID, profileID, rung
 }
 
 func TestCertHistoryRecordAndOverride(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -98,6 +99,7 @@ func TestCertHistoryRecordAndOverride(t *testing.T) {
 //     NOT its sibling that shares a codec at a different resolution. A codec-only
 //     key cannot express that, and decode failure IS resolution-dependent.
 func TestRungFailuresLegacyAndRungLevelTogether(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -190,6 +192,7 @@ func TestRungFailuresLegacyAndRungLevelTogether(t *testing.T) {
 // TestProfileLevelFailStillBlocksEligibility — a presentation-side (” codec)
 // fail is codec- and resolution-independent and still blanks the whole chain.
 func TestProfileLevelFailStillBlocksEligibility(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -217,6 +220,7 @@ func TestProfileLevelFailStillBlocksEligibility(t *testing.T) {
 // RESOLVED RUNG (UI-P4 grain), the launch profile stays eligible, and the
 // resolver's clamp-4 input reflects it.
 func TestEvaluateClientHealthCodecScopedFail(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -256,6 +260,7 @@ func TestEvaluateClientHealthCodecScopedFail(t *testing.T) {
 }
 
 func TestEvaluateClientHealthRecordsFailAndRecovers(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -306,6 +311,7 @@ func TestEvaluateClientHealthRecordsFailAndRecovers(t *testing.T) {
 // the FLOOR h264 rung blanked every chain whose floor it was, hiding HEVC and
 // AV1 rungs the device decodes fine.
 func TestProfileFailuresBlockOnlyTheFailedRung(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -361,16 +367,18 @@ func seedClientRun(t *testing.T, coord *Coordinator, sessionID string, run clien
 
 // mustProfileFailures and mustRungFailures fail the test on a store error, so a
 // negative assertion can never pass on an empty map from a failed read.
-// mustProfileFailures merges eligibility's chain and rung sets; fixtures never
-// share an id between a chain and a rung.
+// mustProfileFailures merges every active fail, retry-due chains included;
+// fixtures never share an id between a chain and a rung.
 func mustProfileFailures(t *testing.T, store *Store, userID, deviceKey string) map[string]bool {
 	t.Helper()
-	m, rungs, err := store.ProfileFailures(context.Background(), userID, deviceKey)
+	m, rungs, retryDue, err := store.ProfileFailures(context.Background(), userID, deviceKey)
 	if err != nil {
 		t.Fatalf("profile failures: %v", err)
 	}
-	for id := range rungs {
-		m[id] = true
+	for _, set := range []map[string]bool{rungs, retryDue} {
+		for id := range set {
+			m[id] = true
+		}
 	}
 	return m
 }
@@ -397,6 +405,7 @@ func mustGetLaunchProfile(t *testing.T, store *Store, id string) profile.LaunchP
 // #610: a sample with no class is a window the browser could not measure. It
 // clears the run, so a smooth before and a smooth after it cannot add up to a pass.
 func TestEvaluateClientHealthUnclassifiedSampleClearsRun(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -426,6 +435,7 @@ func TestEvaluateClientHealthUnclassifiedSampleClearsRun(t *testing.T) {
 }
 
 func TestEvaluateClientHealthHiddenNeverRecords(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, coord, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -465,6 +475,7 @@ func appleTVChains(t *testing.T, pool *pgxpool.Pool) {
 // launch streams HEVC. An explicit codec is judged on that codec alone. A device
 // that decodes only H.264 is refused, as before.
 func TestH264FailKeepsOtherCodecsLaunchable(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		hevc     bool
@@ -536,6 +547,7 @@ func TestH264FailKeepsOtherCodecsLaunchable(t *testing.T) {
 // subtest asserts on its own: the real fallback pass, a pass at another frame
 // rate, and a pass stamped the same instant as the fail.
 func TestOtherCodecPassNeverClearsAFail(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*Store, *Coordinator, *pgxpool.Pool, seedIDs, profile.LaunchProfile) {
 		pool := testDB(t)
 		store, coord, _ := newCoord(t, pool)
@@ -652,6 +664,7 @@ func TestOtherCodecPassNeverClearsAFail(t *testing.T) {
 // certifies nothing about that rung, pass or fail, and a smooth run there leaves
 // a pre-existing fail intact.
 func TestCertSkippedWhenSessionDimsDifferFromRung(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		set   string
@@ -697,6 +710,7 @@ func TestCertSkippedWhenSessionDimsDifferFromRung(t *testing.T) {
 // or a browser decoding another codec makes the session's verdict about some
 // other stream, so nothing is written; and a size change restarts the window.
 func TestLiveStreamChangeRecordsNothing(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		change func(t *testing.T, coord *Coordinator, pool *pgxpool.Pool, sessionID string)
@@ -741,6 +755,7 @@ func TestLiveStreamChangeRecordsNothing(t *testing.T) {
 // fail bans that chain's rungs of the codec in eligibility AND in clamp 4 on any
 // chain that shares one of those rungs (review F2b).
 func TestLegacyFailBansTheSameRungsEverywhere(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
@@ -779,6 +794,7 @@ func TestLegacyFailBansTheSameRungsEverywhere(t *testing.T) {
 // TestFailExpires — a fail stops counting after ClientPerfFailureExpiry, in
 // eligibility and in clamp 4 alike, without the row being deleted.
 func TestFailExpires(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		age   time.Duration
@@ -824,6 +840,64 @@ func TestFailExpires(t *testing.T) {
 	}
 }
 
+// TestPresentationFailRetry (#1830): past PresentationRetryAfter a presentation
+// fail stops hiding its chain while a decode fail keeps its ban; a failed retry
+// hides the chain again and a smooth one clears it.
+func TestPresentationFailRetry(t *testing.T) {
+	t.Parallel()
+	pool := testDB(t)
+	store, coord, _ := newCoord(t, pool)
+	s := seed(t, pool, 4)
+	ctx := context.Background()
+	appleTVChains(t, pool)
+	const chain, rung = "1080p60", "1080p60-h264"
+
+	check := func(when string, wantHidden, wantRetry bool) {
+		t.Helper()
+		chains, rungs, retryDue, err := store.ProfileFailures(ctx, s.userID, "dev-1")
+		if err != nil {
+			t.Fatalf("%s: profile failures: %v", when, err)
+		}
+		if chains[chain] != wantHidden || retryDue[chain] != wantRetry {
+			t.Errorf("%s: hidden %v, retry due %v; want %v, %v", when, chains[chain], retryDue[chain], wantHidden, wantRetry)
+		}
+		if !rungs[rung] || retryDue[rung] {
+			t.Errorf("%s: decode fail must stay banned, got rungs %v, retry due %v", when, rungs, retryDue)
+		}
+	}
+	age := func(d time.Duration) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now() - $1::interval`, d.String()); err != nil {
+			t.Fatalf("age rows: %v", err)
+		}
+	}
+	// One verdict of a real session on the chain, through the evaluator.
+	play := func(class string, sustained time.Duration) {
+		t.Helper()
+		sess := runningProfileSession(t, store, pool, s, chain)
+		now := time.Now()
+		seedClientRun(t, coord, sess.ID, clientHealthRun{class: class, since: now.Add(-sustained - time.Second), last: now})
+		coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: class, DeviceKey: "dev-1"})
+	}
+
+	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", rung, "h264", outcomeFail, strptr("decode_degrading")); err != nil {
+		t.Fatalf("record decode fail: %v", err)
+	}
+	play(ClientHealthPresentation, clientDegradeSustainFor)
+	check("fresh", true, false)
+	age(PresentationRetryAfter - time.Hour)
+	check("inside the period", true, false)
+	age(PresentationRetryAfter + time.Hour)
+	check("past the period", false, true)
+	play(ClientHealthPresentation, clientDegradeSustainFor)
+	check("failed retry", true, false)
+	age(PresentationRetryAfter + time.Hour)
+	play(ClientHealthSmooth, clientSmoothSustainFor)
+	if chains, _, retryDue, err := store.ProfileFailures(ctx, s.userID, "dev-1"); err != nil || chains[chain] || retryDue[chain] {
+		t.Errorf("smooth retry: hidden %v, retry due %v, err %v; want the fail cleared", chains[chain], retryDue[chain], err)
+	}
+}
+
 // TestEvaluateClientHealthPresentationHostShortGuard (#1828) — a sustained
 // presentation_degrading run still flips health_state/reason for the banner,
 // but skips the user_device_profile_history write (and logs one Info line) when
@@ -831,6 +905,7 @@ func TestFailExpires(t *testing.T) {
 // 0.9 × launched fps. Healthy samples in that window still record the fail, and
 // decode-side fails are untouched.
 func TestEvaluateClientHealthPresentationHostShortGuard(t *testing.T) {
+	t.Parallel()
 	t.Run("short agent samples suppress history write but keep state flip", func(t *testing.T) {
 		pool := testDB(t)
 		store := NewStore(pool)

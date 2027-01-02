@@ -130,6 +130,9 @@ func alignAt(samples []Sample, events []Event, clock *Clock, now time.Time) Alig
 	return out
 }
 
+// ToHost puts one client-clock instant on the host clock, unrounded.
+func (c Clock) ToHost(clientMs float64) float64 { return clientMs + c.ClientOffsetMs }
+
 func roundHalfAway(f float64) float64 {
 	if f < 0 {
 		return -roundHalfAway(-f)

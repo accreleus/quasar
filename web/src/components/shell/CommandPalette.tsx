@@ -22,13 +22,11 @@
 
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useMatch, useNavigate } from "react-router-dom";
 import { useAuth } from "../../auth/context";
 import { useTheme } from "../../settings/ThemeContext";
 import { IconSearch, ShellIcon } from "../icons";
 import {
-  palettePlaceholder,
-  paletteScope,
   searchPalette,
   type PaletteApp,
   type PaletteHost,
@@ -46,7 +44,6 @@ import {
 } from "./settingsSearch/settingsIndex";
 import { useDeviceSettings } from "./settingsSearch/useDeviceSettings";
 import { searchPaletteFuzzy } from "./paletteGames";
-import { useNewDesign, useNewSearch } from "../../settings/OverlayPreferencesContext";
 import { useLibraryExtras } from "../../pages/app/library/libraryExtras";
 
 /** One frozen empty list for every absent source, so an omitted prop does not
@@ -85,41 +82,32 @@ export function CommandPalette({
   /** Whatever had focus when the palette opened, owed it back on close. */
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
-  // Settings seam: settings join the results, the current place's first. It
-  // follows the stored choice (useNewSearch), so the console keeps it; the
-  // fuzzy game search is the redesigned library's and follows useNewDesign.
-  const newDesign = useNewDesign();
-  const newSearch = useNewSearch();
+  // Settings join the results, the current place's first. The fuzzy game search
+  // is the user area's; the console matches substrings.
+  const inAdmin = useMatch("/admin/*") !== null;
   const extras = useLibraryExtras();
   const { pathname, key: locationKey } = useLocation();
   useCancelRevealOnNavigation();
-  const place = newSearch ? placeOf(pathname, isAdmin) : null;
-  const devices = useDeviceSettings(open && place !== null && place.kind !== "admin");
+  const place = placeOf(pathname, isAdmin);
+  const devices = useDeviceSettings(open && place.kind !== "admin");
   const shippedGroups = useMemo(
     () =>
-      (newDesign ? (q: string, s: Parameters<typeof searchPalette>[1]) => searchPaletteFuzzy(q, s, extras) : searchPalette)(query, {
+      (inAdmin ? searchPalette : (q: string, s: Parameters<typeof searchPalette>[1]) => searchPaletteFuzzy(q, s, extras))(query, {
         hosts: hosts ?? NONE,
         sessions: sessions ?? NONE,
         apps: apps ?? NONE,
         users: users ?? NONE,
         isAdmin,
       }),
-    [query, hosts, sessions, apps, users, isAdmin, newDesign, extras],
+    [query, hosts, sessions, apps, users, isAdmin, inAdmin, extras],
   );
-  const placeKey = place ? JSON.stringify(place) : "";
+  const placeKey = JSON.stringify(place);
   const groups = useMemo(
-    () => (place ? arrangeWithSettings(shippedGroups, query, place, devices) : shippedGroups),
+    () => arrangeWithSettings(shippedGroups, query, place, devices),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `place` is rebuilt each render; placeKey is its value
     [shippedGroups, query, placeKey, devices],
   );
-  // Derived from the sources actually handed down, not from the role alone —
-  // see paletteScope. The account area gets the same palette with a shorter
-  // promise, rather than an advert for three lists it does not hold.
-  const placeholder = useMemo(
-    () => (place ? settingsPlaceholder(place.kind) : palettePlaceholder(paletteScope({ isAdmin, hosts, sessions, apps, users }))),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- place.kind is the only part of `place` read
-    [isAdmin, hosts, sessions, apps, users, place?.kind],
-  );
+  const placeholder = settingsPlaceholder(place.kind);
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
   // Clamped rather than reset: the list shrinks under the cursor as you type.
   const selected = Math.min(sel, Math.max(flat.length - 1, 0));
@@ -208,7 +196,7 @@ export function CommandPalette({
 
   return createPortal(
     <div
-      className={place ? "scrim scrim-top ss-sheet" : "scrim scrim-top"}
+      className="scrim scrim-top ss-sheet"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onOpenChange(false);
       }}

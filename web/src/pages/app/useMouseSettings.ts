@@ -12,10 +12,10 @@ const NOT_LOADED = { input: null, apps: [] as App[] };
 export function useMouseSettings(appId: string | undefined): MouseSettings {
   const res = useResource<{ input: RegionInputWire | null; apps: App[] }>({
     label: "your mouse settings",
-    fetch: async ({ token }) => {
+    fetch: async ({ token, signal }) => {
       const [input, apps] = await Promise.all([
         getRegionInput(token).catch(() => null),
-        listApps(token).then(
+        listApps(token, signal).then(
           (r) => r.items,
           (err: unknown) =>
             err instanceof PartialLoadError ? (err.data as AppsResponse).items : ([] as App[]),

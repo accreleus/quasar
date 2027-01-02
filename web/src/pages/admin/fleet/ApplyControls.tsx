@@ -23,7 +23,14 @@ import { ResourceStates } from "../../../components/ResourceStates";
 import { relativeTime } from "../../../lib/format/relativeTime";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
-import { attemptStateText, failureText, releaseLabel, shortDigest, attemptKindText } from "./releasesCopy";
+import {
+  attemptKindText,
+  attemptStateText,
+  failureText,
+  isRolledBack,
+  releaseLabel,
+  shortDigest,
+} from "./releasesCopy";
 
 /** The open attempt for one target — null host_id is the control plane. */
 export function attemptForTarget(
@@ -36,19 +43,20 @@ export function attemptForTarget(
 
 export function AttemptProgress({ attempt }: { attempt: PlatformApplyAttempt }) {
   const waiting = attempt.state === "waiting_sessions";
+  const ended = isRolledBack(attempt.reason) ? "neutral" : "danger";
   return (
-    <span>
-      <Chip variant={attempt.state === "failed" ? "danger" : "info"}>
-        {attemptStateText(attempt.state)}
-      </Chip>{" "}
+    <span className="attempt-progress">
+      <Chip variant={attempt.state === "failed" ? ended : "info"}>
+        {attemptStateText(attempt.state, attempt.reason)}
+      </Chip>
       {waiting && attempt.sessions_remaining != null && (
-        <span className="muted">
+        <span className="muted ml2">
           waiting on {attempt.sessions_remaining} session
           {attempt.sessions_remaining === 1 ? "" : "s"}
         </span>
       )}
       {attempt.state === "failed" && attempt.reason && (
-        <span className="muted"> {failureText(attempt.reason)}</span>
+        <span className="muted ml2">{failureText(attempt.reason)}</span>
       )}
     </span>
   );
@@ -122,7 +130,7 @@ export function ApplyConfirmModal({
         Move <b>{name}</b> to <b>{releaseLabel(release)}</b>. The host stops taking new sessions
         while it updates, and returns to service afterwards.
       </p>
-      <label className="rowflex">
+      <label className="check">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
         <span>{forceLabel}</span>
       </label>
@@ -234,7 +242,7 @@ function ApplyHistoryRow({
         <span className="hint rel-history-failed">{status}</span>
       ) : (
         <span className="hint">
-          <span>{attemptKindText(a.kind)}</span> · {attemptStateText(a.state)}
+          <span>{attemptKindText(a.kind)}</span> · {attemptStateText(a.state, a.reason)}
           {a.reason && ` · ${failureText(a.reason)}`}
         </span>
       )}

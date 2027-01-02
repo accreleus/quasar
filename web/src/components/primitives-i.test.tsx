@@ -8,7 +8,8 @@ import { render, screen, fireEvent } from "@testing-library/react";
 
 import { Button } from "./Button";
 import { SegmentedControl } from "./SegmentedControl";
-import { TextField, SelectField, TextareaField, Switch, Checkbox, SearchInput } from "./TextField";
+import { Switch } from "./Switch";
+import { TextField, SelectField, TextareaField, Checkbox, SearchInput } from "./TextField";
 import { Chip, LiveDot } from "./Chip";
 import { Card, Panel } from "./Card";
 

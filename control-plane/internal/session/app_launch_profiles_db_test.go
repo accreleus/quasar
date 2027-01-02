@@ -70,6 +70,7 @@ func strPtr(s string) *string { return &s }
 // refuses an override). See handler.go for why not 400, why not 403, and why it
 // carries its own code rather than the generic `conflict`.
 func TestPostSessionsRejectsProfileOutsideAppAllowList(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store, _ := newStopServer(t, pool)
 	ctx := context.Background()
@@ -167,6 +168,7 @@ func TestPostSessionsRejectsProfileOutsideAppAllowList(t *testing.T) {
 // not weaken the rule above — but it is behaviour worth pinning so a future
 // change cannot flip it silently in either direction.
 func TestLaunchAllowListAdminBypass(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -213,6 +215,7 @@ func TestLaunchAllowListAdminBypass(t *testing.T) {
 // for" on BOTH paths: the explicit profile_id and the implicit
 // no-profile_id resolution.
 func TestEmptyAllowListBehavesExactlyAsBefore(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -258,6 +261,7 @@ func TestEmptyAllowListBehavesExactlyAsBefore(t *testing.T) {
 // what makes the admin UI's disabled "Default" checkbox true rather than
 // decorative.
 func TestAppDefaultAlwaysLaunchableEvenWhenNotListed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -288,6 +292,7 @@ func TestAppDefaultAlwaysLaunchableEvenWhenNotListed(t *testing.T) {
 // account/global default decides, so a leftover apps.default_profile_id is NOT
 // this app's default and must not widen the allow-list by one.
 func TestInheritAppDoesNotImplicitlyIncludeStaleDefault(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -308,6 +313,7 @@ func TestInheritAppDoesNotImplicitlyIncludeStaleDefault(t *testing.T) {
 // so no allow-list can apply. Mirrored server-side — a row that somehow exists
 // (hand-edited, or written before a policy change) must not take effect.
 func TestForceAppIgnoresAllowList(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -342,6 +348,7 @@ func TestForceAppIgnoresAllowList(t *testing.T) {
 // identity hit this launching the pinned `--profile 1080p60` against
 // Quasar Benchapp, which was forced to 1080p60).
 func TestForceAppAllowsExplicitRequestMatchingItsOwnDefault(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -363,6 +370,7 @@ func TestForceAppAllowsExplicitRequestMatchingItsOwnDefault(t *testing.T) {
 // narrow — a profile_id that differs from the `force` pin is a genuine
 // override attempt and must still 409, exactly as before.
 func TestForceAppStillRejectsExplicitDifferentProfile(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -385,6 +393,7 @@ func TestForceAppStillRejectsExplicitDifferentProfile(t *testing.T) {
 // used, or the implicit path would silently grant what the explicit path is
 // rejected for.
 func TestAllowListConstrainsImplicitResolution(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
@@ -415,6 +424,7 @@ func TestAllowListConstrainsImplicitResolution(t *testing.T) {
 // unaffected by this — see the migration header for why an allow-list entry is
 // not one of them.
 func TestAllowListCascadesOnLaunchProfileDelete(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
@@ -456,6 +466,7 @@ func TestAllowListCascadesOnLaunchProfileDelete(t *testing.T) {
 // TestAppDeleteCascadesAllowList: the other side of the join. Deleting an app
 // takes its allow-list with it — the rows have no meaning without the app.
 func TestAppDeleteCascadesAllowList(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 
@@ -479,6 +490,7 @@ func TestAppDeleteCascadesAllowList(t *testing.T) {
 // a client never has to intersect anything. Without the parameter the response
 // is the full catalogue, byte-for-byte the pre-UI-P5 behaviour.
 func TestMeProfilesFilteredByAppID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, _, _ := newStopServer(t, pool)
 	ctx := context.Background()
@@ -547,6 +559,7 @@ func stopSessionRow(t *testing.T, pool *pgxpool.Pool, sessionID string) {
 // TestNewAppProfileRestrictionRules covers the policy/default folding without a
 // database, so the rules are readable in one place.
 func TestNewAppProfileRestrictionRules(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		policy     string

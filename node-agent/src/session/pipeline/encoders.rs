@@ -243,6 +243,9 @@ pub(super) fn make_openh264_encoder(
 /// bursting the bitstream into WebRTC congestion control (the #68 family). `fps=0`
 /// ⇒ full bitrate (no div-by-zero); never returns 0, which the encoder reads as
 /// "auto-calculate".
+///
+/// Inert on VA: GStreamer 1.28.8 discards a `cpb-size` below half the bitrate and uses two
+/// seconds of bitrate instead (`_calculate_bitrate_hrd`, the same in H.264, H.265 and AV1).
 pub(super) fn cpb_size_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     if fps == 0 {
         return bitrate_kbps;

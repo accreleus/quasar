@@ -86,7 +86,7 @@ fn build_and_run(
     report: &mut ProbeReport,
 ) -> Result<()> {
     // Same env-derived config production builds; only codec and size are substituted.
-    let mut cfg = SessionConfig::from_env(true, None);
+    let mut cfg = SessionConfig::from_env(true);
     cfg.stream.codec = codec;
     cfg.stream.width = width;
     cfg.stream.height = height;

@@ -555,7 +555,7 @@ pub fn run(request: &MediaProbeRequest) -> ProbeVerdict {
 
     // The compositor source, not `use_test_src`: the probe exists to prove the compositor
     // arm the session builds.
-    let mut cfg = SessionConfig::from_env(false, None);
+    let mut cfg = SessionConfig::from_env(false);
     cfg.stream.codec = codec;
     cfg.stream.width = request.width;
     cfg.stream.height = request.height;
@@ -1540,26 +1540,13 @@ mod tests {
             missing.push("a directory at $XDG_RUNTIME_DIR");
         }
         if !missing.is_empty() {
-            if std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_some() {
-                panic!(
-                    "the media probe's software path cannot run: {missing:?} missing, and \
-                     QUASAR_REQUIRE_LIVE_WEBRTC is set"
-                );
-            }
-            // Past libtest's capture, like the live WebRTC tests' skip: a skip nobody sees
-            // reads as a pass.
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP — session::probe_media (#289): the media probe's software-path test did \
-                 NOT run, {missing:?} missing; it runs in the quasar-agent-dev container"
-            );
+            crate::session::pipeline::live_skip(&format!("the media probe lacks {missing:?}"));
             return None;
         }
 
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let request = MediaProbeRequest::default();
-        let mut cfg = SessionConfig::from_env(false, None);
+        let mut cfg = SessionConfig::from_env(false);
         cfg.encoder = crate::session::EncoderChoice::Openh264;
         cfg.configured_encoder = cfg.encoder;
         cfg.render_node = "software".into();

@@ -70,6 +70,7 @@ type conn struct {
 	adoptRestreamV1           bool
 	adoptRestreamTransportV1  bool
 	sessionLifecycleV1        bool
+	mediaClientV1             bool
 	compatToolsV1             bool
 	policyTyped               bool
 	consoleReports            atomic.Int32 // capacity reports carrying console_capabilities
@@ -90,6 +91,7 @@ type conn struct {
 	policyInventorySuperseded map[string]bool // replaced on this connection while a page could still be on the wire
 	policyAdoptionOwed        bool            // an adopted journal whose inventory request is not queued yet
 	rh05RestartEntries        []hostcfg.JournalInventoryEntry
+	policyJournaled           map[hostcfg.JournaledCandidate]bool // every entry of this inventory, bounded by maxPolicyInventoryEntries
 	rh05Snapshots             map[string]hostcfg.PolicySnapshot
 	policyActiveSnapshots     atomic.Pointer[map[string]hostcfg.PolicySnapshot]
 	policyOutstanding         map[string]ConfigPolicyStateMsg

@@ -54,9 +54,9 @@ export function useOverviewData(): OverviewResource {
       label: "overview",
       pollMs: OVERVIEW_POLL_MS,
       initialData: EMPTY,
-      fetch: async ({ token }) => {
+      fetch: async ({ token, signal }) => {
         const [users, invites, failed, activity] = await Promise.all([
-          adminApi.listUsers(token),
+          adminApi.listUsers(token, undefined, signal),
           adminApi.listInvites(token, { state: "pending" }),
           // One page, newest first: only the last 15 minutes are shown, and a
           // burst of more than this many failures in that window loses the

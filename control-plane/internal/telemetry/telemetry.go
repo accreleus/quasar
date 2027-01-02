@@ -148,7 +148,8 @@ type Store interface {
 	// Window returns samples + events + clock for one bounded window. Filter.Types
 	// applies to the events only.
 	Window(ctx context.Context, sessionID string, r Range, f Filter) (Slice, error)
-	// Events returns just the events for one bounded window (the typed read).
+	// Events returns just the events for one bounded window (the typed read), never
+	// one InTrace refuses, even when Filter.Types names it.
 	Events(ctx context.Context, sessionID string, r Range, f Filter) ([]Event, error)
 	// Recent returns the bounded recent-N window of samples, newest first, both
 	// sources unless source is non-nil. Pagination is offset-cursor, matching the
@@ -163,6 +164,13 @@ type Store interface {
 	// Capture returns ONE capture by its capture_id. ErrNotFound until it lands —
 	// that 404 is the poll signal, not an error.
 	Capture(ctx context.Context, sessionID, captureID string) (Event, error)
+
+	// AppendFrames stores one chunk of per-frame records. A (View, Chunk) already held is
+	// a no-op; ErrFramesFull past MaxFrameChunks, also under concurrent calls.
+	AppendFrames(ctx context.Context, sessionID string, in FramesInput) error
+	// Frames returns the session's chunks, oldest first. Not window-bounded: a chunk's
+	// records span minutes, and there are at most MaxFrameChunks.
+	Frames(ctx context.Context, sessionID string) ([]Event, error)
 
 	// Retain applies the retention policy across every session in one pass and
 	// reports what it deleted. It is the ONLY thing in the system that deletes

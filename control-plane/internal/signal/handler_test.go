@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -20,40 +19,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/accreleus/quasar/control-plane/internal/origins"
 	"github.com/accreleus/quasar/control-plane/internal/session"
-	"github.com/accreleus/quasar/control-plane/migrations"
 )
 
 func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-// testDB connects to TEST_DATABASE_URL, migrates, and truncates. Skips when the
-// env var is absent (same pattern as the other packages).
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		DELETE FROM sessions; DELETE FROM gpus; DELETE FROM hosts;
-		DELETE FROM apps;     DELETE FROM auth_tokens; DELETE FROM users;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 // mintToken generates a random 32-byte hex token and its SHA-256 hash — mirrors
@@ -262,7 +237,7 @@ func TestTransportTokenAtSignalClose4401(t *testing.T) {
 	pool := testDB(t)
 	srv := newTestServer(t, pool)
 	sess, signaling := seedAssignedSession(t, pool)
-	transport, err := session.NewStore(pool).MintTransportToken(context.Background(), sess.ID)
+	transport, err := session.NewStore(pool).MintTransportToken(context.Background(), sess.ID, "")
 	if err != nil {
 		t.Fatalf("mint transport token: %v", err)
 	}
@@ -277,7 +252,7 @@ func TestTransportTokenAtSignalClose4401(t *testing.T) {
 	if consumed {
 		t.Error("the refused attempt consumed the transport token")
 	}
-	if _, err := session.NewStore(pool).ConsumeSignalingToken(context.Background(), signaling); err != nil {
+	if _, _, err := session.NewStore(pool).ConsumeSignalingToken(context.Background(), signaling); err != nil {
 		t.Errorf("the signaling token after the refused attempt: %v", err)
 	}
 }
@@ -359,7 +334,7 @@ func TestConsumeSignalingTokenHappyPath(t *testing.T) {
 	store := session.NewStore(pool)
 	sess, plain := seedAssignedSession(t, pool)
 
-	got, err := store.ConsumeSignalingToken(context.Background(), plain)
+	got, _, err := store.ConsumeSignalingToken(context.Background(), plain)
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
@@ -375,10 +350,10 @@ func TestConsumeSignalingTokenSingleUse(t *testing.T) {
 	_, plain := seedAssignedSession(t, pool)
 	ctx := context.Background()
 
-	if _, err := store.ConsumeSignalingToken(ctx, plain); err != nil {
+	if _, _, err := store.ConsumeSignalingToken(ctx, plain); err != nil {
 		t.Fatalf("first consume: %v", err)
 	}
-	if _, err := store.ConsumeSignalingToken(ctx, plain); !errors.Is(err, session.ErrTokenInvalid) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, plain); !errors.Is(err, session.ErrTokenInvalid) {
 		t.Fatalf("second consume: want ErrTokenInvalid, got %v", err)
 	}
 }
@@ -394,7 +369,7 @@ func TestConsumeSignalingTokenExpired(t *testing.T) {
 		`UPDATE session_tokens SET expires_at = now() - interval '1 minute'`); err != nil {
 		t.Fatalf("backdate expiry: %v", err)
 	}
-	if _, err := store.ConsumeSignalingToken(ctx, plain); !errors.Is(err, session.ErrTokenInvalid) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, plain); !errors.Is(err, session.ErrTokenInvalid) {
 		t.Fatalf("expired token: want ErrTokenInvalid, got %v", err)
 	}
 }
@@ -633,7 +608,7 @@ func TestSignalMalformedFramesConsumeOneToken(t *testing.T) {
 			if !errors.As(err, &closeErr) || closeErr.Code != tc.wantCode {
 				t.Fatalf("close = %v, want code %d", err, tc.wantCode)
 			}
-			if _, err := store.ConsumeSignalingToken(context.Background(), token); !errors.Is(err, session.ErrTokenInvalid) {
+			if _, _, err := store.ConsumeSignalingToken(context.Background(), token); !errors.Is(err, session.ErrTokenInvalid) {
 				t.Fatalf("accepted token became reusable after malformed frame: %v", err)
 			}
 		})

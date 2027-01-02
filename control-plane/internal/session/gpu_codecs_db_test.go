@@ -15,6 +15,7 @@ import (
 // encodes AV1. GPU 0 has no free slot, so an Auto launch lands on GPU 1 and must
 // resolve its rung against GPU 1's set, not the host's union.
 func TestAutoLaunchOnNarrowerGPUResolvesHEVC(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -127,6 +128,7 @@ func mustParseCodecs(t *testing.T, raw []byte) []string {
 // spec: a GPU's own set wins, NULL inherits the host's, and both NULL floors
 // at h264 — never "unknown" on the placement path.
 func TestStoreGPUCodecsInheritance(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -163,6 +165,7 @@ func TestStoreGPUCodecsInheritance(t *testing.T) {
 // Store.GPUCodecs degrades to h264, the same fail-safe HostCodecs uses for an
 // unknown host, never an error that would abort a launch.
 func TestGPUCodecsUnknownGPUFallsBackToH264(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -206,6 +209,7 @@ func gpuCodecSetNullableSQL(t *testing.T, pool *pgxpool.Pool, hostID string, gpu
 // rendering for every inheritance case, computed from the SAME raw column
 // reads so neither side can cheat by sharing state.
 func TestGPUCodecSetMatchesSQL(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -285,6 +289,7 @@ func TestGPUCodecSetMatchesSQL(t *testing.T) {
 // none, and nil ONLY when neither has ever reported (never normalised to
 // ["h264"], unlike the launch-side Store.GPUCodecs above).
 func TestGPUAvailabilityCodecs(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

@@ -376,6 +376,33 @@ func TestSharingLaunchIsRefusedByALiveSteamSessionWithoutAHold(t *testing.T) {
 	}
 }
 
+// #1880: a Steam session that ended before its host finished ending it still
+// holds the Steam home, so a sharing desktop is refused. It does not open
+// without the library.
+func TestSharingLaunchIsRefusedWhileTheSteamHomeIsHeldByAnUnfinishedTeardown(t *testing.T) {
+	f := newWarmFixture(t, 8)
+	desktop := seedDesktop(t, f, true)
+	ctx := context.Background()
+	withHomeHoldSettleWait(t, 0)
+	var game string
+	must(t, f.pool.QueryRow(ctx, `INSERT INTO sessions (user_id, app_id, host_id, gpu_id, state, width, height,
+		fps, bitrate_kbps, h264_profile, reserved_encode_slots, assigned_at, started_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running', 1920, 1080, 60, 12000, 'constrained-baseline',
+		        2, now(), now()) RETURNING id::text`, f.userID, f.steam, f.hostID, f.gpuID).Scan(&game))
+	_, err := f.pool.Exec(ctx, `UPDATE sessions SET state = 'stopped', ended_at = now(), end_reason = 'other',
+		teardown_held = true WHERE id = $1::uuid`, game)
+	must(t, err)
+
+	p := launchParams(f.seedIDs)
+	p.AppID, p.HomeAppID, p.ManagedHome, p.SharedHomeAppID = desktop, desktop, true, f.steam
+	sess, err := f.store.ScheduleAndCreate(ctx, p)
+	var settling *homeHoldSettlingError
+	if !errors.Is(err, ErrHomeConflict) || !errors.As(err, &settling) || !settling.teardown || settling.holder != game {
+		t.Fatalf("sharing launch beside a held Steam home = session %q, %v; want home_conflict naming %s as an unfinished teardown",
+			sess.ID, err, game)
+	}
+}
+
 // --- round 2: swaps, placement, pre-agent failure, hold-free storage guards ----
 
 func (f *warmFixture) startedLaunch(t *testing.T, appID string) string {

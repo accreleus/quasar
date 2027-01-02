@@ -34,7 +34,7 @@ export interface LaunchOptionsProps {
   onCancel: () => void;
   onPlay: () => void;
   /** Focused when the panel opens, so keyboard focus enters the overlay rather
-   *  than staying on the covered band. */
+   *  than staying on the covered page. */
   closeRef?: RefObject<HTMLButtonElement | null>;
 }
 

@@ -20,13 +20,13 @@ func TestRelayPendingSaturationIsExplicit(t *testing.T) {
 
 func TestRelayRegisteredDeliveryIsLossless(t *testing.T) {
 	bus := NewRelayBus(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ch := make(chan []byte, 1)
+	ch := make(chan RelayFrame, 1)
 	bus.Register("session", ch)
 	want := []byte("offer")
 	if err := bus.Deliver("session", want); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
-	if got := <-ch; string(got) != string(want) {
+	if got := (<-ch).Msg; string(got) != string(want) {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
@@ -39,11 +39,12 @@ func TestRelayNormalDualPCPrebrowserBurstDrainsLosslessly(t *testing.T) {
 			t.Fatalf("prebrowser deliver %d: %v", i, err)
 		}
 	}
-	ch := make(chan []byte, relayBufMax)
+	ch := make(chan RelayFrame, relayBufMax)
 	bus.Register("session", ch)
 	for i := 0; i < observedDualPCBurst; i++ {
 		select {
-		case got := <-ch:
+		case f := <-ch:
+			got := f.Msg
 			if len(got) != 1 || got[0] != byte(i) {
 				t.Fatalf("frame %d: got %v", i, got)
 			}
@@ -62,25 +63,25 @@ func TestRelayCodedErrorWithNoBrowserIsNotFlushedToTheNextAttach(t *testing.T) {
 			t.Fatalf("deliver %s: %v", f, err)
 		}
 	}
-	ch := make(chan []byte, relayBufMax)
+	ch := make(chan RelayFrame, relayBufMax)
 	bus.Register("session", ch)
 	if len(ch) != 1 {
 		t.Fatalf("flushed %d frames to the next attach, want only the plain error", len(ch))
 	}
-	if got := string(<-ch); got != plain {
+	if got := string((<-ch).Msg); got != plain {
 		t.Fatalf("flushed %q, want the plain error %q", got, plain)
 	}
 }
 
 func TestRelayCodedErrorReachesARegisteredBrowser(t *testing.T) {
 	bus := NewRelayBus(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ch := make(chan []byte, 1)
+	ch := make(chan RelayFrame, 1)
 	bus.Register("session", ch)
 	coded := `{"type":"error","code":"takeover_abandoned","message":"x"}`
 	if err := bus.Deliver("session", []byte(coded)); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(<-ch); got != coded {
+	if got := string((<-ch).Msg); got != coded {
 		t.Fatalf("got %q", got)
 	}
 }

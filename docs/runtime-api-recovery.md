@@ -138,8 +138,10 @@ startup reconciles the journal. No readiness override lifts this protection.
   stop to `stopped`, never `host_lost`. This closes control-plane lifecycle ownership, not
   container ownership: absence is not proof of deletion. The agent's pending-operation
   and startup-retirement gates still protect managed-home reuse.
-- Slow teardown remains `stopping` while listed by the current agent. The home stays
-  excluded through that state. Missing heartbeat lists provide no absence evidence;
+- Slow teardown remains `stopping` while listed by the current agent, for at most the
+  teardown bound (`control-api.md`, "The teardown bound"); past it the row ends `stopped`.
+  The home and the GPU stay excluded until the agent stops listing the session or reports
+  its end. Missing heartbeat lists provide no absence evidence;
   stale connections cannot reconcile a replacement connection's sessions.
 - Interrupted-session runtime directories may need scoped operator cleanup after
   boot retirement. Use the affected session's recorded mounts and prove its owned

@@ -314,7 +314,18 @@ func (r *Runner) drive(ctx context.Context, a Attempt) {
 	if a.StartedAt != nil {
 		started = *a.StartedAt
 	}
-	dctx, cancelDeadline := context.WithDeadline(ctx, started.Add(r.Deadline))
+	deadline := started.Add(r.Deadline)
+	if !time.Now().Before(deadline) &&
+		a.State != AttemptQueued && a.State != AttemptWaitingSessions {
+		// A sent attempt adopted after its deadline (a long control-plane
+		// outage, or a database restored from a dump) still gets one short
+		// window to ask the host what really happened before it is marked
+		// unreachable, the same grace the control plane's own attempts get.
+		// An unsent attempt gets no grace: an old update must not go out
+		// after a long outage, forced or not.
+		deadline = time.Now().Add(DefaultVerdictSilence)
+	}
+	dctx, cancelDeadline := context.WithDeadline(ctx, deadline)
 	defer cancelDeadline()
 
 	// The cordon found is the one restored, whatever the outcome. Read first,

@@ -41,6 +41,7 @@ func railItemFor(t *testing.T, items []map[string]any, appID string) map[string]
 // still sits on the rail as a plain entitled app (recently_added), with nothing
 // session-derived on it.
 func TestHighlightsLeaveParkedSessionOut(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 	h := func(d time.Duration) *time.Time { return ptime(now.Add(d)) }
@@ -80,6 +81,7 @@ func TestHighlightsLeaveParkedSessionOut(t *testing.T) {
 }
 
 func TestPlayHistoryLeavesParkedSessionOut(t *testing.T) {
+	t.Parallel()
 	f := newTwoUsers(t)
 	now := time.Now()
 	h := func(d time.Duration) *time.Time { return ptime(now.Add(d)) }
@@ -104,6 +106,7 @@ func TestPlayHistoryLeavesParkedSessionOut(t *testing.T) {
 }
 
 func TestAdminAppsSessions30dCountsPlayOnly(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	s := &store{pool: pool}
 	ctx := context.Background()

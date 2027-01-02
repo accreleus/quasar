@@ -161,6 +161,22 @@ fn a_token_is_single_use_lives_its_expiry_plus_15_s_and_never_crosses() {
     assert!(!registry.add_token("b", &token_hash("late"), at(60)));
 }
 
+/// The idle reap of a session nobody connected to sends no `stopping`, so its entry is not
+/// ended until teardown is over: the decided reap alone refuses a `hello` (#1795).
+#[test]
+fn a_hello_during_the_teardown_of_a_decided_idle_reap_is_refused_as_session_ended() {
+    let registry = Registry::default();
+    let expires = SystemTime::now() + Duration::from_secs(60);
+    registry.assign("reaped", &token_hash("t"), expires);
+    let media = registry.set_ready_synthetic("reaped").expect("media set");
+    media.ownership().lock().fire_idle_reap(
+        Duration::from_secs(120),
+        "idle_timeout",
+        "idle: transport never established",
+    );
+    assert_eq!(registry.probe_hello("reaped", "t"), Err("session_ended"));
+}
+
 /// Hand-made access units for the codecs the image has no encoder for. The tap and the
 /// framing read NAL and OBU headers only, never slice data.
 pub(super) mod streams {
@@ -3817,6 +3833,20 @@ async fn input_arrives_by_datagram_and_control_stream_only_after_hello_ack() {
         (pong["tw"].as_f64().unwrap() - wall).abs() < 5_000.0,
         "tw is Unix ms: {pong}"
     );
+    assert_eq!(pong.get("frames"), None, "no session metrics here: {pong}");
+
+    // Amendment 122: once the session's metrics are bound, the pong carries their counters.
+    let metrics = Arc::new(crate::session::metrics::SessionMetrics::new("off", 60));
+    metrics.record_compositor_frame(None);
+    let media = agent.tap.as_ref().unwrap().media();
+    media.set_metrics(Arc::downgrade(&metrics));
+    write_message(&mut send, &json!({"type": "ping", "id": 18, "tc": 1.0}))
+        .await
+        .unwrap();
+    let pong = read_message(&mut recv).await.unwrap();
+    assert_eq!(pong["id"], 18, "{pong}");
+    assert_eq!(pong["frames"]["captured"], 1, "{pong}");
+    assert!(pong["frames"]["encoded"].is_u64(), "{pong}");
 
     // A departing client's held inputs are lifted.
     assert_eq!(agent.released.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -3831,6 +3861,32 @@ async fn input_arrives_by_datagram_and_control_stream_only_after_hello_ack() {
         assert!(Instant::now() < deadline, "release_all never ran");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Amendment 122: `frames` is added to the pong when the session has counters, and the
+/// rest of the pong is the same either way.
+#[test]
+fn the_pong_carries_frames_only_when_the_session_has_counters() {
+    let ping = json!({"type": "ping", "id": 17, "tc": 123456.7});
+    let without = pong(&ping, None);
+    assert_eq!(without.get("frames"), None);
+
+    let metrics = crate::session::metrics::SessionMetrics::new("off", 60);
+    metrics.record_compositor_frame(None);
+    metrics.record_encode_out(std::time::Instant::now(), 100);
+    let with = pong(&ping, Some(metrics.pong_frames()));
+    assert_eq!(with["frames"], json!({"captured": 1, "encoded": 1}));
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let mut expected = keys(&without);
+    expected.push("frames".into());
+    expected.sort();
+    let mut got = keys(&with);
+    got.sort();
+    assert_eq!(got, expected, "frames is the only new member");
+    assert_eq!(
+        (&with["type"], &with["id"], &with["tc"]),
+        (&json!("pong"), &json!(17), &json!(123456.7))
+    );
 }
 
 #[tokio::test]
@@ -7392,6 +7448,77 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
     );
 }
 
+/// Both `SendTimes` tests call it directly. Its wiring in `stream` and `feed` (the `queued` call,
+/// the `handed` call, the resend filter, where `lead` is read) is not covered: the summary leaves
+/// only as a debug log line, which no stream test here captures.
+#[test]
+fn send_times_summarise_encoder_output_to_each_frames_first_and_last_hand_over() {
+    let t0 = std::time::Instant::now();
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    let mut times = SendTimes::default();
+    // Frame i: queued 1 ms after encoder output, its first datagram handed 0.1 ms × i later and
+    // its last 2 ms after that. A frame is counted when the next one's first datagram goes, so
+    // frame 101's closes frame 100, over 5 s after frame 1's closed frame 0.
+    let mut closed = Vec::new();
+    for i in 0..=101u64 {
+        let queued = t0 + ms(i * 50);
+        times.queued(queued, ms(1));
+        let first = queued + us(i * 100);
+        if let Some(summary) = times.handed(queued, first) {
+            closed.push((i, summary));
+        }
+        assert_eq!(times.handed(queued, first + ms(2)), None);
+    }
+    assert_eq!(closed.len(), 1, "one window in 5 s: {closed:?}");
+    let (at, s) = &closed[0];
+    assert_eq!((*at, s.frames), (101, 101));
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    // First: 1.0..=11.0 ms in 0.1 ms steps; p50, p98 and max are ranks 50, 98 and 100.
+    assert!(near(s.first, [6.0, 10.8, 11.0]), "{s:?}");
+    assert!(near(s.last, [8.0, 12.8, 13.0]), "{s:?}");
+    // The next window starts empty: frame 101 is still open.
+    assert!(times.first_ms.is_empty() && times.last_ms.is_empty());
+}
+
+#[test]
+fn send_times_count_only_frames_named_and_handed() {
+    let t0 = std::time::Instant::now();
+    let (ms, s) = (Duration::from_millis, Duration::from_secs);
+    let mut times = SendTimes::default();
+    // A datagram of no named frame: a PyroWave slice, a probe repair.
+    assert_eq!(times.handed(t0, t0 + ms(1)), None);
+    // A is never handed over (skipped or expired); B goes at once.
+    times.queued(t0, ms(9));
+    let b = t0 + ms(10);
+    times.queued(b, ms(1));
+    assert_eq!(times.handed(b, b), None);
+    assert!(times.pending.is_empty(), "A went with B");
+    // An unnamed datagram between B's own does not end B or move its times.
+    assert_eq!(times.handed(t0 + ms(500), t0 + ms(600)), None);
+    // D closes B and starts the window; its last datagram waits 4 ms.
+    let d = t0 + s(2);
+    times.queued(d, ms(3));
+    assert_eq!(times.handed(d, d), None);
+    assert_eq!(times.handed(d, d + ms(4)), None);
+    // E, 6 s on, closes D and the window: B and D.
+    let e = t0 + s(8);
+    times.queued(e, ms(1));
+    let summary = times.handed(e, e).expect("the window is over 5 s old");
+    assert_eq!(
+        summary,
+        SendSummary {
+            frames: 2,
+            first: [1.0, 1.0, 3.0],
+            last: [1.0, 1.0, 7.0],
+        }
+    );
+    // Frames queued and never handed over are forgotten past the bound.
+    for i in 0..200u64 {
+        times.queued(e + ms(i + 1), ms(1));
+    }
+    assert_eq!(times.pending.len(), SEND_TIMES_PENDING);
+}
+
 /// Amendment 106 (d), #1214 review: the registration belongs to the play session. A tap an
 /// adoption staged, dropped with its runtime (a declined adoption), lets its client go to
 /// reconnect and leaves the session's entry and tokens for the fresh build; it never ends them.
@@ -7727,4 +7854,163 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
         "same play token must reach the fresh build: {reply}"
     );
     let _ = raw_pipe.set_state(gst::State::Null);
+}
+
+fn attached_as(token: &str) -> ClientReport {
+    ClientReport::standing(SESSION, Some(token_hash(token)))
+}
+
+fn detached_as(token: &str) -> ClientReport {
+    ClientReport {
+        attached: false,
+        ..attached_as(token)
+    }
+}
+
+fn no_client() -> ClientReport {
+    ClientReport::standing(SESSION, None)
+}
+
+type Reports = tokio::sync::mpsc::UnboundedReceiver<ClientReport>;
+
+fn queued(rx: &mut Reports) -> Vec<ClientReport> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// agent-api.md §media_client: a clientless report at the assign, one `attached` per accepted
+/// `hello` and one `detached` per connection end, in the order they happened, whatever the
+/// session's runner is doing.
+#[test]
+fn accepted_hellos_and_their_ends_are_reported_in_order() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(registry.report_to(Some(tx)).is_empty());
+    registry.assign(SESSION, &token_hash("t1"), later);
+    assert_eq!(queued(&mut rx), [no_client()], "before any runner exists");
+    assert!(registry.add_token(SESSION, &token_hash("t2"), later));
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+
+    assert_eq!(registry.probe_hello(SESSION, "refused"), Err("auth_failed"));
+    assert!(queued(&mut rx).is_empty());
+
+    // A takeover: the second hello is accepted before the first connection ends.
+    registry.probe_hello(SESSION, "t1").unwrap();
+    registry.probe_hello(SESSION, "t2").unwrap();
+    registry.client_left(SESSION, &token_hash("t1"));
+    assert_eq!(
+        queued(&mut rx),
+        [attached_as("t1"), attached_as("t2"), detached_as("t1")]
+    );
+
+    // An ended session owes no `detached`, and a registration reports nothing for it.
+    registry.end(SESSION);
+    registry.client_left(SESSION, &token_hash("t2"));
+    assert!(queued(&mut rx).is_empty());
+    assert!(registry.report_to(None).is_empty());
+}
+
+/// agent-api.md §media_client, case 4: a connection a takeover displaced is not the client
+/// again when the one that displaced it leaves first, live or in the snapshot.
+#[test]
+fn a_displaced_connection_is_never_the_client_again() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash("t1"), later);
+    assert!(registry.add_token(SESSION, &token_hash("t2"), later));
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+    registry.probe_hello(SESSION, "t1").unwrap();
+    registry.probe_hello(SESSION, "t2").unwrap();
+    assert_eq!(registry.report_to(None), [attached_as("t2")]);
+    registry.client_left(SESSION, &token_hash("t2"));
+    assert_eq!(registry.report_to(None), [no_client()]);
+}
+
+/// agent-api.md §media_client, case 4: a new control-plane connection gets where the session
+/// stands and then only what happened after, nothing the last connection never read.
+#[test]
+fn a_new_connection_gets_no_report_its_snapshot_covers() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash("t1"), later);
+    for token in ["t2", "t3"] {
+        assert!(registry.add_token(SESSION, &token_hash(token), later));
+    }
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+    let (tx, old) = tokio::sync::mpsc::unbounded_channel();
+    registry.report_to(Some(tx));
+    registry.probe_hello(SESSION, "t1").unwrap();
+    // The control plane is gone: a reconnect of the client, then another, unread.
+    registry.client_left(SESSION, &token_hash("t1"));
+    registry.probe_hello(SESSION, "t2").unwrap();
+    drop(old);
+    registry.client_left(SESSION, &token_hash("t2"));
+    registry.probe_hello(SESSION, "t3").unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert_eq!(registry.report_to(Some(tx)), [attached_as("t3")]);
+    assert!(queued(&mut rx).is_empty());
+    registry.client_left(SESSION, &token_hash("t3"));
+    assert_eq!(queued(&mut rx), [detached_as("t3")]);
+}
+
+/// The production wiring over real connections: an accepted `hello`, a takeover and a close
+/// each reach the control-plane connection's queue, with nothing driving the session's runner.
+#[tokio::test]
+async fn a_connections_hello_and_its_end_are_reported() {
+    async fn next(rx: &mut Reports) -> ClientReport {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("no report")
+            .unwrap()
+    }
+    let agent = agent().await;
+    let registry = agent.listener.registry();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert_eq!(registry.report_to(Some(tx)), [no_client()]);
+
+    let (first, _send, _recv, ack) = agent.hello(TOKEN).await;
+    assert_eq!(ack["type"], "hello_ack");
+    assert_eq!(next(&mut rx).await, attached_as(TOKEN));
+
+    assert!(registry.add_token(
+        SESSION,
+        &token_hash("reconnect"),
+        SystemTime::now() + TOKEN_TTL
+    ));
+    let (_second, mut send, _recv2, _) = agent.hello("reconnect").await;
+    assert_eq!(close_code(&first).await, Some(CLOSE_TAKEN_OVER));
+    assert_eq!(next(&mut rx).await, attached_as("reconnect"));
+    assert_eq!(next(&mut rx).await, detached_as(TOKEN));
+
+    write_message(
+        &mut send,
+        &json!({"type": "bye", "reason": "client_closed"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next(&mut rx).await, detached_as("reconnect"));
+    assert!(queued(&mut rx).is_empty());
+    assert_eq!(registry.report_to(None), [no_client()]);
+}
+
+/// A connection task that panics or is aborted still reports its client gone.
+#[test]
+fn a_connection_that_panics_reports_its_client_gone() {
+    let registry = Registry::default();
+    registry.assign(SESSION, &token_hash("t1"), SystemTime::now() + TOKEN_TTL);
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+    registry.probe_hello(SESSION, "t1").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    registry.report_to(Some(tx));
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _accepted = AcceptedClient {
+            registry: &registry,
+            session_id: SESSION,
+            hash: token_hash("t1"),
+        };
+        panic!("the connection died");
+    }));
+    assert!(died.is_err());
+    assert_eq!(queued(&mut rx), [detached_as("t1")]);
 }

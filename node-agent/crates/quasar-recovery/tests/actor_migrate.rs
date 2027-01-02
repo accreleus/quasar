@@ -1329,6 +1329,131 @@ fn a_restored_dump_is_not_restored_again_without_force_again() {
     );
     assert_eq!(again.state, State::Succeeded, "{again:?}");
     assert_eq!(m.db().schema_version, OLD_SCHEMA);
+    // Both restores name the dump: the first is no update that the second undid.
+    let first = m.actor().status_operator(Some(&nth_id(2))).result.unwrap();
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
+}
+
+/// What the control plane reads on its own socket for the update it sent as `id`.
+fn verdict(m: &Machine, id: &str) -> AttemptResult {
+    m.actor()
+        .status_as(Caller::ControlPlane, Some(id))
+        .result
+        .expect("a result")
+}
+
+/// #1870: the restored database holds the update's attempt open again, and the control
+/// plane restored with it asks for its verdict.
+#[test]
+fn a_restore_rolls_back_the_verdict_of_the_update_its_dump_was_taken_by() {
+    let m = Machine::install(combined_env(), true);
+    let (first, second, third) = (nth_id(1), nth_id(2), nth_id(4));
+    assert_eq!(
+        apply(&m.actor(), update(&first, 81)).state,
+        State::Succeeded
+    );
+    let dump = apply(&m.actor(), update(&second, 82)).dump.unwrap();
+    assert_eq!(verdict(&m, &second).state, State::Succeeded);
+
+    let done = run_restore(
+        &m.actor(),
+        restore_request(&nth_id(3), Some(&dump), Some("0.81.0")),
+    );
+    assert_eq!(done.state, State::Succeeded, "{done:?}");
+    let undone = verdict(&m, &second);
+    assert_eq!(undone.state, State::Failed, "{undone:?}");
+    assert_eq!(undone.reason, Some(Reason::RolledBack));
+    assert_eq!(undone.dump.as_deref(), Some(dump.as_str()));
+    assert!(!undone.restored, "the operator put it back, not the actor");
+    assert!(
+        undone.output.contains(&dump)
+            && undone.output.contains(&nth_id(3))
+            && undone.output.contains("0.81.0"),
+        "{}",
+        undone.output
+    );
+    // The update that installed the release the restore went back to still succeeded.
+    assert_eq!(verdict(&m, &first).state, State::Succeeded);
+    // Never journalled: an actor put back to an older version reads what it wrote.
+    let raw = std::fs::read_to_string(m.dir.path().join("journal").join(format!("{second}.json")))
+        .unwrap();
+    assert!(!raw.contains("rolled_back"), "{raw}");
+
+    // Applied again, the same release is a success of its own.
+    assert_eq!(
+        apply(&m.actor(), update(&third, 82)).state,
+        State::Succeeded
+    );
+    assert_eq!(verdict(&m, &third).state, State::Succeeded);
+    assert_eq!(verdict(&m, &second).reason, Some(Reason::RolledBack));
+}
+
+/// The restored control plane boots, and asks, while its restore is still verifying it.
+/// Before the dump is loaded nothing was undone.
+#[test]
+fn the_rolled_back_verdict_is_served_from_the_moment_the_dump_is_loaded() {
+    for (phase, undone) in [
+        (RestorePhase::Checking, false),
+        (RestorePhase::Stopping, false),
+        (RestorePhase::Loading, false),
+        (RestorePhase::Starting, true),
+        (RestorePhase::Verifying, true),
+    ] {
+        let m = Machine::install(combined_env(), true);
+        let dump = apply(&m.actor(), update(ID, 81)).dump.unwrap();
+        let point = restore::crash_point(phase);
+        let actor = m.actor_with(|c| {
+            c.crash_after = Some(Box::new(move |component, p| {
+                component == restore::COMPONENT && p == point
+            }))
+        });
+        actor
+            .submit_restore(restore_request(&nth_id(5), Some(&dump), None))
+            .unwrap();
+        actor.wait_attempt();
+        drop(actor);
+        let want = if undone {
+            Some(Reason::RolledBack)
+        } else {
+            None
+        };
+        assert_eq!(verdict(&m, ID).reason, want, "{phase:?}");
+    }
+}
+
+#[test]
+fn an_external_restore_rolls_back_the_verdict_of_the_update_it_undid() {
+    let m = Machine::install(external_env(), true);
+    let mut req = update(ID, 81);
+    req.external_backup_confirmed = true;
+    assert_eq!(apply(&m.actor(), req).state, State::Succeeded);
+    // The operator stops the control plane and restores their backup.
+    let id = m.control_plane().id;
+    m.engine.with_state(|s| {
+        s.containers.get_mut(&id).unwrap().status = "exited".into();
+        s.database.as_mut().unwrap().schema_version = OLD_SCHEMA;
+    });
+    let done = run_restore(
+        &m.actor(),
+        restore_request(&nth_id(2), None, Some("0.80.0")),
+    );
+    assert_eq!(done.state, State::Succeeded, "{done:?}");
+    let undone = verdict(&m, ID);
+    assert_eq!(undone.reason, Some(Reason::RolledBack), "{undone:?}");
+    assert!(undone.output.contains("0.80.0"), "{}", undone.output);
+}
+
+/// An update that had already failed keeps its own reason through its restore.
+#[test]
+fn a_restore_leaves_a_failed_updates_verdict_as_it_was() {
+    let m = Machine::install(combined_env(), false);
+    let failed = apply(&m.actor(), update(ID, 81));
+    let done = run_restore(
+        &m.actor(),
+        restore_request(&nth_id(2), failed.dump.as_deref(), Some("0.80.0")),
+    );
+    assert_eq!(done.state, State::Succeeded, "{done:?}");
+    assert_eq!(verdict(&m, ID), failed);
 }
 
 #[test]

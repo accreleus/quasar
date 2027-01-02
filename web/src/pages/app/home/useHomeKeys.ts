@@ -1,10 +1,8 @@
 // The home page's keyboard model, on one document listener.
 //
-// Exactly one Escape handler, resolving most-nested-first (options panel, then
-// detail band) — do not add another; competing handlers previously collapsed
-// the band under the modal and stole focus back. Arrows rove over the rail and
-// the grid as one model (rovingFocus.ts); `P` launches through the same
-// eligibility gate as the play control; `/` focuses the topbar search.
+// Arrows rove over the rail and the grid as one model (rovingFocus.ts); `P`
+// launches through the same eligibility gate as the play control; `/` focuses
+// the topbar search.
 
 import { useEffect } from "react";
 import type { RefObject } from "react";
@@ -19,17 +17,11 @@ export interface UseHomeKeysOptions {
   blockedIds: ReadonlySet<string>;
   railTrackRef: RefObject<HTMLElement | null>;
   gridsRef: RefObject<HTMLElement | null>;
-  /** Whether the band's launch-options panel is open (Escape's first target). */
-  optionsOpen: boolean;
-  /** Whether a detail band is open at all (Escape's second target). */
-  bandOpen: boolean;
   smoothScroll: boolean;
-  onCloseOptions: () => void;
-  onCloseBand: () => void;
   onLaunch: (app: App) => void;
   onResume: (sessionId: string) => void;
-  /** `F` on a focused grid tile toggles its favourite (new design). */
-  onFavourite?: (app: App) => void;
+  /** `F` on a focused grid tile toggles its favourite. */
+  onFavourite: (app: App) => void;
 }
 
 export function useHomeKeys({
@@ -38,25 +30,13 @@ export function useHomeKeys({
   blockedIds,
   railTrackRef,
   gridsRef,
-  optionsOpen,
-  bandOpen,
   smoothScroll,
-  onCloseOptions,
-  onCloseBand,
   onLaunch,
   onResume,
   onFavourite,
 }: UseHomeKeysOptions): void {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (optionsOpen) {
-          onCloseOptions();
-          return;
-        }
-        if (bandOpen) onCloseBand();
-        return;
-      }
       const activeEl = document.activeElement as HTMLElement | null;
       const activeTag = activeEl?.tagName;
       if (e.key === "/" && activeTag !== "INPUT" && activeTag !== "TEXTAREA") {
@@ -72,7 +52,7 @@ export function useHomeKeys({
 
       // `F` is the keyboard route to a tile's heart, so a tile without one (a shelf tile) ignores it.
       const tile = activeEl.closest(".lib-tile");
-      if (letter && onFavourite && onTile && e.key.toLowerCase() === "f" && tile?.querySelector(".tile-heart")) {
+      if (letter && onTile && e.key.toLowerCase() === "f" && tile?.querySelector(".tile-heart")) {
         e.preventDefault();
         const app = apps.find((a) => a.id === activeEl.getAttribute("data-app-id"));
         if (!app) return;
@@ -134,11 +114,7 @@ export function useHomeKeys({
     blockedIds,
     railTrackRef,
     gridsRef,
-    optionsOpen,
-    bandOpen,
     smoothScroll,
-    onCloseOptions,
-    onCloseBand,
     onLaunch,
     onResume,
     onFavourite,

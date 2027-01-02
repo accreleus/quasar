@@ -3,43 +3,18 @@ package console
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
-// testPool is this package's DB-test bootstrap (mirrors agentws/store_test.go
-// and internal/session/lifecycle_test.go): skipped without TEST_DATABASE_URL.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `DELETE FROM console_capabilities; DELETE FROM console_config;
-		DELETE FROM hosts WHERE node_name LIKE 'console-test-%';
-		DELETE FROM users WHERE email LIKE 'console-test-%';
-		DELETE FROM apps WHERE name LIKE 'console-test-%'`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 func seedTestHost(t *testing.T, pool *pgxpool.Pool, name string) string {
@@ -325,5 +300,57 @@ func TestResetEnabledOnRestoredAccessNoopOnTargetMismatch(t *testing.T) {
 	}
 	if resolved.Enabled {
 		t.Fatal("resolved.Enabled should still read the stored value (false)")
+	}
+}
+
+// Lock order against a host delete (host row, then the cascade to its console rows): the
+// restored reset takes the host row before console_config, so it waits on the delete holding
+// nothing, then has no host to reset.
+func TestRestoredResetWaitsOnAHostDelete(t *testing.T) {
+	pool := testPool(t)
+	hostID := seedTestHost(t, pool, "console-test-delete-race")
+	store := NewStore(pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// The cycle needs a config row (the reset locks it) and no capabilities row (its insert
+	// is what references the host).
+	if err := store.Upsert(ctx, hostID, map[string]any{"enabled": true}, nil); err != nil {
+		t.Fatalf("seed console_config: %v", err)
+	}
+
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(ctx) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, hostID); err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		applied bool
+		err     error
+	}
+	reset := make(chan outcome, 1)
+	go func() {
+		applied, _, err := store.ResetEnabledOnRestoredAccess(ctx, hostID,
+			Access{State: "restored", Target: boolPtr(true), RequestID: strPtr("req-delete-race"), Summary: "restored"})
+		reset <- outcome{applied, err}
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the reset to wait on the delete's host row lock: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, hostID); err != nil {
+		t.Fatalf("delete a host while its restored reset runs: %v", err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-reset; got.err != nil || got.applied {
+		t.Fatalf("restored reset beside its host's delete = applied %v, err %v; want a clean no-op", got.applied, got.err)
 	}
 }

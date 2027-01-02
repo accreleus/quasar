@@ -80,6 +80,7 @@ A refused or failed update shows one of these reasons on the Releases tab:
 | `backup_failed` | The database dump failed or had no room. Nothing changed. Free space on the `quasar-machine` volume and apply again. |
 | `backup_unconfirmed` | The update migrates your own database. Take a backup, tick the confirmation, apply again. |
 | `interrupted` | The actor restarted before changing anything. Apply again. |
+| `rolled_back` | Nothing to fix. The update worked and a `restore` then undid it. |
 
 **A failed install:** fix the inputs, then start the seed again. If the recovery
 actor already exists, run `docker restart quasar-recovery` instead. It retries using

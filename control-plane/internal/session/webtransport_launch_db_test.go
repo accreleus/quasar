@@ -134,6 +134,7 @@ func tokenRows(t *testing.T, pool *pgxpool.Pool, sessionID string) map[string][]
 }
 
 func TestLaunchChoosesWebTransport(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	status, body := f.launch(t, map[string]any{})
 	if status != http.StatusCreated {
@@ -192,6 +193,7 @@ func TestLaunchChoosesWebTransport(t *testing.T) {
 // webtransport follows it, a request for WebTransport on a webrtc instance is refused with
 // instance_default_disallows, and changing the setting moves the next launch only.
 func TestLaunchFollowsTheInstanceDefaultTransport(t *testing.T) {
+	t.Parallel()
 	setDefault := func(t *testing.T, f *wtFixture, v string) {
 		t.Helper()
 		must(t, exec(t, f.pool, `INSERT INTO instance_settings (id, default_transport) VALUES (true, $1)
@@ -241,6 +243,7 @@ func TestLaunchFollowsTheInstanceDefaultTransport(t *testing.T) {
 }
 
 func TestLaunchFallsBackToWebRTCWithAReason(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		profile    string
@@ -309,6 +312,7 @@ func TestLaunchFallsBackToWebRTCWithAReason(t *testing.T) {
 }
 
 func TestLaunchRejectsAnUnknownTransport(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	if status, _ := f.launch(t, map[string]any{"transport": "quic"}); status != http.StatusBadRequest {
 		t.Errorf("transport=quic: %d, want 400", status)
@@ -318,6 +322,7 @@ func TestLaunchRejectsAnUnknownTransport(t *testing.T) {
 // Edge override: the URL is the admin's, the response carries no hashes, and the agent still
 // gets only the transport token.
 func TestLaunchThroughAnEdgeOverride(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport_opt_in")
 	must(t, exec(t, f.pool, `UPDATE hosts SET wt_public_url = 'https://play.example.com/wt/a', wt_public_certificate = 'public'`))
 	status, body := f.launch(t, map[string]any{"transport": "webtransport"})
@@ -351,6 +356,7 @@ func errCodeOf(body map[string]any) string {
 }
 
 func TestTransportTokenEndpoint(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -424,6 +430,7 @@ func TestTransportTokenEndpoint(t *testing.T) {
 }
 
 func TestTransportTokenOnAWebRTCSession(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webrtc")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -441,6 +448,7 @@ func TestTransportTokenOnAWebRTCSession(t *testing.T) {
 // ever sees transport hashes (TestLaunchChoosesWebTransport) and /v1/signal only redeems
 // signaling ones (TestSignalingRedeemRefusesATransportToken).
 func TestReconnectSendsOnlyTransportHashes(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -455,16 +463,17 @@ func TestReconnectSendsOnlyTransportHashes(t *testing.T) {
 		}
 	}
 	// A fresh signaling token minted after is still a signaling credential.
-	sig, err := f.store.MintSignalingToken(context.Background(), id)
+	sig, err := f.store.MintSignalingToken(context.Background(), id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
+	if _, _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
 		t.Errorf("signaling token after a transport mint: %v", err)
 	}
 }
 
 func TestTransportFallbackEventRecordsTheReason(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -531,6 +540,7 @@ func TestTransportFallbackEventRecordsTheReason(t *testing.T) {
 // A session that is stopping or already over is not reconnectable, and the answer comes before
 // any endpoint or agent check: nothing is sent to the agent and no token is minted.
 func TestTransportTokenRefusedForStoppingAndTerminalSessions(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"stopping", "stopped", "failed"} {
 		t.Run(state, func(t *testing.T) {
 			f := newWTFixture(t, "webtransport")
@@ -557,6 +567,7 @@ func TestTransportTokenRefusedForStoppingAndTerminalSessions(t *testing.T) {
 
 // An admin is not the owner: another user's session is a 404 and the agent hears nothing.
 func TestTransportTokenAdminCannotMintForAnotherUser(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -581,6 +592,7 @@ func TestTransportTokenAdminCannotMintForAnotherUser(t *testing.T) {
 }
 
 func TestTransportTokenIsRateLimitedPerSession(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -610,6 +622,7 @@ func TestTransportTokenIsRateLimitedPerSession(t *testing.T) {
 
 // Two mints at once are independent tokens, each acked with its own hash.
 func TestTransportTokenConcurrentMintsAreIndependent(t *testing.T) {
+	t.Parallel()
 	f := newWTFixture(t, "webtransport")
 	_, launched := f.launch(t, map[string]any{})
 	f.waitDispatched(t)
@@ -651,5 +664,51 @@ func TestTransportTokenConcurrentMintsAreIndependent(t *testing.T) {
 	}
 	if rows := tokenRows(t, f.pool, id); len(rows["transport"]) != 3 {
 		t.Errorf("transport rows = %v, want the launch's and both mints", rows["transport"])
+	}
+}
+
+// Amendment 121: a transport token records the device of the bearer token that minted it, on
+// the reconnect route and at the launch; an unbound caller's records none.
+func TestTransportTokensRecordTheMintingDevice(t *testing.T) {
+	t.Parallel()
+	f := newWTFixture(t, "webtransport")
+	ctx := context.Background()
+	_, launched := f.launch(t, map[string]any{})
+	f.waitDispatched(t)
+	id := launched["session"].(map[string]any)["id"].(string)
+	bound := loginTokWithDevice(t, f.authSvc, "wt@test.local", "quasar-fixture-pw-04", "wt-device")
+	var device string
+	must(t, f.pool.QueryRow(ctx, `SELECT id::text FROM user_devices WHERE user_id = $1::uuid AND device_key = 'wt-device'`,
+		f.userID).Scan(&device))
+	deviceOf := func(body map[string]any) string {
+		t.Helper()
+		token := body["transport_options"].(map[string]any)["webtransport"].(map[string]any)["token"].(string)
+		var d string
+		must(t, f.pool.QueryRow(ctx, `SELECT COALESCE(device_id::text, '') FROM session_tokens
+			WHERE token_hash = $1 AND kind = 'transport'`, hashToken(token)).Scan(&d))
+		return d
+	}
+	if got := deviceOf(launched); got != "" {
+		t.Errorf("an unbound caller's launch token carries device %q", got)
+	}
+	for _, tc := range []struct{ who, bearer, want string }{
+		{"a device-bound caller", bound, device},
+		{"an unbound caller", f.userTok, ""},
+	} {
+		status, body := f.transportToken(t, id, tc.bearer)
+		if status != http.StatusCreated {
+			t.Fatalf("%s: mint: %d %v", tc.who, status, body)
+		}
+		if got := deviceOf(body); got != tc.want {
+			t.Errorf("%s: the route's token carries device %q, want %q", tc.who, got, tc.want)
+		}
+	}
+	f.userTok = bound
+	status, second := f.launch(t, map[string]any{})
+	if status != http.StatusCreated {
+		t.Fatalf("launch as the bound caller: %d %v", status, second)
+	}
+	if got := deviceOf(second); got != device {
+		t.Errorf("a device-bound caller's launch token carries device %q, want %q", got, device)
 	}
 }

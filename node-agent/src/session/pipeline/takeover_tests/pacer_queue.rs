@@ -16,6 +16,10 @@
 //! 5. A burst of repairs leads queued media in arrival order but is still paced, and media
 //!    keeps its share while repairs wait (at most three or four repairs in a row), from a busy
 //!    pacer with no idle credit at 8000 kbps and at 3000 kbps, where a tick is two packets.
+//!    Those two arms raise the leak line to 30 ms to hold a backlog; `loss-burst-8000-default`
+//!    runs the first under the shipped 10 ms, where a burst may leak past the rate (#1826). In
+//!    all of them a tick of a burst sends no more than its budget or the queue past the leak
+//!    line, whichever is larger, and one packet.
 //! 6. Repair j of a burst leaves within two ticks plus 2j packet times (half the rate while
 //!    media waits), down to 1000 and 500 kbps, where a tick's budget is under one packet.
 //! 7. Zero-tick carry (#1752): using `rtpgccbwe`'s own per-tick `TRACE` log, carry-over credit
@@ -23,16 +27,28 @@
 //!    a burst under the 30 ms leak leaves packets queued across multiple ticks, and every tick
 //!    that exhausts its budget with packets still queued carries `<= 0` stored allowance
 //!    (preserving whole-packet debt, never positive credit).
+//! 8. With FEC on (#1756) the pacing rate grows by the FEC share, so media plus FEC meets the
+//!    same bound (2), and only for a peer that took ULPFEC.
 //!
 //! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
+//!
+//! The pacer runs on the real clock, so a busy machine that wakes it late looks like a slow
+//! pacer (#1820). (2) to (6) are therefore judged only on frames and repairs that no such stall
+//! touched. The pacer's lateness is the machine's only where a second witness accounts for it
+//! ([`Late::by_machine`]). A run where the pacer woke late with no such witness, or with too few
+//! frames left, is run again, and the arm fails if every run is like that: a hosted machine can
+//! be late where neither witness sees it, but a pacer that oversleeps does it in every run. The
+//! bounds don't move with load.
 
 use std::ops::Range;
 
 use glib::translate::UnsafeFrom;
 use gstreamer_rtp::rtp_buffer::RTPBufferExt;
 
+use super::rtp_mtu::accept_red_ulpfec_rtx;
 use super::*;
-use crate::session::pipeline::{abr_glue, codec_chain::payloader_mtu};
+use crate::session::fec::FecMode;
+use crate::session::pipeline::{abr_glue, audio_health, codec_chain::payloader_mtu};
 
 const KBPS: u32 = 8000;
 const TICK_MS: f64 = 5.0;
@@ -40,8 +56,23 @@ const TICK_MS: f64 = 5.0;
 const PACED: Range<f64> = 3.0..1.5 * TICK_MS;
 /// Two ticks. On the unpatched queue order a retransmission waits ~30 ms (#1755).
 const RTX_LIMIT_MS: f64 = 2.0 * TICK_MS;
-/// How late the 5 ms clock wait may wake on a loaded machine and still pass.
-const TIMER_SLACK_MS: f64 = 0.5;
+/// How late the 5 ms clock wait may wake and still count as on time.
+const TIMER_SLACK: Duration = Duration::from_micros(500);
+const TIMER_SLACK_MS: f64 = TIMER_SLACK.as_micros() as f64 / 1000.0;
+/// The longest a stall can show in a queue that never empties: past the 30 ms leak line, or
+/// one repair's debt at 500 kbps.
+const PACER_MEMORY: Duration = Duration::from_millis(50);
+/// How often [`judge_all`]'s sentinel thread wakes.
+const SENTINEL_PERIOD: Duration = Duration::from_millis(1);
+/// One tick in this many may wake late with the machine on time: a quarter of the 1 in 5 that
+/// [`late_clock`] makes late.
+const OWN_LATE_ONE_IN: usize = 20;
+/// How often an arm runs before it fails for want of a run that can be judged.
+const RUNS: usize = 5;
+
+type Window = (Instant, Instant);
+/// When the sentinel thread, which only sleeps, woke late: from when it was due to when it ran.
+type Sentinel = Arc<Mutex<Vec<Window>>>;
 
 /// Sets a GStreamer element back to `Null` on drop (including panic unwind) so an assertion
 /// failure while `rtpgccbwe` is `Playing` cannot hit `rtpgccbwe`'s drop-while-running `expect`
@@ -75,10 +106,16 @@ struct Arm {
     burst: Option<Burst>,
     /// Optional `QUASAR_WEBRTC_PACER` override applied to `rtpgccbwe` before playing.
     pacer: Option<&'static str>,
+    /// ULPFEC share: the pacer is told of it as in a session, and each frame is followed by
+    /// its FEC packets.
+    fec_pct: u32,
     /// Idle gap before frames start (tests carry-over credit hoarding).
     idle_ms: u64,
     /// Optional mid-run estimate cut: `(frame_index, new_estimated_kbps)`.
     cut_estimate_at: Option<(usize, u32)>,
+    /// The pacer's thread loses 25 ms while it sends every 90th frame, from the 14th, and the
+    /// sentinel's record says it slept through them too.
+    stall: bool,
 }
 
 struct Burst {
@@ -103,8 +140,10 @@ impl Arm {
             rtx_after: Vec::new(),
             burst: None,
             pacer: None,
+            fec_pct: 0,
             idle_ms: 500,
             cut_estimate_at: None,
+            stall: false,
         }
     }
 }
@@ -119,6 +158,13 @@ struct Run<'a> {
     queued: Vec<Instant>,
     entered: Vec<Instant>,
     rtx_entered: Vec<Instant>,
+    /// From the pacer's `TRACE` log, which only [`ran_in_trace_child`] turns on.
+    ticks: Vec<Tick>,
+    /// When the machine, not the pacer, was late.
+    stalls: Vec<Window>,
+    /// Ticks from the first judged frame on, and how many woke late with the machine on time.
+    judged_ticks: usize,
+    own_late_ticks: usize,
     max_bitrate: u32,
     estimate_bps: u32,
     encoder_bps: u32,
@@ -129,18 +175,146 @@ fn percentile(sorted: &[f64], p: usize) -> f64 {
     sorted[(sorted.len() - 1) * p / 100]
 }
 
+/// One pacer tick: when it had picked what to send, how long after the one before, and how long
+/// its thread had waited for a CPU by then.
+struct Tick {
+    at: Instant,
+    elapsed: Duration,
+    cpu_wait: Duration,
+}
+
+/// How long this thread has been ready to run and waited for a CPU, by the kernel's account.
+/// Zero where that can't be read: then it excuses nothing.
+fn cpu_wait() -> Duration {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let Some(stat) = audio_health::read_thread_schedstat() else {
+        SAID.call_once(|| {
+            eprintln!("pacer-queue no schedstat: only the sentinel can excuse a late wake")
+        });
+        return Duration::ZERO;
+    };
+    Duration::from_nanos(stat.wait_ns)
+}
+
+/// Something that ran late, and how long its thread waited for a CPU meanwhile.
+struct Late {
+    from: Instant,
+    to: Instant,
+    cpu_wait: Duration,
+}
+
+impl Late {
+    /// The machine did it if at least half the time went to waiting for a CPU, or the sentinel
+    /// slept through it too. A pacer that oversleeps does neither.
+    fn by_machine(&self, sentinel: &[Window]) -> bool {
+        let seen: Duration = sentinel
+            .iter()
+            .map(|(from, to)| {
+                (*to)
+                    .min(self.to)
+                    .saturating_duration_since((*from).max(self.from))
+            })
+            .sum();
+        self.cpu_wait.max(seen) * 2 >= self.to - self.from
+    }
+}
+
+/// The ticks that woke late.
+fn late_wakes(ticks: &[Tick]) -> Vec<Late> {
+    let period = Duration::from_secs_f64(TICK_MS / 1000.0);
+    ticks
+        .iter()
+        .enumerate()
+        .filter_map(|(k, tick)| {
+            let late = tick.elapsed.checked_sub(period)?;
+            let waited_before = k
+                .checked_sub(1)
+                .map_or(tick.cpu_wait, |k| ticks[k].cpu_wait);
+            (late > TIMER_SLACK).then(|| Late {
+                from: tick.at - late,
+                to: tick.at,
+                cpu_wait: tick.cpu_wait.saturating_sub(waited_before),
+            })
+        })
+        .collect()
+}
+
 impl Run<'_> {
-    fn judge(&self) -> Result<(), String> {
-        let arm = self.arm;
+    /// When a frame and the repairs that follow it had left.
+    fn left_by(&self, frame: usize) -> Instant {
         let frames = self.entered.len();
-        let (packets_in, packets_out) = (
+        let repairs = self.arm.rtx_after.iter().enumerate();
+        let repairs = repairs.filter(|(_, after)| **after == frame);
+        std::iter::once(frame)
+            .chain(repairs.map(|(j, _)| frames + j))
+            .filter_map(|i| Some(self.out[i].last()?.0))
+            .max()
+            .unwrap_or(self.entered[frame])
+    }
+
+    /// From when the queue a frame met began to build until the frame had left. An empty queue
+    /// forgets what came before it.
+    fn busy(&self, frame: usize) -> (Instant, Instant) {
+        let mut first = frame;
+        while first > 0
+            && self.left_by(first - 1) > self.entered[first]
+            && self.entered[frame] - self.entered[first] < PACER_MEMORY
+        {
+            first -= 1;
+        }
+        (self.entered[first], self.left_by(frame))
+    }
+
+    /// The frames, and those followed by repairs, that no stall touched.
+    fn on_time(&self) -> (Vec<usize>, Vec<usize>) {
+        let frames: Vec<usize> = (self.arm.first..self.entered.len())
+            .filter(|f| {
+                let (from, to) = self.busy(*f);
+                !self.stalls.iter().any(|(a, b)| *b > from && *a < to)
+            })
+            .collect();
+        let mut followed = self.arm.rtx_after.clone();
+        followed.dedup();
+        followed.retain(|f| frames.contains(f));
+        (frames, followed)
+    }
+
+    fn enough_on_time(&self) -> bool {
+        let (frames, followed) = self.on_time();
+        let mut repaired = self.arm.rtx_after.clone();
+        repaired.dedup();
+        repaired.retain(|f| *f >= self.arm.first);
+        // A third, for the medians and p95s below. A steady fault is in every frame, and a rare
+        // late wake is counted over every tick (`judgeable`), so neither hides in the rest.
+        let judged = self.entered.len() - self.arm.first;
+        frames.len() * 3 >= judged
+            && (repaired.is_empty() || followed.len() >= repaired.len().div_ceil(3).max(3))
+    }
+
+    /// What the arm really pushed at the pacer: a slow test thread offers less than it asks.
+    fn offered_kbps(&self) -> f64 {
+        let bits = 8 * self.sizes.iter().flatten().sum::<usize>();
+        let frames = self.entered.len();
+        let took = (self.entered[frames - 1] - self.entered[0]).as_secs_f64();
+        bits as f64 / 1000.0 / (took + 1.0 / self.arm.fps as f64)
+    }
+
+    fn moved(&self) -> String {
+        format!(
+            "{}: {} frames at {:.0} kbit/s, {} packets in, {} out",
+            self.arm.name,
+            self.entered.len(),
+            self.offered_kbps(),
             self.packets_in.iter().sum::<usize>(),
             self.out.iter().map(Vec::len).sum::<usize>(),
-        );
-        let moved = format!(
-            "{}: {frames} frames, {packets_in} packets in, {packets_out} out",
-            arm.name
-        );
+        )
+    }
+
+    /// What must hold however busy the machine was, so a run that fails it is never run again.
+    fn sound(&self) -> Result<(), String> {
+        let arm = self.arm;
+        let moved = self.moved();
+        let frames = self.entered.len();
         if frames < arm.first + 60
             || self
                 .out
@@ -150,6 +324,80 @@ impl Run<'_> {
         {
             return Err(format!("{moved}: the run moved too little"));
         }
+        if self.ticks.is_empty() {
+            return Err(format!("{moved}: no pacer tick log to tell a stall by"));
+        }
+        if self.max_bitrate != KBPS * 1000 {
+            return Err(format!(
+                "{moved}: max-bitrate {} != ceiling {} (BWE ceiling dead zone)",
+                self.max_bitrate,
+                KBPS * 1000
+            ));
+        }
+        // An estimate that climbed above the arm's rate would let the unpatched 1.0x element pass.
+        if self.estimate_bps > arm.est_kbps * 1000 {
+            return Err(format!(
+                "{moved}: estimate {} rose above the arm's {} kbps",
+                self.estimate_bps, arm.est_kbps
+            ));
+        }
+        if self.encoder_bps > KBPS * 1000 {
+            return Err(format!(
+                "{moved}: encoder bitrate {} exceeded ceiling {}",
+                self.encoder_bps,
+                KBPS * 1000
+            ));
+        }
+        if self.reported_gcc_kbps > KBPS as f64 {
+            return Err(format!(
+                "{moved}: reported gcc_estimate_kbps {:.1} exceeded ceiling {KBPS}",
+                self.reported_gcc_kbps
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the frames of a [`sound`](Self::sound) run can be judged. A run that can't is run
+    /// again, and fails the arm only if the last of [`RUNS`] can't be either.
+    fn judgeable(&self) -> Result<(), String> {
+        let moved = self.moved();
+        if self.own_late_ticks * OWN_LATE_ONE_IN > self.judged_ticks {
+            return Err(format!(
+                "{moved}: the pacer woke late by itself at {} of {} ticks, over 1 in \
+                 {OWN_LATE_ONE_IN}, cpu_wait_ms={:.1}",
+                self.own_late_ticks,
+                self.judged_ticks,
+                self.cpu_wait_ms()
+            ));
+        }
+        if !self.enough_on_time() {
+            let (on_time, followed) = self.on_time();
+            return Err(format!(
+                "{moved}: not judged, the machine stalled {} times and left {} frames and {} \
+                 repairs or bursts on time",
+                self.stalls.len(),
+                on_time.len(),
+                followed.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// How long the pacer's thread waited for a CPU, from its first tick to its last.
+    fn cpu_wait_ms(&self) -> f64 {
+        let waited = |tick: Option<&Tick>| tick.map_or(Duration::ZERO, |tick| tick.cpu_wait);
+        let run = waited(self.ticks.last()).saturating_sub(waited(self.ticks.first()));
+        run.as_secs_f64() * 1000.0
+    }
+
+    fn judge(&self) -> Result<(), String> {
+        self.sound()?;
+        self.judgeable()?;
+        let arm = self.arm;
+        let moved = self.moved();
+        let frames = self.entered.len();
+        let packets_out = self.out.iter().map(Vec::len).sum::<usize>();
+        let (on_time, followed) = self.on_time();
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let last = |i: usize| self.out[i].last().unwrap().0;
         let first_out = |i: usize| self.out[i][0];
@@ -158,13 +406,15 @@ impl Run<'_> {
             v
         };
         let held = sort(
-            (arm.first..frames)
-                .map(|i| ms(last(i) - self.entered[i]))
+            on_time
+                .iter()
+                .map(|i| ms(last(*i) - self.entered[*i]))
                 .collect(),
         );
         let spans = sort(
-            (arm.first..frames)
-                .map(|i| ms(last(i) - first_out(i).0))
+            on_time
+                .iter()
+                .map(|i| ms(last(*i) - first_out(*i).0))
                 .collect(),
         );
         // Repairs by the frame they follow: (index among all repairs, frame).
@@ -175,9 +425,6 @@ impl Run<'_> {
                 .filter(move |(_, after)| **after == frame)
                 .map(|(j, _)| frames + j)
         };
-        let mut followed: Vec<usize> = arm.rtx_after.clone();
-        followed.dedup();
-        followed.retain(|f| *f >= arm.first);
         // A burst's first repair, like a lone one, must leave within two ticks.
         let rtx = sort(
             followed
@@ -193,7 +440,8 @@ impl Run<'_> {
             .copied()
             .filter(|f| repairs(*f).nth(1).is_some())
             .collect();
-        // rtpgccbwe paces at 1.25x and leaks whatever its queue holds past 30 ms.
+        // rtpgccbwe paces at 1.25x and leaks whatever its queue holds past `leak_ms`.
+        let leak_ms = crate::session::settings::parse_webrtc_pacer(arm.pacer).max_queue_ms;
         let pacing_kbps = arm.est_kbps as f64 * 1.25;
         let packet_ms = self.sizes[frames..]
             .first()
@@ -241,6 +489,7 @@ impl Run<'_> {
         // Per output: how many repairs in a row have left ahead of waiting media.
         let mut run_at = vec![0usize; packets_out];
         let mut queue_bits = 0usize;
+        let busy: Vec<_> = bursts.iter().map(|f| self.busy(*f)).collect();
         for (n, (left, _, _, rtx)) in seq.iter().enumerate() {
             let media_waiting = seq[n..]
                 .iter()
@@ -248,7 +497,7 @@ impl Run<'_> {
             if *rtx && media_waiting {
                 run_at[n] = 1 + n.checked_sub(1).map_or(0, |m| run_at[m]);
             }
-            if arm.burst.is_some() {
+            if busy.iter().any(|(from, to)| (from..=to).contains(&left)) {
                 let bits = seq[n..]
                     .iter()
                     .filter(|(_, queued, ..)| queued <= left)
@@ -317,42 +566,75 @@ impl Run<'_> {
         let held_p95 = percentile(&held, 95);
         let span_p50 = percentile(&spans, 50);
         let rtx_p95 = (!rtx.is_empty()).then(|| percentile(&rtx, 95));
+        // What each tick of a burst sent, against the most the leaky bucket allows it: its budget
+        // (the time since the tick before, and at most one tick of carry) or what it held past
+        // the leak line, whichever is larger, and the packet that crosses that limit. It takes one
+        // tick at a time, so it does not catch a pacer that spends the tick of carry anew on every
+        // tick (up to twice the rate), nor one that is wrong about who goes first. `burst_rate`,
+        // the run length and `media_start` below do, but only on the arms that never leak:
+        // nothing does under the shipped leak line.
+        let packets: Vec<(Instant, Instant, f64)> = self
+            .out
+            .iter()
+            .enumerate()
+            .flat_map(|(i, out)| {
+                let entered = i
+                    .checked_sub(frames)
+                    .map_or_else(|| self.entered[i], |j| self.rtx_entered[j]);
+                out.iter()
+                    .zip(&self.sizes[i])
+                    .map(move |((left, _), size)| (entered, *left, *size as f64 * 8.0))
+            })
+            .collect();
+        let largest = packets.iter().map(|p| p.2).fold(0.0, f64::max);
+        let tick_of = |left: Instant| self.ticks.partition_point(|tick| tick.at <= left) - 1;
+        // (bits sent, bits allowed) for the tick furthest over or nearest.
+        let worst_tick = bursts
+            .iter()
+            .flat_map(|f| {
+                let from = first_out(repairs(*f).next().unwrap()).0;
+                let to = first_out(repairs(*f).next_back().unwrap()).0;
+                tick_of(from)..=tick_of(to)
+            })
+            .map(|k| {
+                let tick = &self.ticks[k];
+                let left_after = |at: Instant| packets.iter().filter(move |p| p.1 >= at);
+                let held: f64 = left_after(tick.at)
+                    .filter(|p| p.0 <= tick.at)
+                    .map(|p| p.2)
+                    .sum();
+                let next = self.ticks.get(k + 1).map(|next| next.at);
+                let sent: f64 = left_after(tick.at)
+                    .filter(|p| next.is_none_or(|next| p.1 < next))
+                    .map(|p| p.2)
+                    .sum();
+                let budget = (ms(tick.elapsed) + TICK_MS) * pacing_kbps;
+                let leak = held - f64::from(leak_ms) * pacing_kbps;
+                (sent, budget.max(leak) + largest)
+            })
+            .max_by(|a, b| (a.0 - a.1).total_cmp(&(b.0 - b.1)));
         let interval_ms = 1000.0 / arm.fps as f64;
         eprintln!(
-            "pacer-queue arm={} held_p50={held_p50:.2} held_p95={held_p95:.2} \
+            "pacer-queue arm={} offered_kbps={:.0} held_p50={held_p50:.2} held_p95={held_p95:.2} \
              span_p50={span_p50:.2} rtx_p95={rtx_p95:.2?} media_start={media_start:.2?} \
              burst_rate={burst_rate:.2?} rtx_runs={runs:?} queue_ms={queue_ms:.1} \
-             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} max_bps={} est_bps={} enc_bps={} \
+             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} \
+             burst_tick_bits={worst_tick:.0?} stalls={} on_time={}/{} \
+             own_late_ticks={}/{} cpu_wait_ms={:.1} max_bps={} est_bps={} enc_bps={} \
              reported_gcc_kbps={:.1}",
-            arm.name, self.max_bitrate, self.estimate_bps, self.encoder_bps, self.reported_gcc_kbps,
+            arm.name,
+            self.offered_kbps(),
+            self.stalls.len(),
+            on_time.len(),
+            frames - arm.first,
+            self.own_late_ticks,
+            self.judged_ticks,
+            self.cpu_wait_ms(),
+            self.max_bitrate,
+            self.estimate_bps,
+            self.encoder_bps,
+            self.reported_gcc_kbps,
         );
-        if self.max_bitrate != KBPS * 1000 {
-            return Err(format!(
-                "{moved}: max-bitrate {} != ceiling {} (BWE ceiling dead zone)",
-                self.max_bitrate,
-                KBPS * 1000
-            ));
-        }
-        // An estimate that climbed above the arm's rate would let the unpatched 1.0x element pass.
-        if self.estimate_bps > arm.est_kbps * 1000 {
-            return Err(format!(
-                "{moved}: estimate {} rose above the arm's {} kbps",
-                self.estimate_bps, arm.est_kbps
-            ));
-        }
-        if self.encoder_bps > KBPS * 1000 {
-            return Err(format!(
-                "{moved}: encoder bitrate {} exceeded ceiling {}",
-                self.encoder_bps,
-                KBPS * 1000
-            ));
-        }
-        if self.reported_gcc_kbps > KBPS as f64 {
-            return Err(format!(
-                "{moved}: reported gcc_estimate_kbps {:.1} exceeded ceiling {KBPS}",
-                self.reported_gcc_kbps
-            ));
-        }
         if arm.held && held_p50 > interval_ms {
             return Err(format!(
                 "{moved}: median frame stays {held_p50:.1} ms in pacer, over {interval_ms:.1} ms"
@@ -385,6 +667,12 @@ impl Run<'_> {
                  {bound:.1} ms (repairs get under half the rate)"
             ));
         }
+        if let Some((sent, allowed)) = worst_tick.filter(|w| w.0 > w.1) {
+            return Err(format!(
+                "{moved}: a tick of a burst sent {sent:.0} bits, over the {allowed:.0} its budget \
+                 or the {leak_ms} ms leak line allows"
+            ));
+        }
         for &f in &bursts {
             let order: Vec<usize> = repairs(f).map(|j| first_out(j).1).collect();
             if !order.is_sorted() {
@@ -400,9 +688,9 @@ impl Run<'_> {
         }
         if let (Some(limits), false) = (&arm.burst, bursts.is_empty()) {
             // The arm's premise: a leak would send past the budget and hide the split.
-            if queue_ms >= 30.0 {
+            if queue_ms >= f64::from(leak_ms) {
                 return Err(format!(
-                    "{moved}: the queue reached {queue_ms:.1} ms, past the 30 ms leak"
+                    "{moved}: the queue reached {queue_ms:.1} ms, past the {leak_ms} ms leak"
                 ));
             }
             if let Some((f, why)) = bursts.iter().find_map(|f| idle_at(*f).map(|why| (f, why))) {
@@ -449,17 +737,25 @@ fn steady(kbps: u32, fps: u32, frames: u32) -> Vec<Frame> {
         .collect()
 }
 
-fn run(arm: &Arm) -> Run<'_> {
+fn run<'a>(arm: &'a Arm, sentinel: &Sentinel) -> Run<'a> {
     let mut cfg = host_cfg(false);
     cfg.stream.bitrate_kbps = KBPS;
     cfg.stream.fps = arm.fps as i32;
     let payload = payloader_mtu(crate::session::DEFAULT_RTP_MTU) as usize - 12;
     let frames = &arm.frames;
+    // rtpulpfecenc sends a share of the packet count, and each is as long as the longest it
+    // protects.
+    let mut fec_due = 0;
     let mut sizes: Vec<Vec<usize>> = frames
         .iter()
         .map(|(_, bytes)| {
-            (0..bytes.div_ceil(payload))
+            let media = bytes.div_ceil(payload);
+            fec_due += media * arm.fec_pct as usize;
+            let fec = fec_due / 100;
+            fec_due %= 100;
+            (0..media)
                 .map(|p| 12 + payload.min(bytes - p * payload))
+                .chain(std::iter::repeat_n(12 + payload, fec))
                 .collect()
         })
         .collect();
@@ -517,18 +813,55 @@ fn run(arm: &Arm) -> Run<'_> {
     if arm.est_kbps != KBPS {
         bwe.set_property("estimated-bitrate", arm.est_kbps * 1000);
     }
+    if arm.fec_pct > 0 {
+        // What webrtcbin adds for a peer that took ULPFEC, after the pacer when it bundles.
+        let fec = gst::ElementFactory::make("rtpulpfecenc")
+            .property("pt", 98u32)
+            .property("percentage", arm.fec_pct)
+            .build()
+            .unwrap();
+        webrtc
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .add(&fec)
+            .unwrap();
+    }
 
+    let trace = PacerTraceCapture::start(&bwe);
     let out = Arc::new(Mutex::new((vec![Vec::new(); packets_in.len()], 0usize)));
     let into = out.clone();
+    let stalled = if arm.stall { frames.len() } else { 0 };
+    // This run's own stalls, which must not excuse another arm's pacer.
+    let slept_through = Sentinel::default();
+    let sleeps = slept_through.clone();
+    let late_sends = Arc::new(Mutex::new(Vec::new()));
+    let sent_late = late_sends.clone();
+    let ticked = trace.lines.clone();
     let epoch = Instant::now();
     let feedback = arm.feedback;
     let pending = Mutex::new((0u32, Vec::<gst::Structure>::new(), epoch));
     let sink = gst::Pad::builder(gst::PadDirection::Sink)
         .chain_function(move |pad, _, buffer| {
+            let i = buffer.offset() as usize;
+            if i < stalled && i % 90 == 14 && into.lock().unwrap().0[i].is_empty() {
+                let from = Instant::now();
+                std::thread::sleep(Duration::from_millis(25));
+                sleeps.lock().unwrap().push((from, Instant::now()));
+            }
             let now = Instant::now();
+            // The tick that sends this packet logged its line on this thread just before.
+            if let Some(tick) = ticked.lock().unwrap().last() {
+                if now - tick.at > TIMER_SLACK {
+                    sent_late.lock().unwrap().push(Late {
+                        from: tick.at,
+                        to: now,
+                        cpu_wait: cpu_wait().saturating_sub(tick.cpu_wait),
+                    });
+                }
+            }
             let mut sent = into.lock().unwrap();
             let (out, n) = &mut *sent;
-            out[buffer.offset() as usize].push((now, *n));
+            out[i].push((now, *n));
             *n += 1;
             drop(sent);
             if !feedback {
@@ -582,7 +915,8 @@ fn run(arm: &Arm) -> Run<'_> {
         std::thread::sleep(Duration::from_millis(arm.idle_ms));
     }
 
-    let start = Instant::now();
+    let mut start = Instant::now();
+    let mut slow_pushes = Vec::new();
     let mut entered = Vec::new();
     let mut rtx_entered = Vec::new();
     let mut queued = Vec::new();
@@ -590,11 +924,17 @@ fn run(arm: &Arm) -> Run<'_> {
     let mut rtx_after = arm.rtx_after.iter().peekable();
     for (i, (at, _)) in frames.iter().enumerate() {
         std::thread::sleep((start + *at).saturating_duration_since(Instant::now()));
+        // A push the machine held up moves the rest back with it: frames never bunch behind it.
+        let late = Instant::now().saturating_duration_since(start + *at);
+        if late > TIMER_SLACK {
+            start += late;
+        }
         if let Some((cut_frame, cut_kbps)) = arm.cut_estimate_at {
             if i == cut_frame {
                 bwe.set_property("estimated-bitrate", cut_kbps * 1000);
             }
         }
+        let waited = cpu_wait();
         entered.push(Instant::now());
         for size in &sizes[i] {
             let mut buffer = gst::Buffer::with_size(*size).unwrap();
@@ -613,6 +953,14 @@ fn run(arm: &Arm) -> Run<'_> {
             src.push(buffer).unwrap();
             rtx_queued.push(Instant::now());
         }
+        let to = Instant::now();
+        if to - entered[i] > TIMER_SLACK {
+            slow_pushes.push(Late {
+                from: entered[i],
+                to,
+                cpu_wait: cpu_wait().saturating_sub(waited),
+            });
+        }
     }
     queued.extend(rtx_queued);
     std::thread::sleep(Duration::from_millis(200));
@@ -625,6 +973,35 @@ fn run(arm: &Arm) -> Run<'_> {
     sink.set_active(false).unwrap();
     metrics.clear_hooks();
     let out = std::mem::take(&mut out.lock().unwrap().0);
+    let ticks: Vec<Tick> = trace
+        .finish()
+        .iter()
+        .filter_map(|line| {
+            Some(Tick {
+                at: line.at,
+                elapsed: Duration::from_nanos(
+                    parse_pacer_tick_trace(&line.text)?.elapsed_ns as u64,
+                ),
+                cpu_wait: line.cpu_wait,
+            })
+        })
+        .collect();
+    let mut sentinel = sentinel.lock().unwrap().clone();
+    sentinel.append(&mut slept_through.lock().unwrap());
+    let late_sends = std::mem::take(&mut *late_sends.lock().unwrap());
+    let judged_from = entered[arm.first];
+    let wakes = late_wakes(&ticks);
+    let own_late_ticks = wakes
+        .iter()
+        .filter(|wake| wake.to >= judged_from && !wake.by_machine(&sentinel))
+        .count();
+    let stalls = wakes
+        .into_iter()
+        .chain(late_sends)
+        .chain(slow_pushes)
+        .filter(|late| late.by_machine(&sentinel))
+        .map(|late| (late.from, late.to))
+        .collect();
     Run {
         arm,
         packets_in,
@@ -633,6 +1010,10 @@ fn run(arm: &Arm) -> Run<'_> {
         queued,
         entered,
         rtx_entered,
+        judged_ticks: ticks.iter().filter(|tick| tick.at >= judged_from).count(),
+        own_late_ticks,
+        ticks,
+        stalls,
         max_bitrate,
         estimate_bps,
         encoder_bps,
@@ -640,9 +1021,214 @@ fn run(arm: &Arm) -> Run<'_> {
     }
 }
 
+/// Runs every arm at once, again where a run can't be judged, and returns each arm's verdict.
+fn judge_all(arms: &[Arm]) -> Vec<Result<(), String>> {
+    let sentinel = Sentinel::default();
+    std::thread::scope(|s| {
+        // Dropped, on a panic too, it ends the sentinel.
+        let (_running, ended) = std::sync::mpsc::channel::<()>();
+        let slept_through = sentinel.clone();
+        s.spawn(move || {
+            let mut due = Instant::now() + SENTINEL_PERIOD;
+            while ended.recv_timeout(SENTINEL_PERIOD)
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                let now = Instant::now();
+                if now.saturating_duration_since(due) > TIMER_SLACK {
+                    slept_through.lock().unwrap().push((due, now));
+                }
+                due = Instant::now() + SENTINEL_PERIOD;
+            }
+        });
+        let handles: Vec<_> = arms
+            .iter()
+            .map(|arm| {
+                let sentinel = &sentinel;
+                s.spawn(move || {
+                    let mut last = run(arm, sentinel);
+                    for _ in 1..RUNS {
+                        if last.sound().is_err() {
+                            break;
+                        }
+                        let Err(why) = last.judgeable() else {
+                            break;
+                        };
+                        eprintln!("pacer-queue run again: {why}");
+                        last = run(arm, sentinel);
+                    }
+                    last.judge()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// A system clock that wakes one waiter in five 2 ms late, for its first `late_for` waits: a
+/// pacer late by its own timer.
+mod late_clock {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use glib::subclass::prelude::*;
+    use gstreamer as gst;
+    use gstreamer::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct Imp {
+        waits: AtomicU32,
+        late_for: AtomicU32,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Imp {
+        const NAME: &'static str = "QuasarTestLateClock";
+        type Type = LateClock;
+        type ParentType = gst::SystemClock;
+    }
+
+    impl ObjectImpl for Imp {}
+    impl GstObjectImpl for Imp {}
+    impl ClockImpl for Imp {
+        fn wait(
+            &self,
+            id: &gst::ClockId,
+        ) -> (
+            Result<gst::ClockSuccess, gst::ClockError>,
+            gst::ClockTimeDiff,
+        ) {
+            let woke = self.parent_wait(id);
+            let n = self.waits.fetch_add(1, Ordering::Relaxed);
+            if n % 5 == 4 && n < self.late_for.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            woke
+        }
+    }
+    impl SystemClockImpl for Imp {}
+
+    glib::wrapper! {
+        pub struct LateClock(ObjectSubclass<Imp>)
+            @extends gst::SystemClock, gst::Clock, gst::Object;
+    }
+
+    impl LateClock {
+        pub fn new(late_for: u32) -> Self {
+            let clock: Self = glib::Object::new();
+            clock.imp().late_for.store(late_for, Ordering::Relaxed);
+            clock
+        }
+    }
+}
+
+/// A NACK naming 10 packets (a burst loss) at 8000 kbps, from a busy pacer: frames of over two
+/// ticks, and a 2.5x frame before each burst still queued when it comes. Pins
+/// `max-queue-ms=30` so the ~27 ms backlog stays below the leak ceiling across the 16.67 ms
+/// frame interval and exercises the non-leaking RTX/media split (the 10 ms default drains
+/// before the next 60 fps frame and leaks the burst past 1.25x).
+fn loss_burst_8000() -> Arm {
+    let big =
+        |(i, (at, bytes)): (usize, Frame)| (at, if i % 30 == 14 { bytes * 5 / 2 } else { bytes });
+    Arm {
+        held: false,
+        span_ms: PACED.start..f64::INFINITY,
+        rtx_after: (15..300).step_by(30).flat_map(|f| [f; 10]).collect(),
+        burst: Some(Burst {
+            max_run: 3,
+            media_start_ms: 1.5 * TICK_MS,
+        }),
+        pacer: Some("max-queue-ms=30"),
+        ..Arm::paced(
+            "loss-burst-8000".into(),
+            KBPS,
+            false,
+            steady(6400, 60, 300)
+                .into_iter()
+                .enumerate()
+                .map(big)
+                .collect(),
+        )
+    }
+}
+
+#[test]
+fn a_late_wake_is_the_machines_only_with_a_second_witness() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let tick = |ms, elapsed, waited| Tick {
+        at: at(ms),
+        elapsed: Duration::from_millis(elapsed),
+        cpu_wait: Duration::from_millis(waited),
+    };
+    // 2 ms late three times: alone, waiting for a CPU, and while the sentinel overslept.
+    let ticks = [
+        tick(5, 5, 7),
+        tick(12, 7, 7),
+        tick(19, 7, 9),
+        tick(26, 7, 9),
+        tick(31, 5, 9),
+    ];
+    let late = late_wakes(&ticks);
+    let sentinel = [(at(24), at(26))];
+    let by_machine: Vec<bool> = late.iter().map(|l| l.by_machine(&sentinel)).collect();
+    assert_eq!(by_machine, [false, true, true]);
+}
+
+/// #1820: a machine that stalls the pacer's thread is not a slow pacer (each stall holds a
+/// burst's backlog past the leak line), and does not hide one, nor one that wakes late with the
+/// machine on time.
+#[test]
+fn a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one() {
+    if !live_webrtc_available() {
+        return;
+    }
+    if ran_in_trace_child("a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one") {
+        return;
+    }
+    let _serial = serial();
+    let good = Arm {
+        name: "stalled-loss-burst-8000".into(),
+        stall: true,
+        ..loss_burst_8000()
+    };
+    let slow = Arm {
+        stall: true,
+        pacer: Some("pacing-factor=1.0,max-queue-ms=30"),
+        ..Arm::paced(
+            "stalled-slow-overshoot-10".into(),
+            KBPS,
+            false,
+            steady(KBPS * 110 / 100, 60, 300),
+        )
+    };
+    let verdicts = judge_all(&[good, slow]);
+    assert_eq!(verdicts[0], Ok(()));
+    let slow = verdicts[1].as_ref().expect_err("a 1.0x pacer passed");
+    assert!(slow.contains("median frame stays"), "{slow}");
+
+    // The pacer takes its clock when it starts, from the process: this one is the test's own.
+    let on_late_clock = |late_for: u32| {
+        gst::SystemClock::set_default(Some(&late_clock::LateClock::new(late_for)));
+        let verdict = judge_all(&[Arm::paced(
+            format!("late-wakes-overshoot-10-for-{late_for}"),
+            KBPS,
+            false,
+            steady(KBPS * 110 / 100, 60, 300),
+        )]);
+        gst::SystemClock::set_default(None::<&gst::Clock>);
+        verdict.into_iter().next().unwrap()
+    };
+    let late = on_late_clock(u32::MAX).expect_err("a pacer that oversleeps passed");
+    assert!(late.contains("woke late by itself"), "{late}");
+    // Late in its first run only (over 1000 ticks), as a hosted machine can be.
+    assert_eq!(on_late_clock(1000), Ok(()));
+}
+
 #[test]
 fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
     if !live_webrtc_available() {
+        return;
+    }
+    if ran_in_trace_child("pacer_drains_within_frame_interval_and_keeps_pacing_active") {
         return;
     }
     let _serial = serial();
@@ -688,6 +1274,22 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             steady(KBPS * 110 / 100, 120, 600),
         )
     });
+    // #1756: the overshoot-10 stream with 20 % FEC, about 1.32x the setpoint. Under
+    // `max-queue-ms=30` a pacer that does not cover the FEC keeps a standing queue. Under the
+    // shipped 10 ms it leaks that queue away in bursts instead, so that arm shows the shipped
+    // pacer still paces with FEC on, and passes with or without the FEC share.
+    for (name, pacer) in [
+        ("fec-20-overshoot-10", Some("max-queue-ms=30")),
+        ("fec-20-overshoot-10-default", None),
+    ] {
+        arms.push(Arm {
+            fec_pct: 20,
+            pacer,
+            // 20 packets on a 1.5x tick, as overshoot-15's 17 on a 1.25x one: two or three ticks.
+            span_ms: PACED.start..2.5 * TICK_MS,
+            ..Arm::paced(name.into(), KBPS, true, steady(KBPS * 110 / 100, 60, 300))
+        });
+    }
     // #1755, under 2% loss: a retransmission for about one packet in fifty. Behind a 6x
     // keyframe every 30 frames (what a PLI brings), and behind the standing queue left when
     // loss cuts the estimate below what the encoder still sends.
@@ -718,32 +1320,14 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             steady(KBPS * 110 / 100, 60, 300),
         )
     });
-    // A NACK naming 10 packets (a burst loss) at 8000 kbps, from a busy pacer: frames of over
-    // two ticks, and a 2.5x frame before each burst still queued when it comes. Pins
-    // `max-queue-ms=30` so the ~27 ms backlog stays below the leak ceiling across the 16.67 ms
-    // frame interval and exercises the non-leaking RTX/media split (the 10 ms default drains
-    // before the next 60 fps frame and leaks the burst past 1.25x).
-    let big =
-        |(i, (at, bytes)): (usize, Frame)| (at, if i % 30 == 14 { bytes * 5 / 2 } else { bytes });
+    arms.push(loss_burst_8000());
+    // The same frames and repairs under the shipped leak line, about 10 packets here. A leak
+    // passes the 1.25x of `burst` by design; what each tick may send still holds.
     arms.push(Arm {
-        held: false,
-        span_ms: PACED.start..f64::INFINITY,
-        rtx_after: (15..300).step_by(30).flat_map(|f| [f; 10]).collect(),
-        burst: Some(Burst {
-            max_run: 3,
-            media_start_ms: 1.5 * TICK_MS,
-        }),
-        pacer: Some("max-queue-ms=30"),
-        ..Arm::paced(
-            "loss-burst-8000".into(),
-            KBPS,
-            false,
-            steady(6400, 60, 300)
-                .into_iter()
-                .enumerate()
-                .map(big)
-                .collect(),
-        )
+        name: "loss-burst-8000-default".into(),
+        pacer: None,
+        burst: None,
+        ..loss_burst_8000()
     });
     // The same at 3000 kbps, where a tick's budget is two packets: a per-tick allowance
     // with whole-packet overshoot gives each tick to repairs while media waits. Three frames
@@ -780,7 +1364,7 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
     });
     // Below a packet per tick (1000 and 500 kbps: a tick is 0.68 and 0.34 of a 1152 B
     // packet), one-packet frames at ~75% of the pacing rate and four repairs every half
-    // second; at 500 kbps the 30 ms leak is two packets, so each burst leaks.
+    // second; the 10 ms leak is about one packet and under one, so each burst leaks.
     for (kbps, fps) in [(1000, 100), (500, 50)] {
         arms.push(Arm {
             fps,
@@ -801,13 +1385,10 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             )
         });
     }
-    let errors: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = arms.iter().map(|arm| s.spawn(move || run(arm))).collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().unwrap().judge().err())
-            .collect()
-    });
+    let errors: Vec<String> = judge_all(&arms)
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
@@ -1022,13 +1603,55 @@ fn parse_pacer_tick_trace(msg: &str) -> Option<PacerTick> {
 /// `GST_DEBUG` set before GStreamer initializes.
 struct PacerTraceCapture {
     log_fn: Option<gst::log::DebugLogFunction>,
-    lines: Arc<Mutex<Vec<String>>>,
+    lines: Arc<Mutex<Vec<TraceLine>>>,
+}
+
+/// A line, when it was logged, and the logging thread's [`cpu_wait`] then.
+struct TraceLine {
+    at: Instant,
+    cpu_wait: Duration,
+    text: String,
+}
+
+/// `GST_DEBUG` is read once, at GStreamer's start, so a test that needs [`PacerTraceCapture`]
+/// calls this right after its [`live_webrtc_available`] check, whose skip message libtest would
+/// drop in the child: it runs the named test of this module in a process of its own with the log
+/// on and returns true, or returns false in that process.
+fn ran_in_trace_child(test: &str) -> bool {
+    const CHILD_ENV: &str = "QUASAR_PACER_TRACE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return false;
+    }
+    let _serial = serial();
+    let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .env("GST_DEBUG", "rtpgccbwe:7")
+        .env("GST_DEBUG_FILE", "/dev/null")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "trace child failed ({}):\n{stdout}\n{stderr}",
+        out.status
+    );
+    // Past libtest's capture, which drops what a passing test prints: a green run's log is where
+    // the arms' numbers are read.
+    let numbers: String = stderr
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("pacer-"))
+        .collect();
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), numbers.as_bytes());
+    true
 }
 
 impl PacerTraceCapture {
     fn start(bwe: &gst::Element) -> Self {
         let bwe_addr = bwe.as_ptr() as usize;
-        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = lines.clone();
         let log_fn = gst::log::add_log_function(move |cat, level, _file, func, _line, obj, msg| {
             if cat.name() == "rtpgccbwe"
@@ -1037,7 +1660,12 @@ impl PacerTraceCapture {
                 && obj.is_some_and(|o| o.as_ptr() as usize == bwe_addr)
             {
                 if let Some(text) = msg.get() {
-                    sink.lock().unwrap().push(text.to_string());
+                    let line = TraceLine {
+                        at: Instant::now(),
+                        cpu_wait: cpu_wait(),
+                        text: text.to_string(),
+                    };
+                    sink.lock().unwrap().push(line);
                 }
             }
         });
@@ -1047,7 +1675,7 @@ impl PacerTraceCapture {
         }
     }
 
-    fn finish(mut self) -> Vec<String> {
+    fn finish(mut self) -> Vec<TraceLine> {
         self.restore();
         std::mem::take(&mut *self.lines.lock().unwrap())
     }
@@ -1098,30 +1726,10 @@ fn parse_pacer_tick_trace_handles_signed_budget_and_compound_durations() {
 ///    negative whole-packet debt rather than carrying positive credit).
 #[test]
 fn pacer_carries_zero_allowance_after_exhausted_tick() {
-    const CHILD_ENV: &str = "QUASAR_PACER_TRACE_CHILD";
-    if std::env::var_os(CHILD_ENV).is_none() {
-        let name = format!(
-            "{}::pacer_carries_zero_allowance_after_exhausted_tick",
-            module_path!().split_once("::").unwrap().1
-        );
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(CHILD_ENV, "1")
-            .env("GST_DEBUG", "rtpgccbwe:7")
-            .env("GST_DEBUG_FILE", "/dev/null")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "trace child failed ({}):\n{stdout}\n{stderr}",
-            out.status
-        );
-        eprint!("{stderr}");
+    if !live_webrtc_available() {
         return;
     }
-    if !live_webrtc_available() {
+    if ran_in_trace_child("pacer_carries_zero_allowance_after_exhausted_tick") {
         return;
     }
     let _serial = serial();
@@ -1197,7 +1805,7 @@ fn pacer_carries_zero_allowance_after_exhausted_tick() {
 
     let ticks: Vec<PacerTick> = raw_lines
         .iter()
-        .map(|line| {
+        .map(|TraceLine { text: line, .. }| {
             parse_pacer_tick_trace(line)
                 .unwrap_or_else(|| panic!("unexpected rtpgccbwe TRACE line: {line:?}"))
         })
@@ -1370,8 +1978,8 @@ fn upstream_preset_reproduces_unpatched_element() {
     };
 
     let (idle_run, overshoot_run) = std::thread::scope(|s| {
-        let a = s.spawn(|| run(&idle_arm));
-        let b = s.spawn(|| run(&overshoot_arm));
+        let a = s.spawn(|| run(&idle_arm, &Sentinel::default()));
+        let b = s.spawn(|| run(&overshoot_arm, &Sentinel::default()));
         (a.join().unwrap(), b.join().unwrap())
     });
 
@@ -1450,7 +2058,7 @@ fn estimate_cut_under_loss_compares_pacer_presets() {
         let handles: Vec<_> = arms
             .iter()
             .zip(presets.iter().map(|(l, _)| *l))
-            .map(|(arm, label)| s.spawn(move || (label, run(arm))))
+            .map(|(arm, label)| s.spawn(move || (label, run(arm, &Sentinel::default()))))
             .collect();
         handles
             .into_iter()
@@ -1536,6 +2144,76 @@ fn request_aux_sender_applies_all_four_pacer_properties() {
     assert_eq!(bwe.property::<u32>("max-queue-ms"), 10);
     assert!(!bwe.property::<bool>("rtx-lead"));
     metrics.clear_hooks();
+}
+
+/// #1756 through a real offer and answer, where `webrtcbin` adds the FEC encoder: the pacing
+/// rate follows the FEC share live, and FEC off, or a peer that takes no ULPFEC (it is sent
+/// none), leaves the rate alone.
+#[test]
+fn the_pacing_rate_covers_fec_only_for_a_peer_that_takes_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let element = |host: &Host, factory: &str| {
+        let webrtc = host.transports.video.webrtc.clone();
+        let webrtc = webrtc.downcast::<gst::Bin>().expect("webrtcbin is a bin");
+        webrtc
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == factory))
+    };
+    let explicit = "pacing-factor=1.5";
+    for (what, mode, takes_fec, pacer) in [
+        ("taken", FecMode::Fixed, true, "default"),
+        ("refused", FecMode::Fixed, false, "default"),
+        ("off", FecMode::Off, false, "default"),
+        ("taken-explicit-factor", FecMode::Fixed, true, explicit),
+        ("taken-upstream", FecMode::Fixed, true, "upstream"),
+    ] {
+        let mut cfg = host_cfg(false);
+        cfg.fec_mode = mode;
+        cfg.fec_percentage = 20;
+        cfg.webrtc_pacer = crate::session::settings::parse_webrtc_pacer(Some(pacer));
+        let configured = cfg.webrtc_pacer.pacing_factor;
+        let mut host = Host::start_cfg(&format!("pacer-fec-{what}"), cfg);
+        if takes_fec {
+            host.munge_answer = Some(accept_red_ulpfec_rtx);
+        }
+        let mut peer = Peer::new();
+        assert!(
+            pump(&mut host, &mut peer, Duration::from_secs(20), |h, p| {
+                p.video.dtls_state() == "connected" && element(h, "rtpulpfecenc").is_some()
+            }),
+            "FEC {what}: the peer never connected: {}",
+            describe(&peer)
+        );
+        let bwe = element(&host, "rtpgccbwe").expect("rtpgccbwe in the video transport");
+        let video = host
+            .transports
+            .video
+            .webrtc
+            .emit_by_name::<Option<gstreamer_webrtc::WebRTCRTPTransceiver>>(
+                "get-transceiver",
+                &[&0i32],
+            )
+            .expect("video transceiver");
+        // The launch share, then what the auto controller writes on disarm and arm.
+        for (percentage, write) in [(20u32, false), (0, true), (40, true)] {
+            if write {
+                video.set_property("fec-percentage", percentage);
+            }
+            let covered = takes_fec && pacer != "upstream";
+            let share = if covered { percentage } else { 0 };
+            let want = configured * f64::from(100 + share) / 100.0;
+            let got = bwe.property::<f64>("pacing-factor");
+            assert!(
+                (got - want).abs() < 1e-9,
+                "FEC {what}, {percentage}%: pacing-factor {got}, want {want}"
+            );
+        }
+    }
 }
 
 /// `pacing_factor * estimated_bitrate` must truncate (not round to nearest) so the default 1.25x

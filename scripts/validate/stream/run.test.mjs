@@ -263,13 +263,13 @@ test("a catalog name with CSS in it is never made into a selector", async () => 
   assert.ok(w.clicks.every((c) => !c.includes("aria-label") && !c.includes("Steam")));
 });
 
-test("an account the app sends to the library instead of the game page is an error that says so", async () => {
+test("a page that lands somewhere other than the game page is an error that says so", async () => {
   const w = world();
   const orig = w.host.newPage;
   w.host.newPage = async () => { const p = await orig(); const goto = p.goto; p.goto = async (u) => { await goto(u.includes("/app/game/") ? `${BASE}/app` : u); }; return p; };
   const { scenario } = await run(w);
   assert.equal(scenario().status, "error");
-  assert.match(scenario().reason, /did not open the game page.*Classic layout/);
+  assert.match(scenario().reason, /did not open the game page.*it is at \/app\b/);
 });
 
 test("a page that never offers the option is an error with its reason", async () => {

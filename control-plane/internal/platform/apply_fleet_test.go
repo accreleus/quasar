@@ -1372,6 +1372,39 @@ func TestFleetReCordonsOnAdoption(t *testing.T) {
 	}
 }
 
+// A run whose control-plane update was undone by a restore ends failed when the
+// restored control plane adopts it: no host moves to the release that was rolled
+// back, and the fleet is scheduled again (#1870).
+func TestFleetAdoptedAfterARestoreFailsAndReleasesTheFleet(t *testing.T) {
+	store := newFakeFleetStore(false)
+	store.run.State = RunRunning
+	if _, err := store.CreateControlPlaneAttempt(context.Background(), NewControlPlaneAttempt{
+		RunID: &store.run.ID, ReleaseID: &store.release.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store.attempts[0].State = AttemptRecreating
+
+	d := &fakeDrivers{store: store, outcome: map[string]string{}, cpOutcome: AttemptFailed}
+	f := testFleet(t, store, d, fleetView("", hostTarget("h1", "gpu-01", "")))
+
+	f.Adopt(context.Background())
+	waitFor(t, "the adopted run to finish", func() bool {
+		r, _ := store.Run(context.Background(), testRunID)
+		return TerminalRunState(r.State)
+	})
+	if r, _ := store.Run(context.Background(), testRunID); r.State != RunFailed {
+		t.Fatalf("run = %q, want failed", r.State)
+	}
+	if steps := d.steps(); len(steps) != 1 || steps[0] != TargetControlPlane {
+		t.Fatalf("steps = %v, want no host updated", steps)
+	}
+	waitFor(t, "both hosts to be scheduled again", func() bool {
+		_, uncordoned := store.scheduling()
+		return len(uncordoned) == 2
+	})
+}
+
 // The live #117 failure: the run was re-adopted, resolved its control-plane
 // attempt and reached the first host while every agent was still reconnecting.
 func TestFleetSettlesBeforeTheFirstHostOnAdoption(t *testing.T) {

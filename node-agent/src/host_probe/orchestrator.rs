@@ -12,6 +12,7 @@ use tracing::{error, info};
 use super::decision::{Action, Event, EvidenceStamp, ProbeInputs, Scheduler, Verdict};
 use super::outcome::{CodecEvidence, ProbeOutcome};
 use super::{ProbeCodec, ProbeKind, ProbeTarget};
+use crate::session::settings::EncoderFallback;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -28,7 +29,13 @@ pub enum RunEnd {
 
 pub trait ProbeRunner: Send + Sync + 'static {
     /// Must return promptly once `preempt` is true, with an indeterminate outcome.
-    fn run(&self, target: ProbeTarget, preempt: watch::Receiver<bool>) -> BoxFuture<RunEnd>;
+    /// `fallback` is the encoder the target's GPU runs on in place of the default (#1784).
+    fn run(
+        &self,
+        target: ProbeTarget,
+        fallback: Option<EncoderFallback>,
+        preempt: watch::Receiver<bool>,
+    ) -> BoxFuture<RunEnd>;
     /// Finish earlier container work of this kind under its original identity.
     fn reconcile(&self, kind: ProbeKind) -> BoxFuture<bool>;
 }
@@ -48,6 +55,7 @@ pub enum ReportUpdate {
         observed_at: SystemTime,
     },
     Forget(ProbeTarget),
+    GpuGone(i32),
 }
 
 /// The loop's internal channel. Carries external events plus the results of the
@@ -140,6 +148,7 @@ impl ProbeHandle {
 pub(super) fn verdict_of(outcome: &ProbeOutcome) -> Verdict {
     match outcome {
         ProbeOutcome::Pass { .. } => Verdict::Passed,
+        ProbeOutcome::PassOnFallback { fallback, .. } => Verdict::PassedOnFallback(*fallback),
         ProbeOutcome::Fail { .. }
         | ProbeOutcome::Unsupported { .. }
         | ProbeOutcome::NotApplicable { .. } => Verdict::NotPassed,
@@ -180,6 +189,10 @@ pub fn apply(
         ReportUpdate::Forget(target) => {
             evidence.forget(target);
             super::outcome::forget(report, target)
+        }
+        ReportUpdate::GpuGone(gpu) => {
+            evidence.forget_gpu(gpu);
+            report.forget(&format!("{}{gpu}", super::outcome::FALLBACK_CHECK_PREFIX))
         }
     }
 }
@@ -285,10 +298,11 @@ pub fn spawn_with_kinds(
                             .codec
                             .and(target.gpu)
                             .and_then(|gpu| scheduler.evidence_stamp(gpu));
+                        let fallback = target.gpu.and_then(|gpu| scheduler.fallback(gpu));
                         let runner = runner.clone();
                         let tx = tx.clone();
                         tokio::spawn(async move {
-                            let end = await_run(runner.run(target, prx)).await;
+                            let end = await_run(runner.run(target, fallback, prx)).await;
                             let _ = tx.send(Msg::RunEnded { target, end });
                         });
                     }
@@ -335,6 +349,9 @@ pub fn spawn_with_kinds(
                         );
                         let _ = update_tx.send(ReportUpdate::Forget(target));
                     }
+                    Action::GpuGone(gpu) => {
+                        let _ = update_tx.send(ReportUpdate::GpuGone(gpu));
+                    }
                 }
             }
         }
@@ -356,6 +373,7 @@ mod tests {
 
     struct Started {
         target: ProbeTarget,
+        fallback: Option<EncoderFallback>,
         preempt: watch::Receiver<bool>,
         finish: oneshot::Sender<RunEnd>,
     }
@@ -367,12 +385,18 @@ mod tests {
     }
 
     impl ProbeRunner for FakeRunner {
-        fn run(&self, target: ProbeTarget, preempt: watch::Receiver<bool>) -> BoxFuture<RunEnd> {
+        fn run(
+            &self,
+            target: ProbeTarget,
+            fallback: Option<EncoderFallback>,
+            preempt: watch::Receiver<bool>,
+        ) -> BoxFuture<RunEnd> {
             let (finish, finished) = oneshot::channel();
             let mut watching = preempt.clone();
             self.started
                 .send(Started {
                     target,
+                    fallback,
                     preempt,
                     finish,
                 })
@@ -563,7 +587,8 @@ mod tests {
 
         rig.handle.inputs_observed(inputs(&[]));
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        // GpuGone, a Forget and a NotApplicable per GPU probe.
+        for _ in 0..5 {
             seen.push(rig.next_update().await);
         }
         assert!(seen.contains(&ReportUpdate::Forget(ProbeTarget::gpu(Media, 0))));
@@ -741,6 +766,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_next_run_on_a_gpu_is_given_the_fallback_its_media_probe_passed_on() {
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let runner = Arc::new(FakeRunner {
+            started: started_tx,
+            reconciles: Mutex::new(Vec::new()),
+        });
+        let (handle, _updates) = spawn_with_kinds(runner, &[Media]);
+        let mut first = inputs(&[0]);
+        first.codecs.insert(0, [ProbeCodec::H265].into());
+        handle.registered(first);
+        let media = tokio::time::timeout(BOUND, started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(media.fallback, None, "the default is tried first");
+        let fallback = EncoderFallback {
+            crashed: crate::session::EncoderChoice::Vulkan,
+            signal: "SIGABRT",
+            encoder: crate::session::EncoderChoice::Nvenc,
+        };
+        media
+            .finish
+            .send(RunEnd::Concluded {
+                outcome: ProbeOutcome::PassOnFallback {
+                    summary: "ok".into(),
+                    fallback,
+                },
+                reconciled: true,
+            })
+            .unwrap();
+        let codec = tokio::time::timeout(BOUND, started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(codec.target, ProbeTarget::codec(0, ProbeCodec::H265));
+        assert_eq!(codec.fallback, Some(fallback));
+    }
+
     #[test]
     fn apply_maps_each_update_kind_onto_the_report() {
         let mut report = crate::readiness::report::ReadinessReport::default();
@@ -786,7 +850,12 @@ mod tests {
 
     struct PanickingRunner;
     impl ProbeRunner for PanickingRunner {
-        fn run(&self, target: ProbeTarget, _: watch::Receiver<bool>) -> BoxFuture<RunEnd> {
+        fn run(
+            &self,
+            target: ProbeTarget,
+            _: Option<EncoderFallback>,
+            _: watch::Receiver<bool>,
+        ) -> BoxFuture<RunEnd> {
             Box::pin(async move {
                 if target.kind == Input {
                     panic!("probe task died");

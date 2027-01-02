@@ -47,7 +47,7 @@ func TestFlagFlipAfterApprovalLeavesAutomaticReviewable(t *testing.T) {
 	if err != nil || preview == nil || preview.Resolved["encoder"] != "vulkan" {
 		t.Fatalf("setup preview %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestFailedVulkanCandidateThenUpgradedCPLeavesAutomaticReviewable(t *testing
 	if err != nil || preview == nil || preview.Resolved["encoder"] != "vulkan" {
 		t.Fatalf("setup preview %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}

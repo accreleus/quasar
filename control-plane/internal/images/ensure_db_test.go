@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -358,6 +359,7 @@ func hostStateOf(t *testing.T, pool *pgxpool.Pool, hostID string) (ImageHostStat
 // drives absent → pulling → ready and each transition is visible in the served
 // catalog, per host.
 func TestImageStateStreamAbsentPullingReady(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	host := seedHost(t, pool, "host-a")
@@ -403,6 +405,7 @@ func TestImageStateStreamAbsentPullingReady(t *testing.T) {
 // TestImageStateFailedSurfacesReadableError — a failed pull must reach the admin
 // with the agent's operator-readable message intact.
 func TestImageStateFailedSurfacesReadableError(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	host := seedHost(t, pool, "host-a")
@@ -437,6 +440,7 @@ func TestImageStateFailedSurfacesReadableError(t *testing.T) {
 // TestImageStateDrops covers the two "drop, do not store / do not fatal" rules:
 // an image_id outside image_catalog, and a state outside the schema's CHECK.
 func TestImageStateDrops(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	host := seedHost(t, pool, "host-a")
@@ -462,6 +466,7 @@ func TestImageStateDrops(t *testing.T) {
 // installed_images reaches ready on a one-host fleet, and on a two-host fleet
 // both hosts get their own ensure and their own visible state.
 func TestEnsureEverywhereOneHostAndTwo(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, false)
@@ -539,6 +544,7 @@ func TestEnsureEverywhereOneHostAndTwo(t *testing.T) {
 // (context_subdir, dockerfile), the catalog's build_args, and the adopted
 // local_tag/version.
 func TestEnsureDispatchesImageBuildForTemplate(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedTemplateCatalog(t, pool)
 	installTemplate(t, pool, false)
@@ -601,6 +607,7 @@ func TestEnsureDispatchesImageBuildForTemplate(t *testing.T) {
 // context_sha is empty (a sync that never resolved it) must never dispatch a
 // broken image_build with an empty context_url; the target is simply skipped.
 func TestEnsureSkipsUnresolvedTemplateContext(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedTemplateCatalog(t, pool)
 	// Adopt with an empty FROZEN context_sha — dispatch reads the adoption row,
@@ -622,6 +629,7 @@ func TestEnsureSkipsUnresolvedTemplateContext(t *testing.T) {
 // TestEnsureSkipsLazyImages — a lazy adoption is pulled on demand (P3 UX), never
 // pushed across the fleet.
 func TestEnsureSkipsLazyImages(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, true) // lazy
@@ -643,6 +651,7 @@ func TestEnsureSkipsLazyImages(t *testing.T) {
 // and the retry budget is finite: after it, the row is LEFT failed for the admin
 // rather than hammering the registry forever.
 func TestEnsureRetriesFailedThenStops(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, false)
@@ -677,6 +686,7 @@ func TestEnsureRetriesFailedThenStops(t *testing.T) {
 // TestEnsureRejectionRecordedNotRetried — ack{ok:false} means un-actionable on
 // its face (agent-api.md), so it is recorded for the operator and not retried.
 func TestEnsureRejectionRecordedNotRetried(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, false)
@@ -705,6 +715,7 @@ func TestEnsureRejectionRecordedNotRetried(t *testing.T) {
 // stop reading as ready — otherwise the scheduler keeps placing sessions onto a
 // host with no image.
 func TestRegisterReconciliationFlipsLostImage(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, false)
@@ -736,6 +747,7 @@ func TestRegisterReconciliationFlipsLostImage(t *testing.T) {
 // `images` key at all. Absent ⇒ keep the stored rows, exactly like every other
 // keep-if-absent field on this wire.
 func TestRegisterWithoutImagesFieldChangesNothing(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, false)
@@ -761,6 +773,7 @@ func TestRegisterWithoutImagesFieldChangesNothing(t *testing.T) {
 // wholesale, and an unknown id in the report is dropped without poisoning the
 // rest of the batch.
 func TestRegisterReconciliationAcceptsReportedState(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	h := seedHost(t, pool, "host-a")
@@ -795,6 +808,7 @@ func TestRegisterReconciliationAcceptsReportedState(t *testing.T) {
 // this wrong means a joining host pulls NEW bits labelled with the OLD
 // version, silently splitting the fleet.
 func TestEnsureUsesAdoptedRefNotSyncedCatalog(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	installAt(t, pool, false, imgVer, imgRef) // adopt at the original ref
@@ -864,6 +878,7 @@ func (f *faultyPool) Begin(ctx context.Context) (pgx.Tx, error) {
 // A per-image upsert fault preserves an independently valid ready report.
 // Demotion and accepted reports still commit as one snapshot.
 func TestReconcileIndependentImageFailure(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	// A second catalog entry so the reconcile report has two rows to upsert —
@@ -904,6 +919,7 @@ func TestReconcileIndependentImageFailure(t *testing.T) {
 // (now-failed) reconciliation never validly reported on. The transaction must
 // prevent the demote from running at all when the upsert fails.
 func TestReconcileFailedUpsertDoesNotDemote(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	h := seedHost(t, pool, "host-a")
@@ -943,6 +959,7 @@ func TestReconcileFailedUpsertDoesNotDemote(t *testing.T) {
 // adopted non-lazy image directly — bypassing the (now-untrustworthy)
 // DB-backed readiness check EnsureHost/hostHasImage would otherwise apply.
 func TestReconcileErrorDispatchesAdoptedImagesDirectly(t *testing.T) {
+	t.Parallel()
 	pool := ensureDB(t)
 	seedCatalog(t, pool)
 	install(t, pool, false)
@@ -969,5 +986,86 @@ func TestReconcileErrorDispatchesAdoptedImagesDirectly(t *testing.T) {
 	c := fleet.waitEnsure(t)
 	if c.HostID != h || c.ImageID != imgID || c.RegistryRef != imgRef || c.Version != imgVer {
 		t.Fatalf("fallback dispatch: %+v", c)
+	}
+}
+
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// Lock order against a host delete (host row, then the cascade to its host_images rows): an
+// image report takes the host row before its host_images row, so it waits on the delete
+// holding nothing. Both report paths log a lost deadlock and carry on, so the log is the witness.
+func TestImageReportWaitsOnAHostDelete(t *testing.T) {
+	t.Parallel()
+	for name, report := range map[string]func(context.Context, *Ensurer, string){
+		"image_state": func(ctx context.Context, e *Ensurer, h string) {
+			e.AgentImageState(ctx, h, agentws.ImageStateMsg{ImageID: imgID, Version: imgVer, State: "ready"})
+		},
+		"register": func(ctx context.Context, e *Ensurer, h string) {
+			if err := e.reconcile(ctx, h, []agentws.RegisterImage{{ImageID: imgID, Version: imgVer, State: "ready"}}); err != nil {
+				t.Errorf("register reconcile beside its host's delete: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := ensureDB(t)
+			seedCatalog(t, pool)
+			install(t, pool, false)
+			h := seedHost(t, pool, "host-a")
+			var logs lockedLog
+			e := NewEnsurer(pool, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+			defer e.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			// The cycle needs a stored row (the report's upsert locks it) and no success
+			// history yet (its insert is what references the host).
+			e.AgentImageState(ctx, h, agentws.ImageStateMsg{ImageID: imgID, Version: imgVer, State: "pulling"})
+
+			// crud's deleteHost, its two statements on the host in its order; crud's
+			// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+			del, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer del.Rollback(ctx) //nolint:errcheck
+			if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, h); err != nil {
+				t.Fatal(err)
+			}
+			reported := make(chan struct{})
+			go func() {
+				report(ctx, e, h)
+				close(reported)
+			}()
+			for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+					t.Fatalf("waiting for the report to wait on the delete's host row lock: %v", err)
+				}
+			}
+			if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, h); err != nil {
+				t.Fatalf("delete a host while its image report is stored: %v", err)
+			}
+			if err := del.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			<-reported
+			if out := logs.String(); strings.Contains(out, "40P01") {
+				t.Fatalf("the image report deadlocked with the host delete:\n%s", out)
+			}
+		})
 	}
 }

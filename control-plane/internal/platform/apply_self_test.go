@@ -39,6 +39,7 @@ func testSelfApplier(t *testing.T, store selfStore, up UpdaterAPI) *SelfApplier 
 	s := NewSelfApplier(store, up, testLogger())
 	s.PollInterval = 5 * time.Millisecond
 	s.Deadline = 2 * time.Second
+	s.VerdictSilence = 2 * time.Second
 	s.Identity = func() buildinfo.Identity { return buildinfo.Identity{Version: "dev"} }
 	return s
 }

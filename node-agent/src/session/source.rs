@@ -50,7 +50,6 @@ use super::container::{
     AppDisplayMode, AppExitStatus, AppLogRing, ContainerRuntime, ContainerSpec, LaunchParams,
     RunningContainer,
 };
-use super::host::wayland_display_from_message;
 use super::input::InputState;
 use super::metrics::SessionMetrics;
 use super::pipeline;
@@ -58,6 +57,19 @@ use super::teardown::{self, StopAttempt};
 use super::virtual_input::VirtualDevices;
 use super::SessionConfig;
 use crate::messages::AppExitPolicy;
+
+/// Extract `WAYLAND_DISPLAY` from a `waylanddisplaysrc` environment announcement:
+/// an `Application` message named `wayland.src` carrying the compositor's env
+/// vars, since the element has no property/signal for the socket name.
+fn wayland_display_from_message(msg: &gst::Message) -> Option<String> {
+    if let gst::MessageView::Application(app) = msg.view() {
+        let s = app.structure()?;
+        if s.name() == "wayland.src" {
+            return s.get::<String>("WAYLAND_DISPLAY").ok();
+        }
+    }
+    None
+}
 
 /// Has the CURRENT app container drawn anything? `baseline` is `app-surface-commits` as
 /// of that container's launch; `now` is the live reading. Pure so the relaunch case is
@@ -234,7 +246,11 @@ impl SessionResources {
         cfg: &SessionConfig,
     ) -> anyhow::Result<(Self, Option<String>)> {
         let devices = if cfg.use_test_src {
-            None
+            #[cfg(test)]
+            let devices = VirtualDevices::for_test_source(&cfg.runtime_dir);
+            #[cfg(not(test))]
+            let devices = None;
+            devices
         } else {
             let d = Arc::new(VirtualDevices::create(session_id)?);
             // Publish the fake-udev records for the app container's /run/udev/data mount:
@@ -366,13 +382,7 @@ impl SessionResources {
     fn device_nodes(&self) -> Vec<PathBuf> {
         self.devices
             .as_ref()
-            .map(|d| {
-                vec![
-                    d.keyboard_path.clone(),
-                    d.mouse_path.clone(),
-                    d.gamepad_path.clone(),
-                ]
-            })
+            .map(|d| d.device_nodes())
             .unwrap_or_default()
     }
 
@@ -555,6 +565,7 @@ pub struct AppSource {
     container_spec: Option<ContainerSpec>,
     runtime: ContainerRuntime,
     runtime_dir: String,
+    home_root: String,
     /// #375: resolved 32-bit NVIDIA driver-lib host dir, passed to each launch as the
     /// `/opt/quasar/nvidia-lib32` mount src.
     nvidia_lib32_path: String,
@@ -586,7 +597,7 @@ pub struct AppSource {
     /// ([`Self::relaunch_app`]).
     wl_display: Option<String>,
     metrics_probe: Option<(gst::Pad, gst::PadProbeId)>,
-    /// #378: the formatted `self.runtime.run(...)` error from [`Self::launch`]. Take
+    /// #378: the formatted error of a launch that did not start, from [`Self::launch`]. Take
     /// semantics via [`Self::take_launch_error`], so the caller fails the session exactly
     /// once per occurrence rather than on every poll.
     launch_error: Option<String>,
@@ -683,6 +694,7 @@ impl AppSource {
             container_spec,
             runtime: ContainerRuntime::from_env(),
             runtime_dir: res.runtime_dir.clone(),
+            home_root: cfg.home_root.clone(),
             nvidia_lib32_path: cfg.nvidia_lib32_path.clone(),
             display: AppDisplayMode {
                 width: cfg.stream.width,
@@ -1194,7 +1206,7 @@ impl AppSource {
                 .insert("PULSE_SERVER".to_string(), server_uri.clone());
             // No PULSE_COOKIE: the sidecar socket grants anonymous auth, so a shared
             // cookie is neither needed nor reliable across the pressure-vessel sandbox
-            // (host.rs / audio::pulse_run_args). PULSE_SINK routes name-picking clients
+            // (audio::pulse_run_args). PULSE_SINK routes name-picking clients
             // to the session's baked-in null-sink; an operator PULSE_SINK from the app
             // catalog wins, so only default when the app config did not set one.
             effective_spec
@@ -1256,7 +1268,9 @@ impl AppSource {
         // The previous observer keeps only its own retired handles and publishes into
         // them harmlessly.
         self.observation = GenerationObservation::new();
-        match self.runtime.run(&container_spec, &params) {
+        let started = super::home::validate_nested_mounts(&container_spec, &self.home_root)
+            .and_then(|()| self.runtime.run(&container_spec, &params));
+        match started {
             Ok(c) => {
                 tracing::info!(
                     "source '{}': app container '{}' launched into compositor socket '{}'",
@@ -1301,6 +1315,12 @@ impl AppSource {
         observer: GenerationObserver,
     ) {
         spawn_observer(self.sink_name.clone(), application, observer);
+    }
+
+    /// The id the runtime was built under: what its containers and its teardown
+    /// deadline are keyed on.
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Tear down (idempotent): stop the app container, release the pulse sidecar

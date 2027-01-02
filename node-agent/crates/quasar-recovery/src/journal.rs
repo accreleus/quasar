@@ -361,10 +361,6 @@ impl JournalDir {
         scan
     }
 
-    pub fn latest(&self) -> Option<Journal> {
-        self.scan().journals.pop()
-    }
-
     pub fn next_seq(&self) -> u64 {
         self.scan().journals.last().map(|j| j.seq + 1).unwrap_or(1)
     }

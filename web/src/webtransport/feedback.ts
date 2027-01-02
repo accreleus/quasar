@@ -20,8 +20,12 @@ export const REORDER_MIN_SAMPLES = 8;
 const REORDER_PERCENTILE = 0.99;
 /** Below this many fills `ceil(0.99 * n) === n` (the single largest fill); the reorder judge uses
  *  the 2nd-largest instead so one outlier in a sparse second cannot mark the path severe (#1446). */
-const REORDER_PERCENTILE_MIN_SAMPLES = 100;
+export const REORDER_PERCENTILE_MIN_SAMPLES = 100;
 const BUCKET_MS = 5;
+/** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
+ *  (#1446), a multiple of {@link BUCKET_MS}. Lab pass 2: `delay 10ms 10ms` measured 17-19 ms,
+ *  `delay 5ms 5ms` 9-10, so 15 leaves 5 ms margin. */
+export const REORDER_SEVERE_MS = 15;
 /** The most missing ranges held for the reorder window: past it, the oldest go first (read as lost). */
 export const MAX_GAPS = 4096;
 /** Channels whose datagrams carry `pkt_seq` (§Channels): video, audio, audio redundancy, FEC. */
@@ -98,6 +102,12 @@ class LatenessWindow {
     return b;
   }
 
+  /** The samples in the history as of `now` at least `ms` late; `ms` is a multiple of {@link BUCKET_MS}. */
+  atLeast(ms: number, now: number): number {
+    this.expire(now);
+    return this.buckets.slice(ms / BUCKET_MS).reduce((n, k) => n + k, 0);
+  }
+
   private expire(now: number): void {
     for (; this.head < this.entries.length && now - this.entries[this.head].at > REORDER_HISTORY_MS; this.head++) {
       this.buckets[this.entries[this.head].bucket] -= this.entries[this.head].n;
@@ -113,6 +123,8 @@ class LatenessWindow {
 export interface Lateness {
   samples: number;
   p99Ms: number | null;
+  /** The fills at least {@link REORDER_SEVERE_MS} late. */
+  severe: number;
 }
 
 export interface FeedbackMessage {
@@ -184,7 +196,11 @@ export class FeedbackRecorder {
    *  severe. Only datagrams that reached the page count: Chrome discards some of the latest unread (#1446). */
   lateness(now: number): Lateness {
     const b = this.rawWin.bucket(now, true);
-    return { samples: this.rawWin.count(now), p99Ms: b === null ? null : b * BUCKET_MS };
+    return {
+      samples: this.rawWin.count(now),
+      p99Ms: b === null ? null : b * BUCKET_MS,
+      severe: this.rawWin.atLeast(REORDER_SEVERE_MS, now),
+    };
   }
 
   /** One datagram as it arrived, at `at` ms on the monotonic clock. */

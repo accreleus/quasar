@@ -8,7 +8,7 @@ import { median, percentile } from "../lib/stats";
 import type { CaptureMetrics } from "../input/capture";
 import { getOrCreateDeviceKey } from "../webrtc/capability";
 import { classifyClientHealth } from "../webrtc/clientHealth";
-import { estimateClockOffset, shouldPostClock, type ClockSample, type PostedClock } from "../webrtc/clockOffset";
+import { estimateClockOffset, shouldPostClock, type ClockSample, type HostFrames, type PostedClock } from "../webrtc/clockOffset";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
 import { addAudioDropouts, addAudioUnderruns, EMPTY_SNAPSHOT, newPostedCounters, type PostedCounters, type TelemetrySnapshot } from "../webrtc/telemetry";
 import { REORDER_MIN_SAMPLES, type Lateness } from "./feedback";
@@ -39,6 +39,9 @@ export interface WtTelemetryOptions {
    *  frame: `requestAnimationFrame`. A hidden tab never calls back. */
   requestFrame?: (cb: (displayMs: number) => void) => void;
   deviceKey?: string;
+  /** The display frame that shows what was submitted before it. Unlike the cadence, told also after
+   *  a break and in a hidden tab. */
+  onDisplayed?: (displayMs: number) => void;
   /** The page view's posted totals, carried into a WebRTC fallback. */
   counters?: PostedCounters;
   /** The input capture's metrics (null: none yet). Called once a tick, as WebRTC calls it once a poll. */
@@ -103,6 +106,7 @@ export class WtTelemetry {
   private readonly g2g: number[] = [];
   private readonly clock: ClockSample[] = [];
   private rttMs: number | null = null;
+  private hostFrames: HostFrames | null = null;
   private codec: string | null = null;
   private decodeFailed = false;
   private cushionMs = 0;
@@ -276,10 +280,12 @@ export class WtTelemetry {
   /**
    * One control-stream pong: its round trip, and the agent's wall clock `tw` (Unix ms) at
    * the instant it answered (transport-webtransport.md §Ping and pong). The offset is
-   * host − client, the direction every other consumer uses (clockOffset.ts).
+   * host − client, the direction every other consumer uses (clockOffset.ts). `hostFrames` is
+   * that pong's `frames`, null when it carried none.
    */
-  pong(rttMs: number, agentWallMs?: number): void {
+  pong(rttMs: number, agentWallMs?: number, hostFrames: HostFrames | null = null): void {
     this.rttMs = rttMs;
+    this.hostFrames = hostFrames;
     if (typeof agentWallMs !== "number" || !Number.isFinite(agentWallMs)) return;
     this.clock.push({ rtt: rttMs, offset: agentWallMs - (this.nowEpochMs() - rttMs / 2) });
     if (this.clock.length > CLOCK_WINDOW) this.clock.shift();
@@ -317,6 +323,7 @@ export class WtTelemetry {
    *  last display frame are one displayed frame (the later ones cover the earlier). */
   private displayed(displayMs: number, run: number): void {
     this.awaitingDisplay = false;
+    this.opts.onDisplayed?.(displayMs);
     // Asked for before a break (a hidden tab runs no callback until it is shown; a reconnect): the
     // wait for the first new picture is not an interval.
     if (run !== this.run) return;
@@ -370,6 +377,7 @@ export class WtTelemetry {
       clientHealthReason: health.reason,
       negotiatedCodec: this.codec,
       framesDecodedTotal: this.framesTotal,
+      ...(this.hostFrames ? { hostFrames: this.hostFrames } : {}),
       bytesReceivedTotal: this.bytesTotal,
       audioConcealedSamples: this.counters.audioConcealedSamples,
       audioConcealmentEvents: this.counters.audioConcealmentEvents,

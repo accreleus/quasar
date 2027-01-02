@@ -1,0 +1,1 @@
+DROP TABLE host_journal_restored_history;

@@ -54,6 +54,24 @@ function iconAttrsPlain({ label, className, ...rest }: IconProps) {
   };
 }
 
+// ── Reorder controls ─────────────────────────────────────────────────────────
+
+export function IconArrowUp() {
+  return (
+    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+      <path d="M2.5 7.5L6 4l3.5 3.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function IconArrowDown() {
+  return (
+    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+      <path d="M2.5 4.5L6 8l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 // ── Close / search / chevrons ────────────────────────────────────────────────
 
 export function IconClose(props: IconProps) {
@@ -230,8 +248,7 @@ export function IconMore(props: IconProps) {
   );
 }
 
-/** Filled play triangle — also imported by AppHomeNext.tsx via
- * pages/app/libraryDetail.tsx's re-export (same glyph, one definition). */
+/** Filled play triangle. */
 export function IconPlayGlyph(props: IconProps) {
   return (
     <svg {...iconAttrsFilled(props)}>
@@ -251,7 +268,7 @@ export function IconHeart({ filled, ...props }: IconProps & { filled?: boolean }
   );
 }
 
-/** The launch card's "Adjust" affordance — three sliders, ported verbatim
+/** The game page's "Change" affordance — three sliders, ported verbatim
  * from design_mockups/library-expanded-hero.html's `.lc-edit svg`. */
 export function IconSliders(props: IconProps) {
   return (
@@ -339,7 +356,7 @@ export function IconStatusDanger(props: IconProps) {
 
 // ── Shell glyph registry (rail, user menu, command palette) ──────────────────
 //
-// The v3 shell addresses its glyphs by name: `adminNav.ts`/`accountNav.ts`
+// The v3 shell addresses its glyphs by name: `adminNav.ts`/`onepage/sections.ts`
 // describe the IA as data (`icon: "fleet"`), and Rail/CommandPalette turn a
 // name into a glyph. That keeps the nav definitions component-free and
 // testable, and it is the same indirection the mock uses (`I{}` +

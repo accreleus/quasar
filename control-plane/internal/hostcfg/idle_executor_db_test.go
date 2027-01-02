@@ -36,7 +36,7 @@ func TestIdleExecutorOffersOnlyAfterFreshIdleAndKeepsStatusUnapplied(t *testing.
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestIdleExecutorDistinguishesScheduledFromActiveHostJobs(t *testing.T) {
 			if err != nil || preview == nil || !preview.Available {
 				t.Fatalf("preview: %+v %v", preview, err)
 			}
-			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -236,7 +236,7 @@ func TestIdleExecutorExpiresNeverOfferedApprovalWithoutTouchingOtherHolds(t *tes
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestIdleExecutorPerDeliveryFailureStaysProtectedUntilJournal(t *testing.T) 
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestIdleExecutorReconnectClosesUnstartedFailureAndApprovalTogether(t *testi
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestIdleExecutorJournalAdvancesOnlyOneOwnedAttempt(t *testing.T) {
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +575,7 @@ func TestIdleExecutorReconstructsLostAcceptedReportFromAuthenticatedInventory(t 
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +647,7 @@ func offeredHardwareAttempt(t *testing.T, pool *pgxpool.Pool, store *Store) (str
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); err != nil {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); err != nil {
 		t.Fatal(err)
 	}
 	first := "00000000-0000-4000-8000-000000000338"
@@ -745,7 +745,7 @@ func TestRecoveredReplayKeepsALaterAppliedGroup(t *testing.T) {
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("retry preview: %+v %v", preview, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); err != nil {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.ObserveIdleHeartbeat(ctx, hostID, second, []string{}); err != nil {

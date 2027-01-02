@@ -7,7 +7,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fail() { echo "ci-local test: $*" >&2; exit 1; }
 # Planted failures must not raise annotations on a green CI run.
-unset GITHUB_ACTIONS GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE CI_COUNTS CI_REPORT
+unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE CI_COUNTS CI_REPORT
 cases=0
 expect() { # expect <exit> <text it must print> <command...>
   local want="$1" text="$2" out rc=0
@@ -75,6 +75,33 @@ no c 4 0 "executed 4, under the floor of 5" "$(bin 4 4 0 0 0)"
 no c 9 3 "skipped 3, over the ceiling of 2" "$(bin 12 9 0 3 0)"
 expect 7 "status=FAIL executed=9 skipped=0 rc=7: the command failed" tell c 7 "$(bin 9 9 0 0 0)"   # green-looking output
 expect 127 "rc=127: the command failed" count c no-such-tool-here
+# Tests that returned early are named by what would run them and why, on the log and in the
+# GitHub job summary (#1785). Only the first group is what the live gate runs.
+said="self-skipped=4: these tests did not run here (or not in full), and cargo counts them as passed
+  Need an element the live gate has; run: bash scripts/verify/ci-gate.sh live (a gate of make ci)
+    2 because no \"b\":
+      m::one
+      m::two
+  Need a GPU or other hardware: no hosted job runs these
+    1 because no device: x:
+      m::gpu
+  Cannot run as this user or on this machine
+    2 because root:
+      m::root
+      m::two"
+selfskip="$(printf '%s\n' 'test m::two ... SELF-SKIP m::two: needs the toolchain image: no "b"' ok \
+  'SELF-SKIP m::one: needs the toolchain image: no "b"' 'SELF-SKIP m::one: needs the toolchain image: no "b"' \
+  'SELF-SKIP m::two: root' 'SELF-SKIP m::root: root' 'SELF-SKIP m::gpu: needs a GPU: no device: x' \
+  "$(bin 9 9 0 0 0)")"
+out="$(GITHUB_STEP_SUMMARY="$work/summary" tell c 0 "$selfskip")" || fail "self-skips changed the verdict: $out"
+for where in "$out" "$(cat "$work/summary")"; do
+  [[ "$where" == *"$said"* ]] || fail "self-skips are not named: $where"
+done
+[[ "$out" == *"status=ok executed=9 skipped=0"* ]] || fail "self-skips changed the counts: $out"
+[[ "$(tell c 0 "$(bin 9 9 0 0 0)")" != *self-skipped* ]] || fail "self-skips named where there are none"
+[[ "$(tell c 0 "SELF-SKIP m::gpu: needs a GPU: no device"$'\n'"$(bin 9 9 0 0 0)")" != *ci-gate.sh* ]] ||
+  fail "the live gate is offered for a test that needs a GPU"
+cases=$((cases + 1))
 stub "$work/tee/tee" 'cat; exit 1'
 printf '%s\n' "$(bin 9 9 0 0 0)" > "$work/cmd.out"
 expect 1 "could not capture its output" env PATH="$work/tee:$PATH" bash "$v/ci-count.sh" c "$work/cmd" 0
@@ -235,6 +262,25 @@ image "$three"; expect 0 "a_client_that_falls_back" live webtransport img
 image 'echo 1.0'; expect 1 "is not the GStreamer deploy/pins.env pins" live check-image img
 image 'exit 1'; expect 1 "Could not read the base image" live image
 
+# ── ci-rust.sh ───────────────────────────────────────────────────────────────
+rust() { PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-rust.sh" "$@"; }
+image 'echo "docker $*"; exit 9'
+expect 0 "$repo/node-agent" rust run pwd                              # no container: right here
+expect 9 "docker exec -u ci " env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" \
+  bash "$repo/scripts/verify/ci-rust.sh" run cargo test
+expect 2 "QUASAR_RUST_CONTAINER must name the container" rust start img
+expect 9 "-v /dev/input:/dev/input" rust uinput img
+image '[ "$1" != exec ] || { cat > "$0.stdin"; exit 9; }'             # the preparation fails
+expect 9 "" env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-rust.sh" start img
+grep -q '^for element in interpipesink waylanddisplaysrc; do$' "$work/bin/docker.stdin" || fail "ci-rust.sh sent no preparation"
+d="$work/prune/node-agent/target/debug"
+mkdir -p "$work/prune/scripts/verify" "$d"/{incremental,build/{quasar-a,gst-plugin-pyrowave,serde}/h/out}
+cp "$repo/scripts/verify/ci-cargo-prune.sh" "$work/prune/scripts/verify/"
+touch "$d"/{quasar,build/serde/h/out/libserde.rlib}
+expect 0 "" bash "$work/prune/scripts/verify/ci-cargo-prune.sh"
+[ "$(cd "$d" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "./build ./build/serde ./build/serde/h ./build/serde/h/out ./build/serde/h/out/libserde.rlib " ] ||
+  fail "ci-cargo-prune.sh left: $(cd "$d" && find . -mindepth 1)"
+
 # ── ci-local.sh ──────────────────────────────────────────────────────────────
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export GIT_CONFIG_GLOBAL="$work/gitconfig" QUASAR_GATE_LOCK="$work/gate.lock"
@@ -370,7 +416,7 @@ edit() { # edit <file> <sed script>: it must change something
   local was; was="$(cat "$1")"
   sed -i "$2" "$1"; [ "$(cat "$1")" != "$was" ] || fail "the edit changed nothing: $2"
 }
-fresh; parity 0 "18 jobs accounted for, 5 required checks present"
+fresh; parity 0 "19 jobs accounted for, 5 required checks present"
 for wf in ci agent-live; do
   printf '  sneaky:\n    runs-on: ubuntu-26.04\n' >> "$p/.github/workflows/$wf.yml"
   parity 1 "$wf.yml:sneaky is in the workflow but not in ci-jobs.txt"

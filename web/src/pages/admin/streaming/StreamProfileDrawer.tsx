@@ -10,8 +10,9 @@ import type { CatalogCodec, StreamProfile, StreamProfileWrite } from "../../../a
 import { Button } from "../../../components/Button";
 import { Chip } from "../../../components/Chip";
 import { Drawer } from "../../../components/Drawer";
-import { SelectField, Switch, TextField } from "../../../components/TextField";
-import { deleteDisabledTitle, isStreamProfileInUse } from "./streamProfileHelpers";
+import { Switch } from "../../../components/Switch";
+import { SelectField, TextField } from "../../../components/TextField";
+import { DELETE_DISABLED_TITLE, isStreamProfileInUse } from "./streamProfileHelpers";
 
 interface StreamProfileDrawerProps {
   /** null = creating a new rung (an empty drawer). */
@@ -152,7 +153,7 @@ export function StreamProfileDrawer({
           <Button
             variant="danger"
             disabled={isNew || inUse}
-            title={inUse ? deleteDisabledTitle(sessionCount) : undefined}
+            title={inUse ? DELETE_DISABLED_TITLE : undefined}
             onClick={() => profile && onRequestDelete(profile)}
           >
             Delete
@@ -331,9 +332,7 @@ export function StreamProfileDrawer({
             )}
           </div>
           <span className="hint">
-            {sessionCount > 0
-              ? "Past sessions recorded this rung as the one they resolved to, so it can no longer be deleted. That history is what makes a session's settings explainable."
-              : "A rung in use cannot be deleted."}
+            A rung listed by a launch profile cannot be deleted. Past sessions do not block it.
           </span>
         </div>
       </div>

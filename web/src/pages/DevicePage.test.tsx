@@ -39,6 +39,8 @@ function stubFetch(...answers: Array<() => Response>) {
 const calls = (fetch: ReturnType<typeof stubFetch>) =>
   fetch.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body))]);
 
+const loggedOut = vi.fn();
+
 function Auth({ signedIn, children }: { signedIn: boolean; children: ReactNode }) {
   const [status, setStatus] = useState<AuthContextValue["status"]>(signedIn ? "authenticated" : "unauthenticated");
   const value: AuthContextValue = {
@@ -49,7 +51,10 @@ function Auth({ signedIn, children }: { signedIn: boolean; children: ReactNode }
     sessionExpired: false,
     login: async () => setStatus("authenticated"),
     claim: vi.fn(),
-    logout: async () => setStatus("unauthenticated"),
+    logout: async (opts) => {
+      loggedOut(opts);
+      setStatus("unauthenticated");
+    },
   };
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
@@ -257,6 +262,7 @@ describe("DevicePage", () => {
     }
 
     fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
+    expect(loggedOut).toHaveBeenLastCalledWith({ hereOnly: true }); // a stream in another tab goes on
     await waitFor(() => expect(window.location.pathname).toBe("/login"));
     signIn();
 

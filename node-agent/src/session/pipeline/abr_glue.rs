@@ -609,9 +609,13 @@ fn write_encoder_bitrate_with(
     let cpb = cpb_size_kbits(kbps, fps);
     match choice {
         EncoderChoice::Openh264 => set_u32("bitrate", kbps.saturating_mul(1000)), // bit/s
+        // #1809: each of these writes alone restarts the GOP with an IDR in GStreamer 1.28.8
+        // (`reconf`), so leaving `cpb-size` out saves no keyframe. Keep it: the element
+        // answers this too-small value with 2 s of the NEW bitrate, and without the write it
+        // keeps 2 s of the old one, which is 20 s after a 10x step down.
         EncoderChoice::Va => {
             set_u32("bitrate", kbps); // kbit/s
-            set_u32("cpb-size", cpb); // kbits — one-frame VBV
+            set_u32("cpb-size", cpb); // kbits
         }
         EncoderChoice::Nvenc => {
             // nvcudah264enc wants property_from_str, matching make_nvenc_encoder.
@@ -944,6 +948,7 @@ pub(super) fn apply_webrtc_pacer(
             token = "abr-webrtc-pacer",
             session_id = %session_id,
             pacing_factor = pacer.pacing_factor,
+            covers_fec = pacer.covers_fec,
             max_carry_ticks = pacer.max_carry_ticks,
             max_queue_ms = pacer.max_queue_ms,
             rtx_lead = pacer.rtx_lead,
@@ -951,6 +956,90 @@ pub(super) fn apply_webrtc_pacer(
         );
     }
     true
+}
+
+/// `rtpulpfecenc`'s `pt` for a peer that took no ULPFEC: it then sends no FEC, whatever its
+/// `percentage`.
+const FEC_PT_NONE: u32 = 255;
+/// The upper bound of `rtpgccbwe`'s `pacing-factor`.
+const MAX_PACING_FACTOR: f64 = 10.0;
+
+/// The `pacing-factor` that leaves media the headroom `pacer` gives it once the FEC packets
+/// share the pacer.
+fn pacing_factor_with_fec(
+    pacer: crate::session::settings::WebRtcPacer,
+    fec_pt: u32,
+    fec_percentage: u32,
+) -> f64 {
+    if !pacer.covers_fec || fec_pt == FEC_PT_NONE || fec_percentage == 0 {
+        return pacer.pacing_factor;
+    }
+    // A share of packets, each as long as the longest it protects: at low bitrates, where a frame
+    // is a few packets and the last is short, FEC is more of the bytes than this.
+    (pacer.pacing_factor * f64::from(100 + fec_percentage) / 100.0).min(MAX_PACING_FACTOR)
+}
+
+/// Keeps one transport's pacing rate above media plus FEC (#1756): `webrtcbin` puts its FEC
+/// encoder in front of `rtpgccbwe`, so the pacer carries both.
+///
+/// Read from the encoder, never from the transceiver's `fec-percentage` alone: that is 100 with
+/// FEC off, and stays set for a peer that took no ULPFEC. Both handles are weak: closures on
+/// the elements hold this.
+struct FecPacing {
+    configured: crate::session::settings::WebRtcPacer,
+    session_id: String,
+    pacer: Mutex<Option<glib::WeakRef<gst::Element>>>,
+    fec: Mutex<Option<glib::WeakRef<gst::Element>>>,
+}
+
+impl FecPacing {
+    /// Follow the FEC encoder `webrtcbin` adds, before or after it asks for the pacer. Of two,
+    /// the last added wins; there is one per RTP transceiver, and this transport sends only video.
+    fn watch(self: &Arc<Self>, webrtc: &gst::Element) {
+        let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else {
+            return;
+        };
+        let this = self.clone();
+        bin.connect_deep_element_added(move |_, _, element| {
+            if element.factory().is_none_or(|f| f.name() != "rtpulpfecenc") {
+                return;
+            }
+            *this.fec.lock().unwrap() = Some(element.downgrade());
+            for property in ["pt", "percentage"] {
+                let this = this.clone();
+                element.connect_notify(Some(property), move |_, _| this.apply());
+            }
+            this.apply();
+        });
+    }
+
+    fn apply(&self) {
+        // Held across the write: of two changes at once, the last to write has read both.
+        let pacer = self.pacer.lock().unwrap();
+        let fec = self.fec.lock().unwrap().as_ref().and_then(|e| e.upgrade());
+        let (Some(pacer), Some(fec)) = (pacer.as_ref().and_then(|e| e.upgrade()), fec) else {
+            return;
+        };
+        let percentage = fec.property::<u32>("percentage");
+        let factor = pacing_factor_with_fec(self.configured, fec.property("pt"), percentage);
+        if pacer.property::<f64>("pacing-factor") == factor {
+            return;
+        }
+        pacer.set_property("pacing-factor", factor);
+        tracing::info!(
+            token = "abr-webrtc-pacer-fec",
+            session_id = %self.session_id,
+            configured_pacing_factor = self.configured.pacing_factor,
+            pacing_factor = factor,
+            fec_percentage = percentage,
+            "{}",
+            if factor == self.configured.pacing_factor {
+                "WebRTC pacing rate back to the configured factor: no FEC is sent"
+            } else {
+                "WebRTC pacing rate raised to cover media plus FEC"
+            }
+        );
+    }
 }
 
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
@@ -1022,7 +1111,12 @@ pub(super) fn enable_abr(
         return None;
     }
     let pacer = cfg.webrtc_pacer;
-    let pacer_session_id = session_id.clone();
+    let fec_pacing = Arc::new(FecPacing {
+        configured: pacer,
+        session_id: session_id.clone(),
+        pacer: Mutex::new(None),
+        fec: Mutex::new(None),
+    });
     let (abr_loop, plan) = arm(
         encoder,
         cfg,
@@ -1039,6 +1133,7 @@ pub(super) fn enable_abr(
     let floor_bps = (plan.launch_floor_kbps as u64).saturating_mul(1000);
     let ceiling_bps = (plan.ceiling_kbps as u64).saturating_mul(1000);
 
+    fec_pacing.watch(webrtc);
     // webrtcbin emits request-aux-sender once per send RTP session (one transport under
     // max-bundle). Guard to exactly one rtpgccbwe so two estimators can never fight over
     // the same encoder.
@@ -1055,7 +1150,10 @@ pub(super) fn enable_abr(
                 return None;
             }
         };
-        apply_webrtc_pacer(&bwe, pacer, &pacer_session_id);
+        if apply_webrtc_pacer(&bwe, pacer, &fec_pacing.session_id) {
+            *fec_pacing.pacer.lock().unwrap() = Some(bwe.downgrade());
+            fec_pacing.apply();
+        }
         // Keep the estimator's own search within the tier bounds (bps); guarded in case a
         // future plugin rev renames these.
         if bwe.find_property("min-bitrate").is_some() {
@@ -2621,7 +2719,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = smooth_rung_cfg(8000);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let stage = super::super::scale_stage::build_scale_stage(&cfg, None).unwrap();
         assert!(stage.supported, "the software arm always carries the lever");
@@ -2691,7 +2789,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = smooth_rung_cfg(8000);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let stage = super::super::scale_stage::build_scale_stage(&cfg, None).unwrap();
         let lever = Arc::new(EncodeResolutionLever::new(stage, encoder.clone(), |_| {}));
@@ -2762,7 +2860,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = smooth_rung_cfg(8000);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let stage = super::super::scale_stage::build_scale_stage(&cfg, None).unwrap();
         assert!(stage.supported, "the software arm always carries the lever");
@@ -2881,7 +2979,7 @@ mod tests {
         let mut cfg = cfg_with_floors(0, Some(500));
         cfg.abr_governor.min_interval_ms = 1;
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client =
             feedback_abr(&encoder, &cfg, metrics.clone(), trace, "q".into(), None).unwrap();
@@ -2950,7 +3048,7 @@ mod tests {
         let mut cfg = cfg_with_floors(0, Some(500));
         cfg.abr_governor.min_interval_ms = 1;
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let choice = cfg.encoder;
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
@@ -3010,7 +3108,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = cfg_with_floors(0, Some(500));
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
             .expect("this encoder takes live writes");
@@ -3043,7 +3141,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = cfg_with_floors(0, Some(500));
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
             .expect("this encoder takes live writes");
@@ -3076,7 +3174,7 @@ mod tests {
         let mut cfg = cfg_with_floors(0, Some(500));
         cfg.abr_governor.min_interval_ms = 1;
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
             .expect("this encoder takes live writes");
@@ -3812,7 +3910,7 @@ mod tests {
             .property("bitrate", launch_bps / 4)
             .build()
         else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let lever = software_lever((cfg.stream.width, cfg.stream.height));
         lever.set_rung(1280, 720).unwrap();
@@ -3861,7 +3959,7 @@ mod tests {
         init();
         let cfg = cfg_with_floors(0, None);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let lever = software_lever((cfg.stream.width, cfg.stream.height));
         lever.set_rung(1280, 720).unwrap();
@@ -3892,10 +3990,7 @@ mod tests {
     fn lever_on_an_unsupported_path_errors() {
         init();
         if super::super::scale_stage::vulkanscale_present() {
-            eprintln!(
-                "SKIP lever_on_an_unsupported_path_errors: this registry carries vulkanscale (#533)"
-            );
-            return;
+            return crate::test_skip::self_skip("this registry carries vulkanscale");
         }
         let mut settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
         settings.encoder = EncoderChoice::Vulkan;
@@ -4399,7 +4494,7 @@ mod tests {
         init();
         let enc = match gst::ElementFactory::make("openh264enc").build() {
             Ok(e) => e,
-            Err(_) => return, // openh264 unavailable: skip
+            Err(_) => return super::super::live_skip("this image has no openh264enc"),
         };
         write_encoder_bitrate(&enc, EncoderChoice::Openh264, 6000, 60);
         let got: u32 = enc.property("bitrate");
@@ -4419,7 +4514,7 @@ mod tests {
             .build()
         {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => return super::super::live_skip("this image has no openh264enc"),
         };
         write_encoder_bitrate(&enc, EncoderChoice::Openh264, 3000, 30);
         assert_eq!(enc.property::<u32>("bitrate"), 3_000_000);
@@ -4432,7 +4527,7 @@ mod tests {
     fn writable_openh264_true_when_bitrate_present() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(
             encoder_abr_writable(&enc, EncoderChoice::Openh264),
@@ -4446,7 +4541,7 @@ mod tests {
     fn writable_va_gate_disarms_when_cpb_property_missing() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(
             !encoder_abr_writable(&enc, EncoderChoice::Va),
@@ -4459,7 +4554,7 @@ mod tests {
     fn writable_nvenc_gate_disarms_when_vbv_property_missing() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(
             !encoder_abr_writable(&enc, EncoderChoice::Nvenc),
@@ -4473,7 +4568,7 @@ mod tests {
     fn write_bitrate_is_a_noop_for_missing_hardware_properties() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         write_encoder_bitrate(&enc, EncoderChoice::Va, 5000, 60);
         write_encoder_bitrate(&enc, EncoderChoice::Nvenc, 5000, 60);
@@ -4486,7 +4581,7 @@ mod tests {
     fn speed_bias_writable_false_for_openh264() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(!encoder_speed_bias_writable(&enc, EncoderChoice::Openh264));
         // And the VA/NVENC gates disarm too (openh264 lacks target-usage / preset).
@@ -4499,7 +4594,7 @@ mod tests {
     fn write_speed_bias_is_panic_safe_on_missing_props() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         write_encoder_speed_bias(&enc, EncoderChoice::Openh264, 2, 4); // inert
         write_encoder_speed_bias(&enc, EncoderChoice::Va, 2, 4); // target-usage absent → guarded
@@ -4611,6 +4706,7 @@ mod tests {
             max_carry_ticks: 4,
             max_queue_ms: 10,
             rtx_lead: false,
+            covers_fec: true,
         };
         let lines = crate::test_log::logged(|| {
             assert!(
@@ -4657,6 +4753,38 @@ mod tests {
             default_lines.is_empty(),
             "default pacer with no override must stay quiet on an older image: {default_lines:?}"
         );
+    }
+
+    #[test]
+    fn the_pacing_factor_grows_by_the_fec_share_and_only_by_it() {
+        let parse = |raw| crate::session::settings::parse_webrtc_pacer(Some(raw));
+        // No FEC on the wire: the configured factor to the bit, whatever it is.
+        for raw in [
+            "default",
+            "upstream",
+            "pacing-factor=1.1",
+            "pacing-factor=10",
+        ] {
+            let pacer = parse(raw);
+            for (pt, percentage) in [(98, 0), (FEC_PT_NONE, 0), (FEC_PT_NONE, 100)] {
+                assert_eq!(
+                    pacing_factor_with_fec(pacer, pt, percentage),
+                    pacer.pacing_factor
+                );
+            }
+        }
+        for (raw, percentage, want) in [
+            ("default", 20, 1.5),
+            ("default", 100, 2.5),
+            ("pacing-factor=1.5", 20, 1.8),
+            // It reproduces the unpatched pacer, which paces media and FEC at 1.0x.
+            ("upstream", 20, 1.0),
+            // Over the property's range, setting it panics.
+            ("pacing-factor=9", 20, MAX_PACING_FACTOR),
+        ] {
+            let got = pacing_factor_with_fec(parse(raw), 98, percentage);
+            assert!((got - want).abs() < 1e-9, "{raw} at {percentage}%: {got}");
+        }
     }
 
     // ---- #1805: NVENC soft retarget (vbv-buffer-size band) ----
@@ -4848,6 +4976,32 @@ mod tests {
             rec.writes_for("vbv-buffer-size"),
             vec![cpb_size_kbits(18_000, 60), cpb_size_kbits(15_000, 60)],
             "default (knob off) keeps writing 1-frame VBV on every retarget"
+        );
+    }
+
+    // #1809: the exact writes, in order, a retarget makes on the encoders that issue leaves alone.
+    #[test]
+    fn vulkan_and_default_nvenc_retarget_writes_are_exact() {
+        init();
+        let writes = |choice| {
+            let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+            let enc: gst::Element = rec.clone().upcast();
+            write_encoder_bitrate_with(&enc, choice, 18_000, 60, false);
+            write_encoder_bitrate_with(&enc, choice, 15_000, 60, false);
+            rec.writes()
+        };
+        assert_eq!(
+            writes(EncoderChoice::Vulkan),
+            vec![("bitrate", 18_000), ("bitrate", 15_000)]
+        );
+        assert_eq!(
+            writes(EncoderChoice::Nvenc),
+            vec![
+                ("bitrate", 18_000),
+                ("vbv-buffer-size", 300),
+                ("bitrate", 15_000),
+                ("vbv-buffer-size", 250),
+            ]
         );
     }
 

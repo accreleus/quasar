@@ -1,8 +1,8 @@
 // The game page's state. Reuse, not a fork: profiles come from
-// GET /v1/me/profiles?app_id, the selection is the band's own useLaunchDraft
+// GET /v1/me/profiles?app_id, the selection is useLaunchDraft's
 // over optionsFor's model, and a launch goes through useLaunch.launchApp.
 // What Play sends is launchPlan's: no profile wherever the server's own pick
-// streams here (as Home's one-click Play), otherwise what the band sends. A Play
+// streams here (as Home's one-click Play), otherwise the selection. A Play
 // from Change sends a profile only for a selection that differs from Play's.
 // Only the per-game memory of the last launch comes from gameData.ts.
 
@@ -161,7 +161,7 @@ export function useGamePage(app: App) {
     if (model && !remembered && !edited && committed && !sameDraft(committed, model.seed)) commit(model.seed);
   }, [model, remembered, edited]); // not on `committed`: only a seed change moves it
 
-  // Seed from the last launch of this game, once, after the band's own seed.
+  // Seed from the last launch of this game, once, after useLaunchDraft's own seed.
   const appliedRef = useRef(false);
   useEffect(() => {
     if (!model || saved === undefined || appliedRef.current) return;
@@ -354,7 +354,7 @@ export function useGamePage(app: App) {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  // A page, not a band: arrive at its top, whatever the library was scrolled to.
+  // Arrive at the page's top, whatever the library was scrolled to.
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [app.id]);

@@ -21,6 +21,12 @@ import (
 // (409), ErrRungCodecNotAvailable (400), ErrCodecUnsupportedByHost (409), plus
 // the scheduler's admission errors.
 func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp LaunchParams) (LaunchResult, error) {
+	// A repeat is answered before the launch is judged: none of the checks or
+	// side effects below may run for it. scheduleAttempt reads again under the
+	// user lock, which is what decides a race.
+	if err := idempotentReplay(ctx, c.store.pool, userID, lp.IdempotencyKey, lp.RequestHash); err != nil {
+		return LaunchResult{}, err
+	}
 	app, err := c.store.GetLaunchApp(ctx, lp.AppID)
 	if err != nil {
 		return LaunchResult{}, err
@@ -252,6 +258,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		AppImage: app.Image(),
 		// A PyroWave slot is taken under the scheduler's locks (§The PyroWave ceiling).
 		PyroWaveCandidate: pyrowaveCandidate(launchProfile, lp),
+		IdempotencyKey:    lp.IdempotencyKey,
+		IdempotencyHash:   lp.RequestHash,
 	}
 	if app.IsDerived() && app.ExternalSource == "steam" {
 		p.CompatGameID = app.ExternalID
@@ -331,6 +339,10 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	}
 
 	sess, err := c.store.ScheduleAndCreate(ctx, p)
+	// A claim passes the holds (candidacy.teardownHold), so they did not refuse it.
+	if p.claim == nil && errors.Is(err, ErrCapacityExhausted) {
+		c.logTeardownHolds(ctx, p.PinHostID)
+	}
 	var refused *ParkedClaimRefusedError
 	var inUse *HomeInUseError
 	switch {
@@ -367,8 +379,17 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		}
 		return LaunchResult{}, err
 	}
+	if lp.IdempotencyKey != "" {
+		// The key is bound from here: a client that has gone must find its launch
+		// live on the repeat, not failed by this request's cancelled reads.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
 	if p.claim != nil {
 		sess.AdoptSessionID = p.claim.id
+		// The claim ended the parked row by SQL, with no afterTerminal to drop its entries.
+		c.forgetAppLaunchState(p.claim.id)
 		if len(sess.restream) > 0 {
 			c.log.Info("warm steam: claim adopted", "session_id", sess.ID, "adopts", p.claim.id, "restream", sess.restream)
 		}
@@ -464,6 +485,9 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	return LaunchResult{Session: sess, SignalingToken: tok.Plaintext, TokenExpiresAt: tok.ExpiresAt, Notice: sess.notice, Transport: transport}, nil
 }
 
+// keyedLaunchFinishTimeout bounds a keyed launch once it no longer follows its request.
+const keyedLaunchFinishTimeout = 30 * time.Second
+
 // mintLaunchTransport mints the first transport token when the plan chose WebTransport, sets it
 // on sess for the assign dispatch and returns the options for the 201. Nil for a WebRTC session,
 // including one whose plan write failed: sess then still holds the inserted webrtc values.
@@ -471,7 +495,7 @@ func (c *Coordinator) mintLaunchTransport(ctx context.Context, sess *Session, ps
 	if sess.Transport != transportWebTransport || ps.plan == nil || ps.plan.Endpoint == nil {
 		return nil, nil
 	}
-	grant, err := c.store.MintTransportToken(ctx, sess.ID)
+	grant, err := c.store.MintTransportToken(ctx, sess.ID, deref(sess.DeviceID))
 	if err != nil {
 		return nil, err
 	}
@@ -747,54 +771,26 @@ func (c *Coordinator) gatherStreamInputs(
 
 		HoldsPyroWaveSlot: sess.PyroWaveSlot,
 	}
-	// Only a profile that can want WebTransport pays for the endpoint read.
-	if sess.HostID != nil && (chain.Transport == transportWebTransport || chain.Transport == transportOptIn) {
-		if host, err := wtendpoint.Load(ctx, c.store.pool, *sess.HostID); err != nil {
-			c.log.Warn("transport: host endpoint load failed, planning WebRTC",
-				"host_id", *sess.HostID, "err", err)
-		} else {
-			in.Transport.Endpoint = wtendpoint.Resolve(host, in.Now).Endpoint
-		}
-	}
-
-	// Placed-host encoder capability. A missing host is an h264-only host; an
-	// unreported encoder capability skips clamp 5 (unknown → allow).
+	// Placed-host and placed-GPU capabilities in one round-trip (replacing six
+	// separate reads of hosts/gpus). A missing host or read error degrades to
+	// the h264-only floor with unknown encoder caps and WebRTC transport.
+	var gpuDriverIdentity string
 	if sess.HostID != nil {
-		hc, err := c.store.HostCodecs(ctx, *sess.HostID)
+		caps, err := c.store.HostStreamCapabilities(ctx, *sess.HostID, sess.GPUIndex)
 		if err != nil {
-			c.log.Warn("rung: host codec set load failed, logging it as h264-only",
+			c.log.Warn("rung: host stream capabilities load failed, degrading to h264-only",
 				"host_id", *sess.HostID, "err", err)
 			in.HostCodecs = []string{wireCodecH264}
+			in.GPUCodecs = []string{wireCodecH264}
 		} else {
-			in.HostCodecs = hc
-		}
-		// Clamp 1's set. A failed read floors at h264, never the host union: the
-		// union is what dispatched AV1 to a GPU that cannot encode it (#303).
-		in.GPUCodecs = []string{wireCodecH264}
-		if sess.GPUIndex != nil {
-			if gc, err := c.store.GPUCodecs(ctx, *sess.HostID, *sess.GPUIndex); err != nil {
-				c.log.Warn("rung: GPU codec set load failed, assuming h264-only",
-					"host_id", *sess.HostID, "gpu_index", *sess.GPUIndex, "err", err)
-			} else {
-				in.GPUCodecs = gc
+			in.HostCodecs = caps.HostCodecs
+			in.GPUCodecs = caps.GPUCodecs
+			in.HostEncoder = caps.HostEncoder
+			gpuDriverIdentity = caps.GPUDriverIdentity
+			// Only a profile that can want WebTransport resolves an endpoint.
+			if caps.HostFound && (chain.Transport == transportWebTransport || chain.Transport == transportOptIn) {
+				in.Transport.Endpoint = wtendpoint.Resolve(caps.WTHost, in.Now).Endpoint
 			}
-		}
-		known, hw, encName, err := c.store.HostHardwareEncoder(ctx, *sess.HostID)
-		if err != nil {
-			c.log.Warn("rung: host encoder capability load failed, skipping the hardware-encoder clamp",
-				"host_id", *sess.HostID, "err", err)
-		} else {
-			in.HostEncoder = hostEncoderCaps{Known: known, HardwareEncoder: hw, Name: encName}
-		}
-		// The per-codec throughput hint for clamp 6, written onto the same
-		// HostEncoder struct clamp 5 reads. A read error leaves it nil, which is
-		// "unknown" and clamps nothing — unlike the codec set there is no floor to
-		// degrade to, and none is wanted (Store.HostCodecPixelRates).
-		if rates, err := c.store.HostCodecPixelRates(ctx, *sess.HostID); err != nil {
-			c.log.Warn("rung: host codec throughput load failed, skipping the encoder-throughput clamp",
-				"host_id", *sess.HostID, "err", err)
-		} else {
-			in.HostEncoder.PixelRates = rates
 		}
 	}
 
@@ -838,15 +834,8 @@ func (c *Coordinator) gatherStreamInputs(
 		}
 	}
 
-	// The placed GPU's current driver identity, which pickCert refuses a measurement
-	// from another driver against. A read error leaves it empty, i.e. unknown, which
-	// caps against every row exactly as before the identity existed.
-	if identity, err := c.store.GPUDriverIdentity(ctx, *sess.HostID, int(*sess.GPUIndex)); err != nil {
-		c.log.Warn("rung: GPU driver identity load failed, matching certs without it",
-			"host_id", *sess.HostID, "gpu_index", *sess.GPUIndex, "err", err)
-	} else {
-		in.GPUDriverIdentity = identity
-	}
+	// The placed GPU's current driver identity, loaded in the host+GPU read above.
+	in.GPUDriverIdentity = gpuDriverIdentity
 
 	certs, err := c.store.CertsForRungs(ctx, *sess.HostID, int(*sess.GPUIndex), rungIDs, CertStaleness)
 	if err != nil {
@@ -1277,6 +1266,7 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "managed home dispatch binding failed")
 			return false
 		}
+		c.startAssignClock(sessionID)
 		if epoch == nil {
 			return c.commandOK(hostID, wire.ID, wire, assignAckTimeout, sessionID, "assign")
 		}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,34 +13,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/auth"
-	"github.com/accreleus/quasar/control-plane/internal/migrate"
-	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
-// testDB mirrors internal/auth's helper: skipped without TEST_DATABASE_URL so
-// `go test ./...` stays green with no database, exercised for real by
-// `make test-db`.
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping DB integration test")
-	}
-	if err := migrate.Run(migrations.FS, dbURL); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `TRUNCATE users, auth_tokens, user_devices, sessions, apps, hosts RESTART IDENTITY CASCADE`); err != nil {
-		pool.Close()
-		t.Fatalf("truncate: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return dbtest.Open(t)
 }
 
 func dbService(t *testing.T, pool *pgxpool.Pool) (*Service, *auth.Service) {
@@ -194,6 +171,8 @@ func TestReaperDeletesExpiredIdentityWithSessionsAndDevices(t *testing.T) {
 		{"auth_tokens", `SELECT count(*) FROM auth_tokens WHERE user_id::text = $1`},
 		{"user_devices", `SELECT count(*) FROM user_devices WHERE user_id::text = $1`},
 		{"sessions", `SELECT count(*) FROM sessions WHERE user_id::text = $1`},
+		// A sweep is not an operator action, so it records none.
+		{"admin_activity", `SELECT count(*) FROM admin_activity WHERE target_id = $1`},
 	} {
 		var c int
 		if err := pool.QueryRow(ctx, q.sql, got.User.ID).Scan(&c); err != nil {

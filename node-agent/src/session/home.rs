@@ -273,8 +273,8 @@ const STEAM_DATA_DIR: &str = ".local/share/Steam";
 /// Who owns what the agent makes for a nested mount, as the agent sees ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NestedOwnership {
-    /// Make nothing: the container's `PUID` or `PGID` is 0, and the agent never hands
-    /// a directory to root as the app user.
+    /// Make nothing, but still validate a shared mount: the container's `PUID` or `PGID` is 0,
+    /// and the agent never hands a directory to root as the app user.
     Refused,
     /// Make nothing: the engine could not be identified, so how it maps the app user
     /// is unknown. A shared mount refuses the launch; a plain home's repair is skipped.
@@ -330,6 +330,10 @@ pub fn nested_mount_owner(
 /// running agent). A Busy refusal is asked again as the create path does; a failure is
 /// never kept, so the next launch asks again.
 pub fn known_engine() -> Option<crate::buildinfo::EngineIdentity> {
+    #[cfg(test)]
+    if let Some(engine) = ENGINE_FOR_TEST.with_borrow(Clone::clone) {
+        return Some(engine);
+    }
     static KNOWN: std::sync::OnceLock<crate::buildinfo::EngineIdentity> =
         std::sync::OnceLock::new();
     if let Some(engine) = KNOWN.get() {
@@ -345,10 +349,60 @@ pub fn known_engine() -> Option<crate::buildinfo::EngineIdentity> {
     Some(KNOWN.get_or_init(|| engine).clone())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// While set, what [`known_engine`] answers on this thread.
+    pub(crate) static ENGINE_FOR_TEST: std::cell::RefCell<Option<crate::buildinfo::EngineIdentity>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Whether any mount's source is under the home root, the only case the ownership of
 /// what the agent makes can matter.
 pub fn has_mount_under_root(mounts: &[String], home_root: &str) -> bool {
     resolve_root(home_root).is_some_and(|root| !under_root(mounts, &root).is_empty())
+}
+
+/// Prepares and validates a launch's nested mounts. Every launch of an app from the wire
+/// calls it (`AppSource::launch`, the console's `launch_desktop`); without a nested mount
+/// it does nothing. `session_root` stands in for a spec that carries no root.
+///
+/// A nested mount whose source is outside the root passes: `MountPolicy` accepts one only
+/// under `QUASAR_APP_MOUNT_ALLOW`, which only the operator can add to.
+pub fn validate_nested_mounts(
+    spec: &super::container::ContainerSpec,
+    session_root: &str,
+) -> anyhow::Result<()> {
+    validate_nested_mounts_with(spec, session_root, &mut super::container::abandon_operation)
+}
+
+/// [`validate_nested_mounts`] with the engine's retirement of an operation injected.
+fn validate_nested_mounts_with(
+    spec: &super::container::ContainerSpec,
+    session_root: &str,
+    retire: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let home_root = spec.home_root.as_deref().unwrap_or(session_root);
+    let Some(root) = resolve_root(home_root) else {
+        return Ok(());
+    };
+    let (_, nested) = split_home_mounts(&spec.mounts, &root);
+    if nested.is_empty() {
+        return Ok(());
+    }
+    for source in &nested {
+        super::container::prove_source_teardown(source, &mut *retire)
+            .map_err(anyhow::Error::msg)?;
+    }
+    // A swap target's own home may not exist yet, and the walk starts there.
+    provision_home_dirs(&spec.mounts, home_root, None);
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    provision_nested_mounts(
+        &spec.mounts,
+        home_root,
+        nested_mount_owner(spec, euid, &known_engine),
+    )?;
+    Ok(())
 }
 
 /// Makes what each nested mount needs before the container exists, so the runtime
@@ -375,17 +429,16 @@ pub fn provision_nested_mounts(
     let has_nested = || {
         resolve_root(home_root).is_some_and(|root| !split_home_mounts(mounts, &root).1.is_empty())
     };
-    let (owner, root_uid) = match ownership {
-        NestedOwnership::Owned { owner, root_uid } => (owner, root_uid),
-        NestedOwnership::Refused => {
-            if has_nested() {
-                tracing::warn!(
-                    token = "home-nested-owner-root",
-                    "the app container's PUID or PGID is 0: no shared-mount directory is made for it"
-                );
-            }
-            return Ok(());
+    let (owner, root_uid, create) = match ownership {
+        NestedOwnership::Owned { owner, root_uid } => (owner, root_uid, true),
+        NestedOwnership::Refused if has_nested() => {
+            tracing::warn!(
+                token = "home-nested-owner-root",
+                "the app container's PUID or PGID is 0: no shared-mount directory is made for it"
+            );
+            (None, 0, false)
         }
+        NestedOwnership::Refused => return Ok(()),
         NestedOwnership::Unknown if has_nested() => {
             tracing::warn!(
                 token = "home-nested-engine-unknown",
@@ -408,16 +461,18 @@ pub fn provision_nested_mounts(
     let mut chown = |dir: &std::fs::File, uid: u32, gid: u32| {
         std::os::unix::fs::fchown(dir, Some(uid), Some(gid))
     };
-    provision_nested_mounts_with(mounts, home_root, owner, root_uid, &mut chown)
+    provision_nested_mounts_with(mounts, home_root, owner, root_uid, create, &mut chown)
 }
 
 /// [`provision_nested_mounts`] with the chown and the uid that counts as "root-owned"
-/// injected, so tests can observe both without running as root.
+/// injected, so tests can observe both without running as root. Without `create` it only
+/// validates.
 fn provision_nested_mounts_with(
     mounts: &[String],
     home_root: &str,
     owner: Option<(u32, u32)>,
     root_uid: u32,
+    create: bool,
     chown: &mut dyn FnMut(&std::fs::File, u32, u32) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let Some(root) = resolve_root(home_root) else {
@@ -472,9 +527,9 @@ fn provision_nested_mounts_with(
                 (Some(parent), Some(name)) => parent
                     .strip_prefix(&root)
                     .map_err(std::io::Error::other)
-                    .and_then(|above| chain(&root, above, None, true))
-                    .and_then(|()| chain(parent, Path::new(name), owner, true))
-                    .and_then(|()| chain(&source_home, rel, owner, true)),
+                    .and_then(|above| chain(&root, above, None, create))
+                    .and_then(|()| chain(parent, Path::new(name), owner, create))
+                    .and_then(|()| chain(&source_home, rel, owner, create)),
                 _ => Err(std::io::Error::other("nested mount source has no home")),
             },
             None => Err(std::io::Error::other(format!(
@@ -483,16 +538,22 @@ fn provision_nested_mounts_with(
                 rel.display()
             ))),
         }
-        .and_then(|()| chain(&home.host, rel, owner, true));
+        .and_then(|()| chain(&home.host, rel, owner, create));
         if let Err(e) = result {
             tracing::warn!(
                 token = "home-provision-nested-failed",
                 "provision nested mount {}: {e:#}",
                 m.host.display()
             );
-            return Err(e);
+            // A user reads this one, so it names no host path.
+            return Err(std::io::Error::other(format!(
+                "the shared library folder {} is not usable on this host",
+                rel.display()
+            )));
         }
-        tracing::info!("provisioned nested mount: {}", m.host.display());
+        if create {
+            tracing::info!("provisioned nested mount: {}", m.host.display());
+        }
     }
     Ok(())
 }
@@ -529,16 +590,17 @@ fn own_chain(
             base.join(at).display()
         ))
     };
-    let mut dir = open_dir(base).map_err(|e| {
-        if is_symlink_or_not_dir(&e) {
-            std::io::Error::other(format!(
+    let mut dir = match open_dir(base) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+        Err(e) if is_symlink_or_not_dir(&e) => {
+            return Err(std::io::Error::other(format!(
                 "{} is a symlink or not a directory",
                 base.display()
-            ))
-        } else {
-            e
+            )))
         }
-    })?;
+        Err(e) => return Err(e),
+    };
     for (i, name) in names.iter().enumerate() {
         let leaf = i + 1 == names.len();
         dir = match open_dir_at(&dir, name) {
@@ -1214,8 +1276,14 @@ mod tests {
             seen.push((at, u, g));
             Ok(())
         };
-        let result =
-            provision_nested_mounts_with(mounts, root.to_str().unwrap(), owner, euid(), &mut chown);
+        let result = provision_nested_mounts_with(
+            mounts,
+            root.to_str().unwrap(),
+            owner,
+            euid(),
+            true,
+            &mut chown,
+        );
         (result, seen)
     }
 
@@ -1224,7 +1292,7 @@ mod tests {
         if std::env::var_os("QUASAR_APP_PUID").is_some()
             || std::env::var_os("QUASAR_APP_PGID").is_some()
         {
-            return; // the host default is set for this process; the unset case cannot be observed
+            return crate::test_skip::self_skip("QUASAR_APP_PUID or QUASAR_APP_PGID is set");
         }
         let rootful = || Some(engine("docker", "rootful"));
         let owned = |owner| NestedOwnership::Owned { owner, root_uid: 0 };
@@ -1345,6 +1413,103 @@ mod tests {
             !desktop.join(".local").exists() && !steam_home.exists(),
             "made a directory for a root app user"
         );
+    }
+
+    #[test]
+    fn nested_mount_is_validated_for_a_root_app_user() {
+        let (d, root, _desktop, steam_home, mounts) = sharing_mounts();
+        std::fs::create_dir_all(steam_home.join(".local/share/Steam")).unwrap();
+        make_shared_mount_invalid(d.path(), &steam_home);
+        let err =
+            provision_nested_mounts(&mounts, root.to_str().unwrap(), NestedOwnership::Refused)
+                .unwrap_err();
+        assert_eq!(err.to_string(), NOT_USABLE);
+    }
+
+    /// What a user reads: the folder below the home, and no host path.
+    const NOT_USABLE: &str =
+        "the shared library folder .local/share/Steam is not usable on this host";
+
+    fn make_shared_mount_invalid(dir: &Path, steam_home: &Path) {
+        let outside = dir.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let shared = steam_home.join(".local/share/Steam");
+        std::fs::remove_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(&outside, &shared).unwrap();
+    }
+
+    /// A sharing app's spec, with the engine named so a root test process needs none.
+    fn sharing_spec(mounts: Vec<String>) -> crate::session::container::ContainerSpec {
+        ENGINE_FOR_TEST.set(Some(engine("podman", "rootless")));
+        crate::session::container::ContainerSpec {
+            mounts,
+            ..Default::default()
+        }
+    }
+
+    fn nothing_pending(operation: &str) -> anyhow::Result<()> {
+        panic!("asked to retire {operation}")
+    }
+
+    #[test]
+    fn nested_mount_is_validated_on_every_call() {
+        let (d, root, _desktop, steam_home, mounts) = sharing_mounts();
+        let root = root.to_str().unwrap();
+        let spec = sharing_spec(mounts);
+        validate_nested_mounts_with(&spec, root, &mut nothing_pending).unwrap();
+        validate_nested_mounts_with(&spec, root, &mut nothing_pending).unwrap();
+
+        make_shared_mount_invalid(d.path(), &steam_home);
+        let err = validate_nested_mounts_with(&spec, root, &mut nothing_pending).unwrap_err();
+        assert_eq!(err.to_string(), NOT_USABLE);
+    }
+
+    #[test]
+    fn nested_mount_is_validated_under_the_root_its_spec_carries() {
+        let (d, root, _desktop, steam_home, mounts) = sharing_mounts();
+        let mut spec = sharing_spec(mounts);
+        spec.home_root = Some(root.to_str().unwrap().into());
+        let other = d.path().join("other-homes");
+        let other = other.to_str().unwrap();
+        validate_nested_mounts_with(&spec, other, &mut nothing_pending).unwrap();
+
+        make_shared_mount_invalid(d.path(), &steam_home);
+        let err = validate_nested_mounts_with(&spec, other, &mut nothing_pending).unwrap_err();
+        assert_eq!(err.to_string(), NOT_USABLE);
+    }
+
+    #[test]
+    fn a_swap_targets_first_launch_makes_its_home_and_the_shared_mount() {
+        let (_d, root, desktop, steam_home, mounts) = sharing_mounts();
+        std::fs::remove_dir(&desktop).unwrap();
+        let spec = sharing_spec(mounts);
+        validate_nested_mounts_with(&spec, root.to_str().unwrap(), &mut nothing_pending).unwrap();
+        assert!(steam_home.join(".local/share/Steam").is_dir());
+        assert!(desktop.join(".local/share/Steam").is_dir());
+    }
+
+    #[test]
+    fn nested_mount_needs_every_unresolved_writer_retired() {
+        use crate::session::container::retain_pending_application_sources;
+        let (_d, root, _desktop, steam_home, mounts) = sharing_mounts();
+        let root = root.to_str().unwrap();
+        let spec = sharing_spec(mounts);
+        retain_pending_application_sources(
+            format!("quasar-nested-{}", steam_home.display()),
+            [steam_home.display().to_string()].into(),
+            "nested-mount-operation".into(),
+        );
+        let err =
+            validate_nested_mounts_with(&spec, root, &mut |_| Err(anyhow::anyhow!("reply lost")))
+                .unwrap_err();
+        assert!(err.to_string().contains("nested-mount-operation"), "{err}");
+        assert!(
+            !steam_home.exists(),
+            "made a directory with a writer unresolved"
+        );
+
+        validate_nested_mounts_with(&spec, root, &mut |_| Ok(())).unwrap();
+        validate_nested_mounts_with(&spec, root, &mut nothing_pending).unwrap();
     }
 
     #[test]

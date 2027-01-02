@@ -30,6 +30,9 @@
  *       terminal WITHOUT a mint — minting re-attaches and the two tabs displace
  *       each other forever. L3 reads: a dead channel escalates unless the close
  *       code says someone else owns the session now.
+ *   L7  A recovery outlives the runtime (amendment 111). What must survive a
+ *       re-seat (the deadline, the retired connection and socket) lives in the
+ *       page view's RecoveryEpisode; once that is finished no runtime attaches.
  */
 
 import { mintSignalingToken } from "../../api/library";
@@ -41,6 +44,7 @@ import { dataChannelSender } from "../../input/inputSender";
 import { NEUTRAL_MOUSE, type MouseSettings } from "../../input/mouseScale";
 import { QuasarSession, type RebindOutcome, type TakeoverRefusal } from "../../webrtc/session";
 import type { RecoveryState } from "../../webrtc/recovery";
+import { RecoveryEpisode, type EpisodeOwner } from "../../webrtc/recoveryEpisode";
 import { PlayoutController, resolveInitialPlayoutMs } from "../../webrtc/playout";
 import {
   SessionTelemetry,
@@ -49,6 +53,7 @@ import {
   type TelemetrySnapshot,
 } from "../../webrtc/telemetry";
 import { TraceEventEmitter } from "../../webrtc/traceEvents";
+import type { FrameRecordings } from "../../frames/frameRecorder";
 import type { TransportState } from "./launchStall";
 import { isBenchModeEnabled } from "../../bench/benchFlag";
 import type { BenchController } from "../../bench/benchController";
@@ -121,8 +126,17 @@ const ICE_UP: readonly string[] = ["connected", "completed"];
 // point. Once the grace HAS expired the host answers 409, which fails fast, so
 // the larger budget costs nothing in the genuinely-dead case.
 const MINT_RETRY_BUDGET_MS = 120_000;
-const MINT_RETRY_BASE_DELAY_MS = 1_000;
-const MINT_RETRY_MAX_DELAY_MS = 16_000;
+const RECONNECT_FAILED_MESSAGE = "Reconnect failed — this session can no longer be resumed";
+const SESSION_ENDED: RecoveryState = {
+  phase: "failed",
+  attempt: 0,
+  maxAttempts: 0,
+  message: "The session has ended.",
+};
+
+/** The page's own reason for the end goes first, but a socket the control plane leaves open
+ *  after the host's `bye` must not leave a frozen picture with no way out. */
+const BYE_CLOSE_WAIT_MS = 5_000;
 
 /**
  * #128: how many separate signalling outages one transport generation will
@@ -173,13 +187,14 @@ export interface SessionRuntimeCallbacks {
   onCodecSwitched?(codec: string, reason: string): void;
   /** A disconnect signature was seen on the status channel. The host-lost poll
    *  stays on the page: hostLost is page state and the poller is page-owned. */
-  onDisconnectSuspected(): void;
+  onDisconnectSuspected(): void | Promise<void>;
   /** Recovery failed and a replacement token was minted. The page re-seats its
    *  signaling coords, which destroys this runtime and creates the next. */
   onReplacementSignaling(coords: { url: string; token: string; iceServers: ICEServer[] }): void;
   /** The mint failed. `serverDetail` is SERVER-authored text only (ApiError
    *  .message); any other throw is a client-side fault the user can do nothing
-   *  with, and is reported to the console instead. */
+   *  with, and is reported to the console instead. Not for a session that ended:
+   *  that is {@link onDisconnectSuspected}'s to explain (C14b). */
   onReconnectFailed(serverDetail?: string): void;
   /** #526 — a later attach took this session over (recovery phase
    *  `superseded`). The page posts its terminal verdict; there is nothing to
@@ -199,6 +214,8 @@ export interface TransportLike {
   onSignalingOpen?: (() => void) | null;
   /** The host's `bye`. Optional so a fake need not carry it. */
   onHostBye?: (() => void) | null;
+  /** The socket that carried it closed. */
+  onHostGone?: (() => void) | null;
   onTakeoverRefused?: ((refusal: TakeoverRefusal) => void) | null;
   onWebRtcStateChange:
     | ((kind: "ice" | "connection", from: string, to: string) => void)
@@ -217,6 +234,13 @@ export interface TransportLike {
   signalingUnrecoverable(message: string): void;
   recoverMediaPath(): void;
   mediaPathFlowing(): void;
+  /** Amendment 111. Optional so a fake need not carry them. */
+  mediaStillStalled?(): void;
+  chooseRebuild?(): void;
+  abandonAttach?(): void;
+  noteInputSent?(): void;
+  hostEnded?(): void;
+  takenOver?(): void;
   close(notifyPeer?: boolean): void;
 }
 
@@ -235,6 +259,7 @@ export interface TransportFactoryOptions extends TransportHandlers {
   /** #509: the deployment's STUN/TURN servers, carried with the coords they
    *  arrived on. Empty is the LAN default. */
   iceServers: ICEServer[];
+  episode: RecoveryEpisode;
 }
 
 export interface SessionRuntimeDeps {
@@ -258,6 +283,7 @@ export interface TelemetryFactoryArgs {
   tierFps?: number;
   hasAbsCaptureTime: () => boolean;
   counters?: PostedCounters;
+  onFrame?: (metadata: VideoFrameCallbackMetadata) => void;
 }
 
 export interface TelemetryLike {
@@ -289,6 +315,7 @@ const productionDeps: SessionRuntimeDeps = {
       o.onRecoveryState,
       o.requestOfferOnOpen,
       o.iceServers,
+      o.episode,
     ) as unknown as TransportLike,
   createTelemetry: (a) =>
     new SessionTelemetry(
@@ -302,6 +329,7 @@ const productionDeps: SessionRuntimeDeps = {
       a.tierFps,
       a.hasAbsCaptureTime,
       a.counters,
+      a.onFrame,
     ) as unknown as TelemetryLike,
   createTracer: (sessionId, authToken) =>
     new TraceEventEmitter(sessionId, authToken) as unknown as TracerLike,
@@ -330,6 +358,10 @@ export interface SessionRuntimeConfig {
   tierFps?: number;
   /** The page view's posted cumulative counters; each runtime it builds continues them. */
   counters?: PostedCounters;
+  /** The page view's per-frame recordings (`?frames=1`); null records nothing. */
+  frames?: FrameRecordings | null;
+  /** The page view's; each runtime it builds continues it (L7). */
+  episode?: RecoveryEpisode;
   callbacks: SessionRuntimeCallbacks;
   deps?: Partial<SessionRuntimeDeps>;
 }
@@ -378,6 +410,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   let snapshot: SessionRuntimeSnapshot = { ...IDLE_SNAPSHOT };
   const listeners = new Set<() => void>();
 
+  const episode = cfg.episode ?? new RecoveryEpisode();
+
   let transport: TransportLike | null = null;
   let tracer: TracerLike | null = null;
   let telemetry: TelemetryLike | null = null;
@@ -402,6 +436,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   let handoff = false;
   /** Per-instance dedupe, so an old and a new runtime cannot double-mint. */
   let mintInFlight = false;
+  /** The current mint loop. An earlier one was abandoned with its rebuild (C17d). */
+  let mintRun = 0;
   /**
    * #128 — what the pending mint is FOR. `rebind` re-attaches signalling in
    * place and keeps the peer connection; `reseat` hands new coords to the page,
@@ -432,6 +468,10 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
    *  cancel it instead of leaving a timer armed past teardown. */
   let mintRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let mintRetryWake: (() => void) | null = null;
+  /** The controller's last state, while that is `signaling-lost`. */
+  let signalingLost: RecoveryState | null = null;
+  /** Armed by the host's `bye`, until its socket closes. */
+  let byeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const telemetrySubs = new Set<(snap: TelemetrySnapshot) => void>();
 
@@ -447,6 +487,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     },
     playoutSample: (sample) => playout?.sample(sample),
     recoverMediaPath: () => transport?.recoverMediaPath(),
+    mediaStillStalled: () => transport?.mediaStillStalled?.(),
     mediaPathFlowing: () => transport?.mediaPathFlowing(),
     emitFreezeDetected: (gapMs, isHidden) => tracer?.emitFreezeDetected(gapMs, isHidden),
     setDecodeFailed: () => telemetry?.setDecodeFailed(true),
@@ -502,7 +543,11 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     if (destroyed) return;
     set({ channelOpen: true });
 
-    const { send: sendInput } = dataChannelSender(ch);
+    const { send } = dataChannelSender(ch);
+    const sendInput: typeof send = (msg) => {
+      transport?.noteInputSent?.();
+      send(msg);
+    };
 
     const capture = deps.setupCapture({
       videoEl: cfg.videoEl,
@@ -539,6 +584,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       tierFps: cfg.tierFps,
       hasAbsCaptureTime: () => transport!.hasAbsCaptureTimeExtension(ABS_CAPTURE_TIME_URI),
       counters: cfg.counters,
+      onFrame: cfg.frames?.recorder("webrtc").webrtc,
     });
     tm.onUpdate((snap) => sink.push(snap));
     tm.start();
@@ -573,11 +619,18 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   // #128: an ApiError's status is the only faithful transient/terminal signal
   // (see ApiError in api/client.ts). A non-ApiError rejection is the fetch
   // itself failing (network down, which is exactly the control-plane-restart
-  // case) and is transient the same way. A 4xx means the token or session is
-  // genuinely rejected, so it must fail fast rather than burn the budget.
+  // case) and is transient the same way, as is an answer that cannot be read. A 4xx but
+  // 429 means the token or session is genuinely rejected, so it must fail fast
+  // rather than burn the budget.
   function isTransientMintError(err: unknown): boolean {
     if (!(err instanceof ApiError)) return true;
-    return err.status >= 500 && err.status < 600;
+    return err.status === 429 || (err.status >= 500 && err.status < 600);
+  }
+
+  /** C14b: the control plane's proof that the session is over, whatever the `409`'s code:
+   *  older ones send `conflict`. */
+  function isSessionEnded(err: unknown): boolean {
+    return err instanceof ApiError && err.status === 409;
   }
 
   /** Resolves after `ms`, or immediately once cancelMintRetryWait() runs (destroy
@@ -611,7 +664,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     if (!(err instanceof ApiError)) {
       reportBestEffortFailure("silent-debug", "session: mint replacement signaling token", err);
     }
-    abandonReconnect("Reconnect failed — this session can no longer be resumed", detail);
+    abandonReconnect(RECONNECT_FAILED_MESSAGE, detail);
   }
 
   /**
@@ -629,9 +682,80 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   function abandonReconnect(message: string, detail?: string): void {
     if (destroyed) return;
     reconnectGaveUp = true;
+    if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
+    signalingStableTimer = null;
     transport?.signalingUnrecoverable(message);
     set({ status: message });
+    // A controller that a path loss already stopped does not report again.
+    if (snapshot.recovery?.phase !== "failed") {
+      set({ recovery: { phase: "failed", attempt: 0, maxAttempts: 0, message } });
+    }
+    finishEpisode();
     cfg.callbacks.onReconnectFailed(detail);
+  }
+
+  /** The recovery is over for good. While replacing, that closes every connection, a rebuild
+   *  still attaching among them, so that none comes up later (amendment 111, C14). Otherwise
+   *  the transport stays, to say `bye` when the page leaves. */
+  function finishEpisode(closeTransport = episode.replacing || rebuildCancelled()): void {
+    episode.finish(snapshot.recovery);
+    if (!closeTransport) return;
+    onChannelGone();
+    transport?.close(false);
+  }
+
+  /** After a Cancel nothing of the rebuild stays open: no media may arrive under it (#1853). */
+  function rebuildCancelled(): boolean {
+    return snapshot.recovery?.failureKind === "cancelled" && episode.rebuildPending;
+  }
+
+  const episodeOwner: EpisodeOwner = {
+    // C14
+    onExpired: () => {
+      cancelMintRetryWait();
+      abandonReconnect(RECONNECT_FAILED_MESSAGE);
+    },
+    // C17d
+    onAttachExpired: () => {
+      transport?.abandonAttach?.();
+      // With nothing under way but a back-off, the next rebuild waits it out.
+      if (mintRetryTimer === null) startReconnect(true);
+    },
+    // C11b, C14d
+    onTakenOver: () => {
+      transport?.takenOver?.();
+      finishEpisode(true);
+    },
+    onHostBye: () => void sessionEnded(),
+    onMediaBack: () => {
+      if (signalingLost) publishRecovery(signalingLost);
+    },
+  };
+
+  /** C14b: a normal end. The page asks the control plane why (#753). */
+  function hostEnded(): void | Promise<void> {
+    reconnectGaveUp = true;
+    cancelMintRetryWait();
+    transport?.hostEnded?.();
+    // The rebuild that `reconnecting` stood for is off, and with the input channel gone the
+    // notice is the only way out (#812): it does not wait for the page's read.
+    if (reconnectIntent === "reseat" && snapshot.recovery?.phase === "reconnecting") {
+      set({ recovery: SESSION_ENDED });
+    }
+    finishEpisode();
+    return cfg.callbacks.onDisconnectSuspected();
+  }
+
+  /** The same with nothing left attached. The page's own reason goes first; a stop that has
+   *  none keeps the recovery notice, whose "Back to library" is the only way out. */
+  async function sessionEnded(): Promise<void> {
+    try {
+      await hostEnded();
+    } catch (err) {
+      reportBestEffortFailure("silent-debug", "session: read the end reason", err);
+    }
+    if (snapshot.recovery?.phase === "superseded") return;
+    set({ recovery: SESSION_ENDED });
   }
 
   // Bounded retry around the mint (#128): a control-plane restart fails the
@@ -639,24 +763,32 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   // session outright. Only the mint call is retried — a successful response
   // with a malformed envelope is a local bug, not a transient condition, and
   // stays a single, immediate failure (matches the pre-#128 behaviour).
-  /** Destroyed, or reconnection abandoned (including by a takeover): a late
-   *  mint or rebind result must be discarded, never acted on. */
-  const halted = (): boolean => destroyed || reconnectGaveUp;
-
-  async function mintReplacementWithRetry(): Promise<void> {
+  async function mintReplacementWithRetry(run: number, afterFailure: boolean): Promise<void> {
+    /** Destroyed, reconnection abandoned (including by a takeover), or this run's rebuild
+     *  abandoned (C17d): a late mint or rebind result must be discarded, never acted on. */
+    const halted = (): boolean => destroyed || reconnectGaveUp || run !== mintRun;
     let elapsedBackoffMs = 0;
-    for (let attempt = 0; ; attempt++) {
+    /** A rebuild's bound is `E` alone (C14); a launch's is the session's own end. */
+    const withinBudget = (delay: number) =>
+      episode.replacing || episode.launching || elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS;
+    if (afterFailure) await mintRetryWait(episode.nextBackoff());
+    for (;;) {
       if (halted()) return;
-      let res: Awaited<ReturnType<typeof deps.mintSignalingToken>>;
+      let signaling: Awaited<ReturnType<typeof deps.mintSignalingToken>>["signaling"];
       try {
-        res = await deps.mintSignalingToken(cfg.authToken, cfg.sessionId);
+        // apiFetch resolves a bodyless 2xx to undefined.
+        signaling = (await deps.mintSignalingToken(cfg.authToken, cfg.sessionId))?.signaling;
+        if (!signaling?.url || !signaling?.token) throw new Error("malformed signaling envelope");
       } catch (err) {
+        if (isSessionEnded(err)) {
+          // An abandoned mint's too (C14b), and a later generation may act by now.
+          if (!episode.finished) episode.owner?.onHostBye();
+          return;
+        }
         if (halted()) return;
-        const delay = Math.min(
-          MINT_RETRY_BASE_DELAY_MS * 2 ** attempt,
-          MINT_RETRY_MAX_DELAY_MS,
-        );
-        if (isTransientMintError(err) && elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS) {
+        episode.mintFailed();
+        const delay = episode.nextBackoff();
+        if (isTransientMintError(err) && withinBudget(delay)) {
           elapsedBackoffMs += delay;
           await mintRetryWait(delay);
           if (halted()) return;
@@ -666,16 +798,13 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         return;
       }
       if (halted()) return;
-      // apiFetch resolves a bodyless 2xx to undefined; a malformed reconnect
-      // response is a failed reconnect, not a TypeError at the user.
-      const signaling = res?.signaling;
-      if (!signaling?.url || !signaling?.token) {
-        failReconnect(new Error("malformed signaling envelope"));
-        return;
-      }
+      episode.minted();
       // L1' — the intent is read HERE, not where the mint was requested, so a
       // rebind whose media path died mid-flight re-seats instead.
       if (currentIntent() === "reseat") {
+        // A launch that had its offer and never connected is rebuilt too, from here on under
+        // the episode. One still waiting for it starts over as a launch.
+        if (!episode.replacing && !episode.launching) transport?.chooseRebuild?.();
         handoff = true; // L4 — latch BEFORE the page re-seats coords
         cfg.callbacks.onReplacementSignaling({
           url: signaling.url,
@@ -695,6 +824,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         signaling.token,
       ) ?? Promise.resolve<RebindOutcome>("terminal"));
       if (halted()) return;
+      // Also how a 4401 or 4404 on the attach reaches the mint, whose 409 is the only
+      // proof that the session ended (amendment 111, C14b).
+      if (currentIntent() === "reseat") continue;
 
       // The recovery controller latches itself stopped on its terminal phase,
       // so a media failure that arrived while this rebind was in flight was
@@ -702,11 +834,11 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // intent HERE or that upgrade is lost and the session sits on a
       // reconnected socket with a dead media path.
       if (outcome === "open") {
-        if (currentIntent() === "reseat") continue;
         if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
         signalingStableTimer = setTimeout(() => {
           signalingStableTimer = null;
           signalingEpisodes = 0;
+          episode.attachProven();
         }, SIGNALING_STABLE_RESET_MS);
         return;
       }
@@ -722,8 +854,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // `retry`: the attach did not come up — the agent may still be
       // re-registering. Another attach needs another single-use token, so this
       // loops back to the mint rather than reusing the one just spent.
-      const delay = Math.min(MINT_RETRY_BASE_DELAY_MS * 2 ** attempt, MINT_RETRY_MAX_DELAY_MS);
-      if (elapsedBackoffMs + delay > MINT_RETRY_BUDGET_MS) {
+      const delay = episode.nextBackoff();
+      if (!withinBudget(delay)) {
         abandonReconnect("The control plane did not come back; this session can no longer be resumed");
         return;
       }
@@ -735,8 +867,25 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
 
 
+  /** `signaling-lost` says that the picture is live. It is not during a media recovery, or
+   *  before the host has answered an attach. And the controller's `failed` is not the end while
+   *  a rebuild follows it: the page shows `failed` as "stopped" (#1853). Nor is a rebuild's
+   *  `connecting` a fresh start: the notice, and its Cancel, last until media. */
+  function publishRecovery(next: RecoveryState): void {
+    const rebuilding =
+      (next.phase === "failed" && !next.failureKind && !reconnectGaveUp) ||
+      (next.phase === "connecting" && episode.running);
+    set({
+      recovery:
+        rebuilding || (next.phase === "signaling-lost" && (episode.attaching || episode.running))
+          ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…" }
+          : next,
+    });
+  }
+
   function handleRecovery(next: RecoveryState): void {
-    set({ recovery: next });
+    signalingLost = next.phase === "signaling-lost" ? next : null;
+    publishRecovery(next);
     // L6 — `superseded` must never reach the mint below; the controller has
     // already latched itself stopped, so this notification arrives once.
     if (next.phase === "superseded") {
@@ -744,6 +893,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // page has stopped, and the replacement would re-attach over the new owner.
       reconnectGaveUp = true;
       cancelMintRetryWait();
+      finishEpisode();
       if (!destroyed) cfg.callbacks.onSessionTakenOver();
       return;
     }
@@ -753,47 +903,55 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     // phases mean the media path stopped working, which is what the status poll
     // exists to explain.
     if (next.phase === "degraded" || next.phase === "failed") {
-      cfg.callbacks.onDisconnectSuspected();
+      void cfg.callbacks.onDisconnectSuspected();
     }
 
     // #128 / L1' — signalling is down but media is not. Re-attach in place.
     if (next.phase === "signaling-lost") {
+      if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
+      signalingStableTimer = null;
       if (mintInFlight) return;
-      if (signalingEpisodes >= MAX_SIGNALING_EPISODES) {
-        abandonReconnect("Signalling kept dropping; this session can no longer be resumed");
-        return;
+      // A launch or rebuild that has not attached is bounded by its back-off and `E`.
+      if (!episode.attaching) {
+        if (signalingEpisodes >= MAX_SIGNALING_EPISODES) {
+          abandonReconnect("Signalling kept dropping; this session can no longer be resumed");
+          return;
+        }
+        signalingEpisodes += 1;
       }
-      signalingEpisodes += 1;
       // Never downgrade: a pending re-seat outranks a new signalling outage.
       // And before media is up there is nothing to protect — a silent
       // re-attach sends no `restart_ice`, so no offer would ever arrive and
       // the launch would hang. Re-seat, which requests one on open.
+      // A rebuild's own attach is retried on its peer connections instead: another
+      // generation would be a second rebuild (amendment 111, C14b, C17c).
       if (reconnectIntent !== "reseat") {
-        reconnectIntent = snapshot.pcConnected ? "rebind" : "reseat";
+        reconnectIntent = snapshot.pcConnected || episode.running ? "rebind" : "reseat";
       }
-      startReconnect();
+      startReconnect(episode.socketUnproven);
       return;
     }
 
     if (next.phase !== "failed") return;
-    if (next.failureKind === "dtls") {
-      // #1789 (amendment 110 / 111 C15b): DTLS failure is the client's own
-      // failure — report it and end reconnection with no rebuild.
+    if (next.failureKind) {
+      // The client's own failure (#1789, amendment 110 / 111 C15b; #1879) or the user's Cancel:
+      // report it and end reconnection with no rebuild.
       cancelMintRetryWait();
-      abandonReconnect(next.message, next.message);
+      abandonReconnect(next.message, next.detail ?? next.message);
       return;
     }
     // The media path is gone — only a fresh peer connection fixes that, so this
     // upgrades any in-flight rebind.
     reconnectIntent = "reseat";
     if (mintInFlight) return;
-    startReconnect();
+    startReconnect(episode.launching);
   }
 
-  function startReconnect(): void {
+  function startReconnect(afterFailure = false): void {
     mintInFlight = true;
-    void mintReplacementWithRetry().finally(() => {
-      mintInFlight = false;
+    const run = ++mintRun;
+    void mintReplacementWithRetry(run, afterFailure).finally(() => {
+      if (run === mintRun) mintInFlight = false;
     });
   }
 
@@ -810,23 +968,36 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     start() {
       if (started || destroyed) return;
       started = true;
+      if (episode.finished) {
+        // The recovery ended between the mint and this re-seat: nothing may attach.
+        set({ recovery: episode.verdict, status: episode.verdict?.message ?? snapshot.status });
+        return;
+      }
+      episode.owner = episodeOwner;
 
       // First decoded frame. `loadeddata` is the portable signal; rVFC fires on
       // the first presented frame and is preferred where it exists. Both are
       // one-shot, and `set` is a no-op after destroy (L5).
+      // A retired connection keeps playing in the element until the replacement's track
+      // arrives; its frames are not this generation's.
+      const inherited = cfg.videoEl.srcObject;
       const onFirstFrame = () => {
+        if (inherited && cfg.videoEl.srcObject === inherited) {
+          rvfcHandle = video.requestVideoFrameCallback?.(onFirstFrame) ?? null;
+          return;
+        }
         const wasFirstFrame = snapshot.firstFrame;
         set({ firstFrame: true });
         if (!wasFirstFrame && cfg.signaling.replacement) {
           transport?.mediaPathFlowing();
         }
       };
-      cfg.videoEl.addEventListener("loadeddata", onFirstFrame, { once: true });
+      cfg.videoEl.addEventListener("loadeddata", onFirstFrame);
       const video = cfg.videoEl as HTMLVideoElement & {
         requestVideoFrameCallback?: (cb: () => void) => number;
         cancelVideoFrameCallback?: (handle: number) => void;
       };
-      const rvfcHandle =
+      let rvfcHandle =
         typeof video.requestVideoFrameCallback === "function"
           ? video.requestVideoFrameCallback(onFirstFrame)
           : null;
@@ -849,6 +1020,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         // A missing key means the same thing as an empty list: no ICE servers
         // configured, host candidates only (control-api.md #509).
         iceServers: cfg.signaling.iceServers ?? [],
+        episode,
 
         onTrack: (stream) => {
           cfg.videoEl.srcObject = stream;
@@ -882,7 +1054,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
           // some time — dead code. ICE now reports through the recovery phase
           // instead, which is a value rather than prose.
           if (msg.includes("4500") || msg.includes("host offline")) {
-            cfg.callbacks.onDisconnectSuspected();
+            void cfg.callbacks.onDisconnectSuspected();
           }
         },
 
@@ -899,7 +1071,14 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
       transport.onSignalingOpen = () => set({ wsOpen: true });
       // #753: a game exit says `bye` seconds before media stalling would tell us.
-      transport.onHostBye = () => cfg.callbacks.onDisconnectSuspected();
+      transport.onHostBye = () => {
+        byeTimer ??= setTimeout(() => void sessionEnded(), BYE_CLOSE_WAIT_MS);
+        void hostEnded();
+      };
+      transport.onHostGone = () => {
+        if (byeTimer !== null) clearTimeout(byeTimer);
+        void sessionEnded();
+      };
       transport.onTakeoverRefused = (refusal) => set({ takeoverRefused: refusal });
 
       transport.onWebRtcStateChange = (kind, from, to) => {
@@ -941,6 +1120,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // #128 — wakes a pending backoff wait so mintReplacementWithRetry sees
       // `destroyed` and returns instead of leaving the timer armed.
       cancelMintRetryWait();
+      if (byeTimer !== null) clearTimeout(byeTimer);
       // #128 — nothing may outlive destroy (L5), including the episode-count reset.
       if (signalingStableTimer !== null) {
         clearTimeout(signalingStableTimer);
@@ -954,6 +1134,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // leaving the host session and its app alive; an ordinary unmount says bye.
       transport?.close(!handoff);
       transport = null;
+      if (episode.owner === episodeOwner) episode.owner = null;
+      if (!handoff) episode.dispose();
     },
 
     holdAudio() {
@@ -982,7 +1164,14 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     setVirtualPad: (p) => captureSetVirtualPad?.(p),
     isCaptured: () => captured,
 
-    cancelRecovery: () => transport?.cancelRecovery(),
+    cancelRecovery() {
+      // A click can land after the recovery it was meant for: only a running one is cancelled.
+      const phase = snapshot.recovery?.phase;
+      if (phase !== "degraded" && phase !== "reconnecting") return;
+      // The host ended the session and the page is still reading why: nothing is left to cancel.
+      if (episode.finished) set({ recovery: SESSION_ENDED });
+      else transport?.cancelRecovery();
+    },
     hasMicSlot: () => transport?.hasMicSlot() ?? false,
     attachMicTrack: (track) => transport?.attachMicTrack(track) ?? Promise.resolve(),
     detachMicTrack: () => transport?.detachMicTrack() ?? Promise.resolve(),

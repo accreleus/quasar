@@ -700,7 +700,7 @@ mod tests {
             .name("quasar-video-encoder")
             .build()
         else {
-            return; // no software encoder in this image
+            return super::super::live_skip("this image has no openh264enc");
         };
         let pipeline = gst::Pipeline::new();
         let src = gst::ElementFactory::make("videotestsrc")
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn probed_elements_finalize_after_real_buffer_flow() {
         init();
-        if !crate::session::pipeline::interpipe_available() {
+        if !super::super::elements_or_skip(&["interpipesink", "interpipesrc"]) {
             return;
         }
         let src_pipe = gst::parse::launch(
@@ -983,6 +983,11 @@ mod tests {
         let rtp_kbits = w.rtp_bitrate_kbps * secs;
         let enc_kbits = w.bitrate_kbps * secs;
         assert_eq!(w.frames_encoded, 60, "encoder did not emit every frame");
+        assert_eq!(
+            metrics.pong_frames()["encoded"].as_u64(),
+            Some(60),
+            "pong.frames.encoded (amendment 122) counts each frame out of the encoder"
+        );
         assert_eq!(
             rtp_frames, w.frames_encoded,
             "rtp_fps must count one marker per AU (buffer lists not probed?)"

@@ -41,6 +41,8 @@ type Handler struct {
 	// permissive (no floor advertised, no gating). Set via WithVersionPolicy.
 	minClientVersion    string
 	latestClientVersion string
+	// QUASAR_MIN_GSTREAMER_VERSION; empty is no floor (media_engine.go).
+	minGStreamerVersion string
 
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour). Set via WithTrustedProxies.
@@ -333,7 +335,8 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	if f, ok := r.Context().Value(tokenCtxKey).(tokenFacts); ok {
 		user.Role = f.realRole
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": toFull(user)})
+	// launch_idempotency_v1: POST /v1/sessions honours Idempotency-Key (control-api.md §Launch idempotency key).
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": toFull(user), "launch_idempotency_v1": true})
 }
 
 // handleChangePassword lets an authenticated user rotate their own password
@@ -433,21 +436,14 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	// Self-deletion is refused: the acting admin would orphan their own
 	// session/token mid-request, and "delete the last admin" UX-wise should
 	// always be a deliberate two-admin operation.
-	if caller, ok := UserFromContext(r.Context()); ok && caller.ID == id {
+	caller, ok := UserFromContext(r.Context())
+	if ok && caller.ID == id {
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "cannot delete your own account")
 		return
 	}
-	username, err := h.svc.DeleteUser(r.Context(), id)
+	err := h.svc.DeleteUser(r.Context(), caller.ID, id)
 	switch {
 	case err == nil:
-		caller, _ := UserFromContext(r.Context())
-		// Stamp the username: the row is gone, so this audit entry is the only
-		// thing that can still say whose account was deleted.
-		var details map[string]any
-		if username != "" {
-			details = map[string]any{"username": username}
-		}
-		audit.TryRecord(r.Context(), h.auditor, caller.ID, "user.deleted", "user", id, details)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrUserNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "user not found")
@@ -529,8 +525,14 @@ func nullableStr(s string) any {
 
 // --- middleware --------------------------------------------------------------
 
+// authUnavailableRetryAfterSeconds is the Retry-After on a 503 returned when
+// RequireAuth cannot verify a bearer token against the database (RFC 9110
+// §10.2.3).
+const authUnavailableRetryAfterSeconds = "5"
+
 // RequireAuth validates the bearer token and injects the user into the request
-// context. Missing/invalid/expired/revoked ⇒ 401.
+// context. Missing/invalid/expired/revoked/disabled ⇒ 401; a store failure ⇒
+// 503 with Retry-After so a transient database fault does not sign clients out.
 func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearerToken(r)
@@ -540,7 +542,13 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 		}
 		user, facts, err := h.svc.store.authenticate(r.Context(), hashToken(token))
 		if err != nil {
-			httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "invalid or expired token")
+			if errors.Is(err, ErrUserNotFound) {
+				httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "invalid or expired token")
+				return
+			}
+			h.logger().WarnContext(r.Context(), "auth: token verification failed", "err", err)
+			w.Header().Set("Retry-After", authUnavailableRetryAfterSeconds)
+			httpx.WriteError(w, http.StatusServiceUnavailable, httpx.CodeInternal, "authentication service temporarily unavailable")
 			return
 		}
 		// Client version gate (#380): after authentication (an unauthenticated

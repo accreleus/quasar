@@ -28,7 +28,7 @@ function useLibraryCounts(): Record<string, number> {
     pollMs: COUNTS_POLL_MS,
     fetch: async (ctx) => {
       const [apps, presets, images] = await Promise.all([
-        adminApi.listAllAdminApps(ctx.token),
+        adminApi.listAllAdminApps(ctx.token, ctx.signal),
         adminApi.listRuntimePresets(ctx.token),
         adminApi.listImages(ctx.token),
       ]);

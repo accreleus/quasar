@@ -1,4 +1,4 @@
-// Library hero band launch-options cascade (LibraryDetail.tsx is the only consumer).
+// The game page's launch-options cascade.
 // Derived from ONE `GET /v1/me/profiles` response — profiles[] are launch profiles,
 // each an ordered chain of rungs; no invented CAPS matrix, a walk over real chains.
 //
@@ -31,7 +31,7 @@ import type { CodecCapabilities } from "../../webrtc/capability";
 export type DraftCodec = "auto" | CatalogCodec | "pyrowave";
 
 /** One cascade selection — codec, then fps, then resolution (by height, the
- * same bucket key `fmtResolution` groups on in libraryDetail.tsx). */
+ * same bucket key `fmtResolution` groups on). */
 export interface LaunchDraft {
   codec: DraftCodec;
   fps: number;
@@ -66,6 +66,18 @@ function pyrowaveReasonCode(block: LaunchProfilePyroWave | undefined): string {
   return block.reason && PYROWAVE_REASONS.has(block.reason) ? block.reason : "pyrowave_unavailable";
 }
 
+/** A decodable lower rung in a launch profile that cannot be picked directly
+ *  on a codec tab (Auto launches p.nominal; explicit codec tabs launch the
+ *  first rung of that codec, control-plane rung.go). */
+export interface FallbackRung {
+  codec: CatalogCodec;
+  width: number;
+  height: number;
+  fps: number;
+  profileId: string;
+  profileDisplayName: string;
+}
+
 /** The full derived option space for one `ProfilesResponse`. Opaque —
  * consumed only via the accessor functions below. */
 export interface OptionSpace {
@@ -74,6 +86,9 @@ export interface OptionSpace {
    * catalog order. A codec with zero resulting rows is not included. */
   codecs: DraftCodec[];
   entriesByCodec: Map<DraftCodec, OptionEntry[]>;
+  /** Decodable lower rungs across profiles, used to explain disabled rows
+   *  honestly without making them selectable. */
+  fallbackRungs: FallbackRung[];
 }
 
 /** One resolution-list row, always present for every height in the panel's
@@ -122,6 +137,17 @@ const CODEC_ORDER: readonly CatalogCodec[] = ["h264", "hevc", "av1"];
 // Copy comes from the code (reasonSentence); the message is never shown.
 const NOT_DECODABLE: ProfileReason = { code: "codec_not_supported", message: "" };
 
+const PERF_FAILED = "historical_client_performance_failed";
+const RETRY_DUE: ProfileReason = { code: "performance_retry_due", message: "" };
+
+/** A profile due a retry carries PERF_FAILED on top of its top rung's own reasons; one whose
+ * top rung merely failed to decode only repeats that rung's, and Auto starts below it (#1830). */
+function autoReasons(p: LaunchProfileEvaluation, top: ProfileEvaluation | undefined): ProfileReason[] {
+  const count = (rs: readonly ProfileReason[] = []) => rs.filter((r) => r.code === PERF_FAILED).length;
+  if (p.eligibility !== "risky" || count(p.reasons) <= count(top?.reasons)) return p.reasons;
+  return [RETRY_DUE, ...p.reasons.filter((r) => r.code !== PERF_FAILED)];
+}
+
 /** The most PyroWave uses at a stream height and frame rate: the formula of
  * record in codec-pyrowave.md §Rate, before the profile's Maximum bitrate cap
  * (which the profiles response does not carry), so an upper bound. */
@@ -168,7 +194,7 @@ export function buildOptionSpace(
       bitrateKbps: viaPyroWave ? pyrowaveTargetKbps(p.nominal.height, p.nominal.fps) : p.nominal.bitrate_kbps,
       profileId: p.id,
       eligibility: undecodable ? "ineligible" : p.eligibility,
-      reasons: undecodable ? [NOT_DECODABLE, ...p.reasons] : p.reasons,
+      reasons: undecodable ? [NOT_DECODABLE, ...p.reasons] : autoReasons(p, rungs[0]),
       recommended: p.id === recommendedId && !undecodable,
       pyrowave: p.pyrowave,
       viaPyroWave,
@@ -236,16 +262,35 @@ export function buildOptionSpace(
   );
   codecs.push("pyrowave");
 
-  return { codecs, entriesByCodec };
+  const fallbackRungs: FallbackRung[] = [];
+  for (const p of profiles) {
+    const rungs = orderedRungs(p);
+    for (let i = 1; i < rungs.length; i++) {
+      const r = rungs[i];
+      if (!decodable(r.codec, codecCaps)) continue;
+      fallbackRungs.push({
+        codec: r.codec,
+        width: r.width,
+        height: r.height,
+        fps: r.fps,
+        profileId: p.id,
+        profileDisplayName: p.display_name || p.id,
+      });
+    }
+  }
+
+  return { codecs, entriesByCodec, fallbackRungs };
 }
 
-/** Distinct fps values across every codec the panel offers, ascending — the
- * fps segment's fixed button set. */
+/** Distinct fps values across every codec the panel offers (plus decodable
+ *  lower fallback rungs so the panel can explain why they cannot be picked
+ *  directly), ascending — the fps segment's fixed button set. */
 export function fpsUniverse(space: OptionSpace): number[] {
   const all = new Set<number>();
   for (const entries of space.entriesByCodec.values()) {
     for (const e of entries) all.add(e.fps);
   }
+  for (const r of space.fallbackRungs) all.add(r.fps);
   return Array.from(all).sort((a, b) => a - b);
 }
 
@@ -258,7 +303,8 @@ export function availableFps(space: OptionSpace, codec: DraftCodec): number[] {
 }
 
 /** Distinct (height, representative width) pairs across every codec the
- * panel offers, descending by height — the resolution list's fixed row set. */
+ * panel offers (plus decodable lower fallback rungs), descending by height —
+ * the resolution list's fixed row set. */
 export function resolutionUniverse(space: OptionSpace): Array<{ height: number; width: number }> {
   const byHeight = new Map<number, number>();
   for (const entries of space.entriesByCodec.values()) {
@@ -266,9 +312,71 @@ export function resolutionUniverse(space: OptionSpace): Array<{ height: number; 
       if (!byHeight.has(e.height)) byHeight.set(e.height, e.width);
     }
   }
+  for (const r of space.fallbackRungs) {
+    if (!byHeight.has(r.height)) byHeight.set(r.height, r.width);
+  }
   return Array.from(byHeight.entries())
     .map(([height, width]) => ({ height, width }))
     .sort((a, b) => b.height - a.height);
+}
+
+/** Explicit catalog codecs that directly offer `fps` when `codec` is Auto. */
+export function otherCodecsForFps(space: OptionSpace, codec: DraftCodec, fps: number): CatalogCodec[] {
+  if (codec !== "auto") return [];
+  const out: CatalogCodec[] = [];
+  for (const c of CODEC_ORDER) {
+    const entries = space.entriesByCodec.get(c);
+    if (entries?.some((e) => e.fps === fps)) out.push(c);
+  }
+  return out;
+}
+
+/** Explicit catalog codecs that directly offer `(height, fps)` when `codec` is Auto. */
+export function otherCodecsForResolution(
+  space: OptionSpace,
+  codec: DraftCodec,
+  height: number,
+  fps: number,
+): CatalogCodec[] {
+  if (codec !== "auto") return [];
+  const out: CatalogCodec[] = [];
+  for (const c of CODEC_ORDER) {
+    const entries = space.entriesByCodec.get(c);
+    if (entries?.some((e) => e.height === height && e.fps === fps)) out.push(c);
+  }
+  return out;
+}
+
+/** Launch profile display names containing a decodable lower fallback rung at `fps`
+ *  matching `codec` (any decodable codec for Auto; that codec for an explicit
+ *  catalog codec; never PyroWave). */
+export function fallbackProfilesForFps(space: OptionSpace, codec: DraftCodec, fps: number): string[] {
+  if (codec === "pyrowave") return [];
+  const seen = new Set<string>();
+  for (const r of space.fallbackRungs) {
+    if (r.fps !== fps) continue;
+    if (codec !== "auto" && r.codec !== codec) continue;
+    seen.add(r.profileDisplayName);
+  }
+  return Array.from(seen);
+}
+
+/** Launch profile display names containing a decodable lower fallback rung at
+ *  `(height, fps)` matching `codec`. */
+export function fallbackProfilesForResolution(
+  space: OptionSpace,
+  codec: DraftCodec,
+  height: number,
+  fps: number,
+): string[] {
+  if (codec === "pyrowave") return [];
+  const seen = new Set<string>();
+  for (const r of space.fallbackRungs) {
+    if (r.height !== height || r.fps !== fps) continue;
+    if (codec !== "auto" && r.codec !== codec) continue;
+    seen.add(r.profileDisplayName);
+  }
+  return Array.from(seen);
 }
 
 /** The resolution list for one codec+fps — always the full
@@ -430,6 +538,10 @@ const REASON_COPY: Record<string, ReasonCopy> = {
   historical_client_performance_failed: {
     hard: "This device couldn't keep up with this option last time it ran. Pick a lower quality.",
   },
+  // Not a wire code (autoReasons). Only a run clears the mark, so the line must not steer away from one.
+  performance_retry_due: {
+    hard: "This didn't run well on this device last time. You can try it again.",
+  },
   profile_disallows: { hard: "This profile doesn't allow PyroWave." },
   host_no_pyrowave: { hard: "No host here can stream PyroWave right now." },
   device_no_webgpu: { hard: "Your browser can't decode PyroWave." },
@@ -546,7 +658,7 @@ export function isRecommendationEligible(data: ProfilesResponse): boolean {
   return top?.eligibility === "ineligible" && below.find((r) => r.eligibility !== "ineligible")?.eligibility === "eligible";
 }
 
-// ── One call for the whole panel (home/DetailBand + home/LaunchOptions) ──────
+// ── One call for the whole panel (game/useGamePage + home/LaunchOptions) ─────
 
 export interface LaunchOptionsModel {
   space: OptionSpace;

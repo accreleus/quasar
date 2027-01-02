@@ -106,6 +106,15 @@ describe("WtTelemetry", () => {
     expect(snap.rttMs).toBe(4);
   });
 
+  it("carries the latest pong's host frame counters, and none from a pong without them", () => {
+    const h = harness();
+    expect(h.t.tick().hostFrames).toBeUndefined();
+    h.t.pong(4, undefined, { captured: 120, encoded: 118 });
+    expect(h.t.tick().hostFrames).toEqual({ captured: 120, encoded: 118 });
+    h.t.pong(4); // an older host
+    expect(h.t.tick().hostFrames).toBeUndefined();
+  });
+
   it("takes the offset from the pong with the shortest round trip", () => {
     const h = harness();
     h.sync(500, 40);
@@ -527,16 +536,16 @@ describe("WtTelemetry", () => {
     // No reorder window closed before tick 1: both keys absent.
     h.t.tick();
     // Window closed with fewer than 8 fills: samples posted, p99 absent.
-    h.t.reorderLateness({ samples: 5, p99Ms: null });
+    h.t.reorderLateness({ samples: 5, p99Ms: null, severe: 0 });
     h.t.tick();
     // Two windows closed before tick 3: most recently closed wins.
-    h.t.reorderLateness({ samples: 10, p99Ms: 25 });
-    h.t.reorderLateness({ samples: 12, p99Ms: 45 });
+    h.t.reorderLateness({ samples: 10, p99Ms: 25, severe: 2 });
+    h.t.reorderLateness({ samples: 12, p99Ms: 45, severe: 2 });
     h.t.tick();
     // Tick 4 without another window: previous window is not re-posted.
     h.t.tick();
     // Defensive guard: even if caller passed a non-null p99Ms with < 8 samples, p99 is omitted.
-    h.t.reorderLateness({ samples: 7, p99Ms: 30 });
+    h.t.reorderLateness({ samples: 7, p99Ms: 30, severe: 2 });
     h.t.tick();
 
     await h.t.flush();
@@ -566,5 +575,20 @@ describe("WtTelemetry", () => {
     expect(samples[0]).not.toHaveProperty("wt_audio_arrival_p99_ms");
     expect(samples[1].wt_audio_arrival_p99_ms).toBe(125.5);
     expect(samples[2]).not.toHaveProperty("wt_audio_arrival_p99_ms");
+  });
+});
+
+describe("WtTelemetry onDisplayed (#1323)", () => {
+  it("tells every display frame that showed one, once, a break in between or not", () => {
+    const shown: number[] = [];
+    const h = harness(60, { onDisplayed: (ms) => void shown.push(ms) });
+    h.t.presented(1);
+    h.t.presented(2);
+    h.vsync(100);
+    h.vsync(116);
+    h.t.presented(3);
+    h.t.breakCadence();
+    h.vsync(132);
+    expect(shown).toEqual([100, 132]);
   });
 });

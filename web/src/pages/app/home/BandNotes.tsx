@@ -1,4 +1,4 @@
-// The detail band's stacked notes, under the recommendation line and above
+// The game page's stacked notes, under the recommendation line and above
 // Play. Each answers a defect rather than a mockup: the eligibility reasons as
 // sentences (risky and dead-end alike, with a re-check that re-runs the
 // evaluation), Resume rather than relaunch when this app owns the live session
@@ -62,7 +62,7 @@ export function BandNotes({
           <div>
             <b>This may not stream well here</b>
             <ReasonList reasons={riskyReasons} severity="risky" />
-            <p>Play anyway, or use Adjust to pick something steadier.</p>
+            <p>Play anyway, or use Change to pick something steadier.</p>
           </div>
         </div>
       )}

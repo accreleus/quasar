@@ -10,6 +10,7 @@ import (
 // The newest claimed attempt is the only run whose outcome may prove the
 // currently reported ready template's selected-requirement protection.
 func TestSteamPublicationProtectionFollowsLatestClaimedAttempt(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	ref := "ghcr.io/accreleus/quasar-steam@sha256:" + strings.Repeat("a", 64)

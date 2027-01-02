@@ -1,5 +1,13 @@
 import { lazy, type ComponentType } from "react";
 
+/** A page chunk that failed to download. Chromium answers every later import of the
+ *  same URL with the first failure, so only a page reload can recover. */
+export class ChunkLoadError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 type LazyModule = { default: ComponentType<any> };
 
 /**
@@ -17,7 +25,7 @@ export function preloadable<M extends object>(load: () => Promise<M>) {
       (m) => (mod = m),
       (e: unknown) => {
         pending = undefined; // a failed chunk fetch may be retried
-        throw e;
+        throw new ChunkLoadError(e);
       },
     ));
   return {

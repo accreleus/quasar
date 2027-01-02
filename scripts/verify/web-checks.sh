@@ -47,8 +47,8 @@ schema_drift_check() {
 
   if ! diff -q "$gen1" src/api/schema.d.ts >/dev/null; then
     echo "web/src/api/schema.d.ts is stale vs protocol/openapi.yaml — run npm run gen:api and commit" >&2
-    echo "--- diff (schema.d.ts vs freshly generated, truncated to 40 lines) ---" >&2
-    diff -u src/api/schema.d.ts "$gen1" | head -40 >&2
+    echo "--- diff (schema.d.ts vs freshly generated, truncated to 600 lines) ---" >&2
+    diff -u src/api/schema.d.ts "$gen1" | head -600 >&2
     return 1
   fi
 }

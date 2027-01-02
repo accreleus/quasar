@@ -302,7 +302,8 @@ function startedMs(session: AlertSession): number {
 }
 
 function failedSessionFindings(session: AlertSession, nowMs: number): Finding[] {
-  if (session.state !== "failed") return [];
+  // A session nobody connected to is a user who left, not a fault of the fleet.
+  if (session.state !== "failed" || session.failure_code === "client_never_connected") return [];
   const at = session.ended_at ?? session.created_at;
   const ms = at ? Date.parse(at) : Number.NaN;
   // No timestamp means we cannot claim it is recent, and a failure from an

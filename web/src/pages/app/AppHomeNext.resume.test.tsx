@@ -25,11 +25,6 @@ import * as libraryApi from "../../api/library";
 import type { App, Session } from "../../api/types";
 
 vi.mock("../../api/library");
-// This suite drives the detail band, which is the Classic layout.
-vi.mock("../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => false,
-}));
 
 const mocked = vi.mocked(libraryApi);
 
@@ -67,7 +62,7 @@ function session(id: string, appId: string): Session {
 }
 
 /** A response whose recommendation is outright eligible — otherwise
- *  `quickLaunch` diverts to the warning band instead of launching, and the
+ *  `quickLaunch` diverts to the game's page instead of launching, and the
  *  "a normal tile still launches" control case proves nothing. */
 const ELIGIBLE_PROFILES = {
   recommended_id: "1080p60",
@@ -244,26 +239,6 @@ describe("tile play: resume vs launch", () => {
     }
 
     expect(pathNow()).toBe("/app");
-    expect(mocked.launchSession).not.toHaveBeenCalled();
-  });
-
-  it("the live app's detail band offers Resume session, not Play", async () => {
-    renderPage();
-    await waitForGrid(4);
-
-    fireEvent.click(screen.getByRole("button", { name: "Hades" }));
-    await waitFor(() => expect(document.querySelector(".detail")).toBeTruthy());
-
-    const resume = await screen.findByRole("button", { name: /Resume session/ });
-    expect(screen.queryByRole("button", { name: /^Play$/ })).toBeNull();
-    // It explains why the launch settings beside it are not what this button
-    // does, rather than leaving two contradictory affordances side by side.
-    expect(document.querySelector(".detail")?.textContent).toMatch(
-      /You're playing .*right now/,
-    );
-
-    fireEvent.click(resume);
-    await waitFor(() => expect(pathNow()).toBe("/app/session/s9"));
     expect(mocked.launchSession).not.toHaveBeenCalled();
   });
 });

@@ -5,6 +5,9 @@ use std::sync::Once;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+#[path = "../../../src/test_skip.rs"]
+mod test_skip;
+
 fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -49,8 +52,7 @@ fn the_sink_pad_accepts_only_bt709_4_2_0_yuv_and_vulkan_nv12() {
 fn without_a_device_the_element_fails_to_start_and_says_why() {
     init();
     if gstpyrowave::ffi::Device::open(None).is_ok() {
-        eprintln!("skipping: this machine has a PyroWave device");
-        return;
+        return test_skip::self_skip("this machine has a PyroWave device");
     }
     let pipeline = gst::parse::launch(
         "videotestsrc num-buffers=1 ! video/x-raw,format=I420,width=64,height=64,\

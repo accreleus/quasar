@@ -50,6 +50,7 @@ function harness(overrides: Partial<TelemetrySinkEffects> = {}) {
     fanOut: vi.fn(() => calls.push("fanOut")),
     playoutSample: vi.fn(() => calls.push("playoutSample")),
     recoverMediaPath: vi.fn(() => calls.push("recoverMediaPath")),
+    mediaStillStalled: vi.fn(() => calls.push("mediaStillStalled")),
     mediaPathFlowing: vi.fn(() => calls.push("mediaPathFlowing")),
     emitFreezeDetected: vi.fn(() => calls.push("emitFreezeDetected")),
     setDecodeFailed: vi.fn(() => calls.push("setDecodeFailed")),
@@ -128,6 +129,15 @@ describe("media-stall recovery", () => {
     sink.push(snap(stalled));
     sink.push(snap(stalled));
     expect(fx.recoverMediaPath).toHaveBeenCalledTimes(1); // still once for this stall
+  });
+
+  it("reports every further zero window, for a recovery that input replies ended", () => {
+    const { sink, fx } = harness();
+    for (let i = 0; i < 5; i++) sink.push(snap(stalled));
+    expect(fx.mediaStillStalled).toHaveBeenCalledTimes(2);
+    sink.push(snap());
+    sink.push(snap(stalled));
+    expect(fx.mediaStillStalled).toHaveBeenCalledTimes(2);
   });
 
   it("reports the path flowing again only after a stall that triggered recovery", () => {

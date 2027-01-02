@@ -134,8 +134,8 @@ floor() { # floor <gst label value> <PASS|FAIL>
   printf '%s\n' "$out" | grep -Eq "^ *$2 +label\.org\.quasar\.pins\.gst( |$)" \
     || fail "gst label '$1': expected $2: $(printf '%s\n' "$out" | grep 'pins.gst' || echo '<no line>')"
 }
-floor 1.28.6 PASS; floor 1.28.8 PASS; floor 1.30.0 PASS
-for v in 1.28.5 1.9 dev 1.28.6-rc1 gst1.28.8 ''; do floor "$v" FAIL; done
+floor 1.28.10 PASS; floor 1.28.11 PASS; floor 1.30.0 PASS
+for v in 1.28.9 1.28.8 1.9 dev 1.28.10-rc1 gst1.28.10 ''; do floor "$v" FAIL; done
 
 # ── 8. agent_no_unresolved fails closed when ldd cannot list the libraries (#1000) ──
 # The in-image runner executes locally against a one-assertion contract and a fake ldd.

@@ -90,7 +90,7 @@ while read -r dir at now; do
   [ "$dir" = . ] || [ "$at" = "$(git rev-parse "HEAD:$dir")" ] || tree=dirty
 done <<<"$before"
 
-declare -A area=([go]=true [web]=true [rust]=true [site]=true [deploy]=true [live]=true)
+declare -A area=([go]=true [web]=true [rust]=true [site]=true [deploy]=true [deps]=true [live]=true)
 scope=all
 case "${ALL:-0}" in
   1) ;;
@@ -104,7 +104,7 @@ case "${ALL:-0}" in
       [ "$dir" = . ] || { [ "$at" = "$(git rev-parse "$merge_base:$dir")" ] && [ "$now" = "$(git -C "$dir" rev-parse "$at^{tree}")" ]; } || changed+=$'\n'"$dir"
     done <<<"$before"
     areas="$(bash scripts/verify/ci-changed-areas.sh <<<"$changed")" || die "ci-changed-areas.sh failed"
-    for a in go web rust site deploy; do
+    for a in go web rust site deploy deps; do
       [ "$(grep -cE "^$a=(true|false)$" <<<"$areas")" -eq 1 ] || die "ci-changed-areas.sh gave an unusable answer"
       grep -qx "$a=true" <<<"$areas" || area[$a]=false
     done
@@ -118,7 +118,7 @@ case "${ALL:-0}" in
       while IFS= read -r p; do case "$p" in $g) area[live]=true ;; esac; done <<<"$changed"
     done
     scope=""
-    for a in go web rust site deploy live; do [ "${area[$a]}" = false ] || scope+="${scope:+,}$a"; done
+    for a in go web rust site deploy deps live; do [ "${area[$a]}" = false ] || scope+="${scope:+,}$a"; done
     scope="${scope:-none}"
     ;;
   *) die "ALL must be 0 or 1" ;;
@@ -168,7 +168,7 @@ while read -r kind name when suites _ || [ -n "${kind:-}" ]; do
   gates=$((gates + 1))
   case "$when" in
     always) ;;
-    go|web|rust|site|deploy|live) [ "${area[$when]}" = true ] || { echo "GATE $(printf %-12s "$name") not needed (no $when change)"; continue; } ;;
+    go|web|rust|site|deploy|deps|live) [ "${area[$when]}" = true ] || { echo "GATE $(printf %-12s "$name") not needed (no $when change)"; continue; } ;;
     *) die "ci-jobs.txt: unknown condition $when" ;;
   esac
   run_gate "$name" "$suites" </dev/null
