@@ -521,7 +521,7 @@ export class WebTransportMedia implements MediaTransport {
     };
     const second = () => {
       ping();
-      if (live.on) sink.second?.(feedback.lateness(this.now()));
+      if (live.on) sink.second?.(feedback.lateness(this.now()), feedback.pathLateness(this.now()));
     };
     this.stopTickers.push(ticker(PING_MS, second), ticker(FEEDBACK_MS, report));
     void (async () => {

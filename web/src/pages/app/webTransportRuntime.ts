@@ -25,7 +25,7 @@ import type { FrameRecordings } from "../../frames/frameRecorder";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
 import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
-import { REORDER_PERCENTILE_MIN_SAMPLES, REORDER_SEVERE_MS, type Lateness } from "../../webtransport/feedback";
+import type { PathLateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
   type SessionRuntime,
@@ -45,15 +45,18 @@ export const MEDIA_SILENCE_MS = 5_000;
 /** The longest a keyframe wait may last, however slow the path: a connection that never shows a
  *  picture must still end (#1426). */
 export const KEY_WAIT_MAX_MS = 30_000;
-/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: at 360p a frame
- *  is a datagram or two, so on a badly reordering link the damage comes every few seconds and a 5 s
- *  window fired late or never). */
-export const REORDER_DAMAGE_S = 3;
+/** Seconds of the last REORDER_WINDOW_S that must lose fragments for the reorder fallback. */
+export const REORDER_DAMAGE_S = 7;
 export const REORDER_WINDOW_S = 10;
-/** Fills at least REORDER_SEVERE_MS late before a second with under REORDER_PERCENTILE_MIN_SAMPLES
- *  fills can be severe: a sparse loss burst can hold back two or three on a path that does not
- *  reorder (#1836). The simulator's `reorder_verdict` (congestion/tests.rs) is a copy of this rule. */
-const REORDER_SPARSE_SEVERE_FILLS = 4;
+/** The fills at least REORDER_LATE_MS late in those seconds, as a share of all (%) and as a count.
+ *  #1446 lab: at most 4.2 % at a 5 ms spread (while the page stalled), at least 9.9 % at 10 ms. The
+ *  count keeps out loss bursts that hold back two or three datagrams a second (#1836). The
+ *  simulator's `reorder_fallback_at` (congestion/tests.rs) is a copy of this rule. */
+const REORDER_LATE_PCT = 6;
+const REORDER_LATE_MIN = 40;
+/** A round trip this far over the connection's lowest is a standing queue (#1446 lab: up to 59 ms on
+ *  links that only reorder, over 1 s behind a full queue). */
+const REORDER_QUEUE_MS = 100;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
@@ -225,14 +228,14 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let openedAt: number | null = null;
   /** This connection's latest pong: when it came and its round trip; null until one has. */
   let pong: { at: number; rttMs: number } | null = null;
+  /** The lowest round trip of this connection. */
+  let lowestRttMs = Infinity;
   /** When this connection first showed a picture; null until it has. */
   let shownAt: number | null = null;
-  /** Keyframe requests sent since the last `second`, and the last REORDER_WINDOW_S seconds: what the
-   *  reorder rule saw in each, null where it did not hold. */
-  let keyAsks = 0;
-  let reorderSeconds: (string | null)[] = [];
-  /** When the last second that gave a verdict found reordering severe; null since one did not. */
-  let severeAt: number | null = null;
+  /** Fragments first NACKed since the last `second`. */
+  let nacked = 0;
+  /** The last REORDER_WINDOW_S seconds: what the reorder rule saw in each, and whether it counts. */
+  let reorderSeconds: (PathLateness & { lost: number; counts: boolean })[] = [];
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
 
@@ -563,34 +566,29 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     await connectTransport(cfg.coords, false);
   }
 
-  /** #1330: Chrome discards the datagrams a reordering path delivers late, so there frames are lost
-   *  for good. The view leaves WebTransport, without the reconnect (the same path loses the same
-   *  way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a frame was given up (a
-   *  keyframe asked for; loss NACK or FEC repaired asks for none) while reordering was severe. Severe
-   *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
-   *  REORDER_SEVERE_MS or more at the 99th percentile (or at the 2nd-largest fill when under 100
-   *  fills, so a single outlier in a sparse second cannot mark the path severe). A second with too few
-   *  fills to judge, as when Chrome discards most late datagrams, or a sparse one over the bar on under
-   *  REORDER_SPARSE_SEVERE_FILLS fills, takes the last verdict if that is under
-   *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
-   *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
-   *  has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same
-   *  second, between two calls. */
-  function judgeReordering(late: Lateness): void {
-    const asks = keyAsks;
-    keyAsks = 0;
-    const now = performance.now();
-    const over = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
-    const thin = late.samples < REORDER_PERCENTILE_MIN_SAMPLES && late.severe < REORDER_SPARSE_SEVERE_FILLS;
-    if (late.p99Ms !== null && !(over && thin)) severeAt = over ? now : null;
-    const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
-    const counts =
-      shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
-    const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
-    reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${asks} kf` : null].slice(-REORDER_WINDOW_S);
-    const damaged = reorderSeconds.filter((d) => d !== null);
-    // The per-second numbers go into the cause, which fail() logs once.
-    if (damaged.length >= REORDER_DAMAGE_S) fail("stream_lost", false, undefined, `reorder: ${damaged.join(", ")}`);
+  /** #1330: Chrome discards the datagrams a reordering path delivers late, so there fragments are lost
+   *  for good and the picture shrinks. The view leaves WebTransport, without the reconnect (the same
+   *  path loses the same way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a fragment
+   *  was NACKed for the first time, and of those ten seconds' fills (`FeedbackRecorder.pathLateness`)
+   *  REORDER_LATE_PCT %, and REORDER_LATE_MIN of them, came REORDER_LATE_MS late (#1446): plain loss
+   *  fills no gap that late, and a path that reorders mildly few. Pooled, because with input on Chrome
+   *  discards most of the latest and one second's percentile flips. A second behind a queue (a round
+   *  trip over REORDER_QUEUE_MS above this connection's lowest) makes its own loss and lateness: it
+   *  adds neither. Not before this connection has shown a picture for MEDIA_SILENCE_MS, nor in a hidden
+   *  tab. Both counts cover the same second, between two calls. PyroWave never NACKs: it never counts. */
+  function judgeReordering(path: PathLateness): void {
+    const lost = nacked;
+    nacked = 0;
+    const queued = pong !== null && pong.rttMs - lowestRttMs > REORDER_QUEUE_MS;
+    const shown = shownAt !== null && performance.now() - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible";
+    const second = { ...(queued ? { fills: 0, late: 0 } : path), lost, counts: shown && lost > 0 && !queued };
+    reorderSeconds = [...reorderSeconds, second].slice(-REORDER_WINDOW_S);
+    const damaged = reorderSeconds.filter((s) => s.counts);
+    const fills = reorderSeconds.reduce((n, s) => n + s.fills, 0);
+    const late = reorderSeconds.reduce((n, s) => n + s.late, 0);
+    if (damaged.length < REORDER_DAMAGE_S || late < REORDER_LATE_MIN || late * 100 < REORDER_LATE_PCT * fills) return;
+    // The per-second numbers go into the cause, which fail() logs once and cuts at 200 characters.
+    fail("stream_lost", false, undefined, `reorder: late/fills/lost ${damaged.map((s) => `${s.late}/${s.fills}/${s.lost}`).join(", ")}`);
   }
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before
@@ -694,17 +692,19 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
         decoded: () => stage?.decoded ?? null,
         keyframeRequested: () => {
           telemetry.keyframeRequested();
-          if (t === transport) keyAsks++;
         },
-        second: (late) => {
+        second: (late, path) => {
           if (t === transport) {
             telemetry.reorderLateness(late);
-            judgeReordering(late);
+            judgeReordering(path);
           }
         },
         lost: (fragments) => {
           // The count is this connection's own, from 0: a reconnect's must add, not replace.
-          if (t === transport) telemetry.addLost(fragments - lostOnThisConnection);
+          if (t === transport) {
+            telemetry.addLost(fragments - lostOnThisConnection);
+            if (!pyroStage) nacked += fragments - lostOnThisConnection;
+          }
           lostOnThisConnection = fragments;
         },
         pyrowavePendingDrops: (frames) => {
@@ -720,6 +720,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           if (t !== transport) return;
           telemetry.pong(ms, agentWallMs, hostFrames);
           pong = { at: performance.now(), rttMs: ms };
+          lowestRttMs = Math.min(lowestRttMs, ms);
         },
         frameClosed: frames?.closed,
         end: (e) => onEnd(t, e),
@@ -746,10 +747,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     lastDatagramAt = null;
     openedAt = performance.now();
     pong = null;
+    lowestRttMs = Infinity;
     shownAt = null;
-    keyAsks = 0;
+    nacked = 0;
     reorderSeconds = [];
-    severeAt = null;
     startInput(t);
     if (timer === null) {
       telemetry.startWindow();
