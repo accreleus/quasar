@@ -508,7 +508,7 @@ impl Governor {
 
     /// The ceiling on video: the configured one less the FEC share, so video plus repairs
     /// never exceeds the configured maximum (#1301). Never under the floor.
-    fn ceiling(&self) -> u32 {
+    pub fn ceiling_kbps(&self) -> u32 {
         ((self.cfg.ceiling_kbps as f64 / (1.0 + self.share)).floor() as u32)
             .max(self.cfg.floor_kbps)
     }
@@ -528,7 +528,7 @@ impl Governor {
         {
             (self.share, self.share_lower_since) = (share, Some(now));
         }
-        let ceiling = self.ceiling();
+        let ceiling = self.ceiling_kbps();
         let gap = self.cfg.per_report.unwrap_or(self.cfg.min_interval);
         if self.setpoint <= ceiling || now.saturating_duration_since(self.last_retarget) < gap {
             return None;
@@ -662,7 +662,7 @@ impl Governor {
         let back = self.back && target as f64 >= estimate.floor();
         let up = target > self.setpoint
             && (target as f64 >= sp * (1.0 + self.cfg.deadband)
-                || target == self.ceiling()
+                || target == self.ceiling_kbps()
                 || back);
         if !up || !self.write_due(now) {
             return None;
@@ -749,7 +749,7 @@ impl Governor {
     }
 
     fn clamp(&self, kbps: f64) -> u32 {
-        (kbps.round() as i64).clamp(self.cfg.floor_kbps as i64, self.ceiling() as i64) as u32
+        (kbps.round() as i64).clamp(self.cfg.floor_kbps as i64, self.ceiling_kbps() as i64) as u32
     }
 
     /// Per-report loop: an encoder whose bitrate write costs a keyframe is written at most
@@ -796,7 +796,7 @@ impl Governor {
         // permanently stranding recovery ~4-13% below the configured rate (measured:
         // stuck at 7645/8000 with the estimate pinned at max). No churn risk finishing
         // the climb: the ceiling clamps further steps and the down path still rules.
-        let ceiling = self.ceiling() as f64;
+        let ceiling = self.ceiling_kbps() as f64;
         let ceiling_headroom = estimate_kbps >= ceiling && sp < ceiling;
 
         // DOWN: raw estimate below the deadband ⇒ a downshift is warranted.

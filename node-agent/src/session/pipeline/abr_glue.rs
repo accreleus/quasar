@@ -115,9 +115,14 @@ impl AbrLoop {
         if self.mode == AbrMode::Off {
             return;
         }
-        let kbps = self.governor.lock().unwrap().setpoint_kbps();
+        let (kbps, full) = {
+            let gov = self.governor.lock().unwrap();
+            (gov.setpoint_kbps(), gov.ceiling_kbps())
+        };
         let fps = self.fps();
-        if !self.write_as_owner(|| write_encoder_bitrate(&self.encoder, self.choice, kbps, fps)) {
+        if !self
+            .write_as_owner(|| write_encoder_bitrate(&self.encoder, self.choice, kbps, full, fps))
+        {
             return;
         }
         tracing::info!(
@@ -137,11 +142,11 @@ impl AbrLoop {
         if self.mode == AbrMode::Off || !self.owns_encoder() {
             return floor_kbps;
         }
-        let (old, raised, now) = {
+        let (old, raised, now, full) = {
             let mut gov = self.governor.lock().unwrap();
             let old = gov.floor_kbps();
             let raised = gov.set_floor_kbps(floor_kbps);
-            (old, raised, gov.floor_kbps())
+            (old, raised, gov.floor_kbps(), gov.ceiling_kbps())
         };
         if now != old {
             tracing::info!(
@@ -151,7 +156,7 @@ impl AbrLoop {
         }
         if let Some(setpoint) = raised {
             if self.write_as_owner(|| {
-                write_encoder_bitrate(&self.encoder, self.choice, setpoint, self.fps())
+                write_encoder_bitrate(&self.encoder, self.choice, setpoint, full, self.fps())
             }) {
                 if let Some(m) = self.metrics.upgrade() {
                     m.set_abr_setpoint(setpoint);
@@ -262,12 +267,13 @@ impl AbrLoop {
         let Some(m) = self.metrics.upgrade() else {
             return false;
         };
+        let full = self.governor.lock().unwrap().ceiling_kbps();
         {
             let _guard = m.lock_abr_write();
             if m.abr_owner() != self.id {
                 return false;
             }
-            write_encoder_bitrate(&self.encoder, self.choice, new_kbps, self.fps());
+            write_encoder_bitrate(&self.encoder, self.choice, new_kbps, full, self.fps());
             m.set_abr_setpoint(new_kbps);
         }
         tracing::info!(
@@ -560,15 +566,22 @@ fn nvenc_vbv_for_retarget(current_vbv: u32, target_cpb: u32) -> Option<u32> {
     Some(target.saturating_mul(2))
 }
 
-/// Apply a retarget: the new CBR `kbps` plus the VBV/CPB cap (one frame on VA, two on NVENC,
-/// SO-02), in the encoder's native unit. Every write is
+/// Apply a retarget: the new CBR `kbps` plus the VBV/CPB cap (one frame on VA, on NVENC by
+/// `full_kbps`: `nvenc_vbv_kbits`; SO-02), in the encoder's native unit. Every write is
 /// writability-guarded so a read-only property never panics. The rate-control mode is
 /// never touched — CBR stays CBR.
-fn write_encoder_bitrate(encoder: &gst::Element, choice: EncoderChoice, kbps: u32, fps: u32) {
+fn write_encoder_bitrate(
+    encoder: &gst::Element,
+    choice: EncoderChoice,
+    kbps: u32,
+    full_kbps: u32,
+    fps: u32,
+) {
     write_encoder_bitrate_with(
         encoder,
         choice,
         kbps,
+        full_kbps,
         fps,
         crate::session::settings::nvenc_soft_retarget(),
     );
@@ -581,6 +594,7 @@ fn write_encoder_bitrate_with(
     encoder: &gst::Element,
     choice: EncoderChoice,
     kbps: u32,
+    full_kbps: u32,
     fps: u32,
     nvenc_soft_retarget: bool,
 ) {
@@ -616,7 +630,7 @@ fn write_encoder_bitrate_with(
         EncoderChoice::Nvenc => {
             // nvcudah264enc wants property_from_str, matching make_nvenc_encoder.
             set_str("bitrate", &kbps.to_string()); // kbit/s
-            let vbv = nvenc_vbv_kbits(kbps, fps);
+            let vbv = nvenc_vbv_kbits(kbps, full_kbps, fps);
             let vbv_write = if nvenc_soft_retarget {
                 let current_vbv = encoder
                     .find_property("vbv-buffer-size")
@@ -2105,7 +2119,7 @@ pub(super) fn write_bitrate_live(
     if !encoder_abr_writable(encoder, cfg.encoder) {
         return false;
     }
-    write_encoder_bitrate(encoder, cfg.encoder, kbps, fps.max(1) as u32);
+    write_encoder_bitrate(encoder, cfg.encoder, kbps, kbps, fps.max(1) as u32);
     true
 }
 
@@ -2123,7 +2137,8 @@ fn write_launch_point(
         return "nothing (nothing ever moved it)".into();
     }
     let fps = cfg.stream.fps.max(1) as u32;
-    write_encoder_bitrate(encoder, cfg.encoder, cfg.stream.bitrate_kbps, fps);
+    let full = cfg.stream.bitrate_kbps;
+    write_encoder_bitrate(encoder, cfg.encoder, full, full, fps);
     // #1462: publish the launch setpoint beside the bitrate. With the link rate cleared
     // above, health falls back to the setpoint; leaving the old loop's (possibly
     // floor-pinned) value published lets the control plane end a healthy stream whose new
@@ -3102,7 +3117,7 @@ mod tests {
         let (hook_metrics, hook_encoder) = (metrics.clone(), encoder.clone());
         arm(SESSION, Step::BeforeClaim, move || {
             hook_metrics.claim_abr(OTHER);
-            write_encoder_bitrate(&hook_encoder, choice, 3000, 60);
+            write_encoder_bitrate(&hook_encoder, choice, 3000, 3000, 60);
         });
         (client.observe)(2000.0, 0.0, false);
         pause();
@@ -4574,7 +4589,7 @@ mod tests {
             Ok(e) => e,
             Err(_) => return super::super::live_skip("this image has no openh264enc"),
         };
-        write_encoder_bitrate(&enc, EncoderChoice::Openh264, 6000, 60);
+        write_encoder_bitrate(&enc, EncoderChoice::Openh264, 6000, 6000, 60);
         let got: u32 = enc.property("bitrate");
         assert_eq!(
             got, 6_000_000,
@@ -4594,7 +4609,7 @@ mod tests {
             Ok(e) => e,
             Err(_) => return super::super::live_skip("this image has no openh264enc"),
         };
-        write_encoder_bitrate(&enc, EncoderChoice::Openh264, 3000, 30);
+        write_encoder_bitrate(&enc, EncoderChoice::Openh264, 3000, 3000, 30);
         assert_eq!(enc.property::<u32>("bitrate"), 3_000_000);
     }
 
@@ -4648,8 +4663,8 @@ mod tests {
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
             return super::super::live_skip("this image has no openh264enc");
         };
-        write_encoder_bitrate(&enc, EncoderChoice::Va, 5000, 60);
-        write_encoder_bitrate(&enc, EncoderChoice::Nvenc, 5000, 60);
+        write_encoder_bitrate(&enc, EncoderChoice::Va, 5000, 5000, 60);
+        write_encoder_bitrate(&enc, EncoderChoice::Nvenc, 5000, 5000, 60);
     }
 
     // ---- encoder_speed_bias_writable / write_encoder_speed_bias ----
@@ -4977,18 +4992,90 @@ mod tests {
         assert_eq!(nvenc_vbv_for_retarget(499, 166), Some(332));
     }
 
-    // #1810: NVENC's two-frame buffer is what the encoder starts with and what every retarget
-    // writes; at one frame it undershoots its target.
+    // #1810: NVENC's buffer is two frames whenever the setpoint is the governor's ceiling
+    // (the configured bitrate less the FEC share) and one frame below it, and changing between
+    // the two takes no write of its own: each could cost a keyframe.
     #[test]
-    fn nvenc_two_frame_vbv_survives_retargets() {
+    fn nvenc_vbv_is_two_frames_only_at_the_ceiling() {
         init();
-        assert_eq!(nvenc_vbv_kbits(8_000, 60), 266);
-        let rec = prop_recorder::Recorder::new(8_000, nvenc_vbv_kbits(8_000, 60));
-        let enc: gst::Element = rec.clone().upcast();
-        for kbps in [7_000, 8_000] {
-            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, false);
-        }
-        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![232, 266]);
+        let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+        let (tx, _traces) = tokio::sync::mpsc::channel(64);
+        let trace =
+            crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+        let mut settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
+        settings.encoder = EncoderChoice::Nvenc;
+        settings.abr_mode = AbrMode::Smooth;
+        let stream = crate::session::StreamParams {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 8_000,
+            h264_profile: "constrained-baseline".to_string(),
+            codec: Codec::H264,
+            abr_floor_kbps: 3_000,
+            mic: false,
+        };
+        let cfg = SessionConfig::for_assignment_with(&settings, stream, None);
+        let rec = prop_recorder::Recorder::new(8_000, nvenc_vbv_kbits(8_000, 8_000, 60));
+        let encoder: gst::Element = rec.clone().upcast();
+        assert_eq!(encoder.property::<u32>("vbv-buffer-size"), 266);
+        let (abr_loop, plan) = arm(
+            &encoder,
+            &cfg,
+            metrics.clone(),
+            trace,
+            "s".into(),
+            None,
+            RTPGCCBWE,
+        )
+        .expect("the recorder takes live writes");
+        start(&abr_loop, &plan, Box::new(|| 8_000.0), Claim::Take);
+        rec.clear_writes();
+
+        let mut now = std::time::Instant::now();
+        let mut feed = |kbps, share, times| {
+            for _ in 0..times {
+                now += std::time::Duration::from_secs(10);
+                abr_loop.observe(kbps, share, false, true, now);
+            }
+        };
+        let last = || *rec.writes().last().unwrap();
+
+        feed(8_000.0, 0.0, 5);
+        assert_eq!(rec.writes(), vec![], "a clean link writes nothing");
+
+        feed(3_000.0, 0.0, 20);
+        let low = encoder.property::<u32>("bitrate");
+        assert!(low < 4_000, "the setpoint followed the dip: {low}");
+        assert_eq!(last(), ("vbv-buffer-size", low / 60), "one frame below it");
+
+        feed(8_000.0, 0.0, 40);
+        assert_eq!(encoder.property::<u32>("bitrate"), 8_000);
+        assert_eq!(last(), ("vbv-buffer-size", 266), "two again once recovered");
+
+        feed(8_000.0, 0.25, 1);
+        assert_eq!(encoder.property::<u32>("bitrate"), 6_400);
+        assert_eq!(
+            last(),
+            ("vbv-buffer-size", 212),
+            "the share's ceiling is full"
+        );
+
+        let writes = rec.writes();
+        assert!(
+            writes
+                .chunks(2)
+                .all(|w| matches!(w, [("bitrate", _), ("vbv-buffer-size", _)])),
+            "one buffer write with each bitrate write and no other: {writes:?}"
+        );
+        assert!(
+            writes
+                .chunks(2)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|w| w[0][0] != w[1][0]),
+            "no write that leaves the bitrate as it was: {writes:?}"
+        );
     }
 
     // #1805: with `QUASAR_NVENC_SOFT_RETARGET` on, NVENC ABR retargets within `[cpb, 3 * cpb]`
@@ -4998,13 +5085,13 @@ mod tests {
     fn nvenc_soft_retarget_skips_vbv_within_factor_band() {
         init();
         // Launch 20 Mbit/s @ 60 fps → launch 2-frame VBV = 666 kbit.
-        let rec = prop_recorder::Recorder::new(20_000, nvenc_vbv_kbits(20_000, 60));
+        let rec = prop_recorder::Recorder::new(20_000, nvenc_vbv_kbits(20_000, 20_000, 60));
         let enc: gst::Element = rec.clone().upcast();
         assert!(encoder_abr_writable(&enc, EncoderChoice::Nvenc));
 
         // Moves down to two thirds of launch and back up stay inside `[cpb, 3 * cpb]`.
         for kbps in [18_000, 15_000, 13_500, 14_000, 20_000] {
-            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, true);
+            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 20_000, 60, true);
         }
 
         assert_eq!(
@@ -5026,16 +5113,16 @@ mod tests {
     #[test]
     fn nvenc_soft_retarget_writes_vbv_once_beyond_factor_and_recovers_without_starvation() {
         init();
-        let rec = prop_recorder::Recorder::new(20_000, nvenc_vbv_kbits(20_000, 60));
+        let rec = prop_recorder::Recorder::new(20_000, nvenc_vbv_kbits(20_000, 20_000, 60));
         let enc: gst::Element = rec.clone().upcast();
 
         // 20 → 5 Mbit/s (4x drop, cpb = 83, 666 > 3 * 83): writes VBV once to 166 (2 * 83).
-        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 5_000, 60, true);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 5_000, 20_000, 60, true);
         assert_eq!(rec.writes_for("vbv-buffer-size"), vec![166]);
 
         // Repeating 5 Mbit/s and wobbling within [3.4, 9.9] Mbit/s writes VBV zero more times.
         for kbps in [5_000, 4_000, 6_500, 5_000, 6_250] {
-            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, true);
+            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 20_000, 60, true);
         }
         assert_eq!(
             rec.writes_for("vbv-buffer-size"),
@@ -5044,30 +5131,33 @@ mod tests {
         );
 
         // Ramp-up to 12 Mbit/s (cpb = 200 > 166): raises VBV once to 400 so VBV >= 1 frame.
-        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 12_000, 60, true);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 12_000, 20_000, 60, true);
         assert_eq!(rec.writes_for("vbv-buffer-size"), vec![166, 400]);
 
         // Next step to 15 Mbit/s (cpb = 250 <= 400) stays soft.
-        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 15_000, 60, true);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 15_000, 20_000, 60, true);
         assert_eq!(rec.writes_for("vbv-buffer-size"), vec![166, 400]);
     }
 
     // #1805: with `QUASAR_NVENC_SOFT_RETARGET` off (the default), NVENC
-    // writes both `bitrate` and the 2-frame `vbv-buffer-size` on every retarget.
+    // writes both `bitrate` and `vbv-buffer-size` on every retarget.
     #[test]
     fn nvenc_soft_retarget_off_writes_vbv_on_every_retarget() {
         init();
-        let rec = prop_recorder::Recorder::new(20_000, nvenc_vbv_kbits(20_000, 60));
+        let rec = prop_recorder::Recorder::new(20_000, nvenc_vbv_kbits(20_000, 20_000, 60));
         let enc: gst::Element = rec.clone().upcast();
 
-        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 18_000, 60, false);
-        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 15_000, 60, false);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 18_000, 20_000, 60, false);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 15_000, 20_000, 60, false);
 
         assert_eq!(rec.writes_for("bitrate"), vec![18_000, 15_000]);
         assert_eq!(
             rec.writes_for("vbv-buffer-size"),
-            vec![nvenc_vbv_kbits(18_000, 60), nvenc_vbv_kbits(15_000, 60)],
-            "default (knob off) writes the 2-frame VBV on every retarget"
+            vec![
+                nvenc_vbv_kbits(18_000, 20_000, 60),
+                nvenc_vbv_kbits(15_000, 20_000, 60)
+            ],
+            "default (knob off) writes the VBV on every retarget"
         );
     }
 
@@ -5078,8 +5168,8 @@ mod tests {
         let writes = |choice| {
             let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
             let enc: gst::Element = rec.clone().upcast();
-            write_encoder_bitrate_with(&enc, choice, 18_000, 60, false);
-            write_encoder_bitrate_with(&enc, choice, 15_000, 60, false);
+            write_encoder_bitrate_with(&enc, choice, 18_000, 20_000, 60, false);
+            write_encoder_bitrate_with(&enc, choice, 15_000, 20_000, 60, false);
             rec.writes()
         };
         assert_eq!(
@@ -5090,9 +5180,9 @@ mod tests {
             writes(EncoderChoice::Nvenc),
             vec![
                 ("bitrate", 18_000),
-                ("vbv-buffer-size", 600),
+                ("vbv-buffer-size", 300),
                 ("bitrate", 15_000),
-                ("vbv-buffer-size", 500),
+                ("vbv-buffer-size", 250),
             ]
         );
     }
@@ -5104,8 +5194,8 @@ mod tests {
         let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
         let enc: gst::Element = rec.clone().upcast();
 
-        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 18_000, 60, true);
-        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 15_000, 60, false);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 18_000, 20_000, 60, true);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 15_000, 20_000, 60, false);
 
         assert_eq!(rec.writes_for("bitrate"), vec![18_000, 15_000]);
         assert_eq!(

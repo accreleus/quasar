@@ -253,10 +253,15 @@ pub(super) fn cpb_size_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     (bitrate_kbps / fps).max(1)
 }
 
-/// NVENC's `vbv-buffer-size`: two frames. With one, H.264 at 1080p60 sent 93 % of an
-/// 8 Mbit/s target; with two, 99.7 % (#1810).
-pub(super) fn nvenc_vbv_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
-    cpb_size_kbits(bitrate_kbps, fps).saturating_mul(2)
+/// NVENC's `vbv-buffer-size`: two frames at the full bitrate, one below it (#1810).
+///
+/// With one, H.264 at 1080p60 sent 93 % of an 8 Mbit/s target; with two, 99.7 %, but the
+/// frame after a keyframe grows to 1.6 times the average (1.1 with one), and on a link
+/// already full that raised the browser's dropped frames and jitter buffer.
+/// `full_kbps` is the most the session may send now: the governor's ceiling.
+pub(super) fn nvenc_vbv_kbits(bitrate_kbps: u32, full_kbps: u32, fps: u32) -> u32 {
+    let frames = if bitrate_kbps >= full_kbps { 2 } else { 1 };
+    cpb_size_kbits(bitrate_kbps, fps).saturating_mul(frames)
 }
 
 /// VA element-name prefix for a DRM render node, e.g. `/dev/dri/renderD129` →
@@ -932,7 +937,7 @@ pub(super) fn make_nvenc_encoder(
 
     // Two-frame VBV cap (SO-02): smooth the bitstream into the WebRTC pacer so an
     // IDR/scene-cut frame can't spike and collapse congestion control (#68 family).
-    let vbv = nvenc_vbv_kbits(bitrate_kbps, fps);
+    let vbv = nvenc_vbv_kbits(bitrate_kbps, bitrate_kbps, fps);
     props.set("vbv-buffer-size", &vbv.to_string()); // kbits
 
     // AS-07 content-adaptive quantisation. aq-strength only acts when
