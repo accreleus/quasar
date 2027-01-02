@@ -910,7 +910,8 @@
   height: 7px;
   border-radius: 50%;
   background: var(--danger);
-  animation: mic-hot-pulse 2.2s infinite;
+  /* Finite: an endless animation keeps every refresh busy, and the video goes uneven (#1930). */
+  animation: mic-hot-pulse 2.2s 3;
 }
 @keyframes mic-hot-pulse {
   0%, 100% { opacity: 1; }

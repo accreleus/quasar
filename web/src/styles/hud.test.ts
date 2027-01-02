@@ -77,3 +77,12 @@ describe("session warning banner dismiss hit area (#1824)", () => {
     expect(insetY - borderPx).toBeLessThan(s3);
   });
 });
+
+describe("the live-microphone dot (#1930)", () => {
+  it("pulses a few times and then stays lit, so it does not keep every refresh busy", () => {
+    const dot = rule(css, ".mic-hot .dot");
+    expect(dot).toMatch(/animation:\s*mic-hot-pulse 2\.2s 3;/);
+    expect(dot).toMatch(/background:\s*var\(--danger\)/);
+    expect(dot).not.toMatch(/opacity/);
+  });
+});
