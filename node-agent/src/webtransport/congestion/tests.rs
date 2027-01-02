@@ -190,8 +190,8 @@ struct Sim {
     /// Seconds a keyframe was asked for (a write, the client, the stall guard, a rung step) where
     /// the GOP had none due: what restarts the GOP.
     forced_keys: Vec<f64>,
-    /// Seconds the client asked for a keyframe: it gave a frame up (`Client::decode`).
-    client_asks: Vec<f64>,
+    /// When each fragment's first NACK reached the agent, seconds.
+    client_nacks: Vec<f64>,
     /// `Sim::lab_keyed`, QUIC as production has it (every other row keeps 0.6.6's model, legacy's
     /// window on the RTT floor): audio waits in its datagram queue behind the video
     /// ahead of it, the estimator reads that queue and the smoothed RTT, and the hold is
@@ -297,6 +297,10 @@ struct Horizon {
     /// µs); and each fill of one, (when, how late, µs): `FeedbackRecorder`'s raw lateness.
     missing: std::collections::BTreeMap<u64, u64>,
     fills: Vec<(u64, u64)>,
+    /// When the page last read a datagram, and each silence of over `STALL_US` between two reads:
+    /// (when it ended, how long, µs).
+    read_at: Option<u64>,
+    stalls: Vec<(u64, u64)>,
     /// Packets the client discarded that QUIC has not yet read as unacknowledged.
     refused: std::collections::HashSet<u64>,
 }
@@ -775,7 +779,7 @@ impl Sim {
             totals: Vec::new(),
             write_keys: false,
             forced_keys: Vec::new(),
-            client_asks: Vec::new(),
+            client_nacks: Vec::new(),
             quic_in_full: false,
             cross: Default::default(),
             reno: None,
@@ -1112,6 +1116,10 @@ impl Sim {
                 h.refused.insert(e.pn);
                 self.discarded += 1;
                 continue;
+            }
+            let quiet = e.arrival - h.read_at.replace(e.arrival).unwrap_or(e.arrival);
+            if quiet > STALL_US {
+                h.stalls.push((e.arrival, quiet));
             }
             let in_order = h.largest.is_none_or(|l| e.pn == l + 1);
             match h.largest {
@@ -1455,6 +1463,9 @@ impl Sim {
         let asked = self.nacked.len();
         while c.nacks.front().is_some_and(|&(due, _)| due <= self.t) {
             let (_, seq) = c.nacks.pop_front().unwrap();
+            if !c.renacked.contains(&seq) {
+                self.client_nacks.push(self.t as f64 / 1e6);
+            }
             self.nacked.push(seq);
         }
         // The NACKs go on the control stream: ack-eliciting.
@@ -1463,7 +1474,6 @@ impl Sim {
         }
         if c.decode(self.t) {
             c.asks.push_back(self.t + NACK_US);
-            self.client_asks.push(self.t as f64 / 1e6);
         }
         while c.asks.front().is_some_and(|&due| due <= self.t) {
             c.asks.pop_front();
@@ -8706,90 +8716,82 @@ fn chrome_discards_match_the_lab() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// `webTransportRuntime.ts` and `feedback.ts`: the reorder fallback's severity bar, and the fill
-/// counts its verdict depends on (`reorder_verdict`).
-const REORDER_SEVERE_US: u64 = 15_000;
-const REORDER_MIN_SAMPLES: usize = 8;
-const REORDER_PERCENTILE_MIN_SAMPLES: usize = 100;
-const REORDER_SPARSE_SEVERE_FILLS: usize = 4;
+/// `webTransportRuntime.ts` and `feedback.ts`: how late a fill the reorder fallback counts, the
+/// silence it takes off a fill's lateness, and the round trip over the lowest that is a standing queue.
+const REORDER_LATE_US: u64 = 10_000;
+const STALL_US: u64 = 10_000;
+const REORDER_QUEUE_US: u64 = 100_000;
 
-/// The web client's verdict on one second's fills (how late each was, µs): severe when the 99th
-/// percentile, or the second-largest under `REORDER_PERCENTILE_MIN_SAMPLES` fills, is at the bar.
-/// `None` keeps the last verdict: under `REORDER_MIN_SAMPLES` fills, or a sparse second over the bar
-/// on under `REORDER_SPARSE_SEVERE_FILLS` of them (#1836).
-fn reorder_verdict(mut late_us: Vec<u64>) -> Option<bool> {
-    let n = late_us.len();
-    if n < REORDER_MIN_SAMPLES {
-        return None;
-    }
-    late_us.sort_unstable();
-    let sparse = n < REORDER_PERCENTILE_MIN_SAMPLES;
-    let rank = if sparse {
-        n - 1
-    } else {
-        (n * 99).div_ceil(100)
-    };
-    let over = late_us[rank - 1] >= REORDER_SEVERE_US;
-    if over && sparse && late_us[n - REORDER_SPARSE_SEVERE_FILLS] < REORDER_SEVERE_US {
-        return None;
-    }
-    Some(over)
+/// The web client's reorder rule on its last ten seconds, each (fills, those `REORDER_LATE_US` late,
+/// whether it counts): 7 count, and of all the fills 40 and 6 % were late.
+fn reorder_falls_back(last: &VecDeque<(usize, usize, bool)>) -> bool {
+    let fills: usize = last.iter().map(|s| s.0).sum();
+    let late: usize = last.iter().map(|s| s.1).sum();
+    last.iter().filter(|s| s.2).count() >= 7 && late >= 40 && late * 100 >= 6 * fills
 }
 
-/// The cases of the web's `feedback.test.ts` and `webTransport.test.ts` (#1446, #1836).
+/// The rule's edges, as `webTransportRuntime.ts judgeReordering` has them.
 #[test]
-fn the_sims_reorder_verdict_is_the_web_clients() {
-    let second = |n: usize, severe: usize| {
-        let mut late = vec![2_000; n - severe];
-        late.extend(vec![15_000; severe]);
-        reorder_verdict(late)
+fn the_sims_reorder_rule_is_the_web_clients() {
+    let last = |fills: usize, late: usize, counted: usize| {
+        (0..10)
+            .map(|k| (fills, late, k < counted))
+            .collect::<VecDeque<_>>()
     };
-    for (n, severe, want) in [
-        (7, 7, None),
-        (10, 0, Some(false)),
-        (10, 1, Some(false)),
-        (10, 2, None),
-        (10, 3, None),
-        (10, 4, Some(true)),
-        (99, 3, None),
-        (99, 4, Some(true)),
-        (100, 1, Some(false)),
-        (100, 2, Some(true)),
-        (200, 2, Some(false)),
-        (200, 3, Some(true)),
+    for (fills, late, counted, want) in [
+        (100, 6, 7, true),
+        (100, 6, 6, false),
+        (100, 5, 10, false),
+        (4, 4, 10, true),
+        (3, 3, 10, false),
     ] {
-        assert_eq!(second(n, severe), want, "{severe} of {n} fills late");
+        let got = reorder_falls_back(&last(fills, late, counted));
+        assert_eq!(got, want, "{late} of {fills} late, {counted} s counted");
     }
-    let mut under = vec![2_000; 8];
-    under.extend([14_999, 20_000]);
-    assert_eq!(reorder_verdict(under), Some(false));
 }
 
 /// The second the client's reorder fallback fires, from `from` on: the browser's rule
-/// (`webTransportRuntime.ts judgeReordering`) on the fills that reached the page (`Horizon::fills`)
-/// and its keyframe requests, judged once a second. A second counts when a frame was given up and the
-/// last `reorder_verdict`, at most 10 s old, was severe. It fires at 3 counted seconds of the last 10.
+/// (`reorder_falls_back`) on the fills that reached the page (`Horizon::fills`, each less the longest
+/// silence it waited through) and its first NACKs, judged once a second. A second counts when a
+/// fragment was NACKed; one whose last audio datagram queued over `REORDER_QUEUE_US` more than the
+/// lowest (the web reads its pongs) adds nothing.
 fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
-    let fills = &s.horizon.as_ref()?.fills;
-    let end = s.t / 1_000_000;
-    let mut severe_at: Option<u64> = None;
-    let mut counted = VecDeque::new();
-    for k in from.ceil() as u64..=end {
+    let h = s.horizon.as_ref()?;
+    let path_late = |&(at, late): &(u64, u64)| {
+        let first = h.stalls.partition_point(|q| q.0 <= at - late);
+        let waited = h.stalls[first..].iter().take_while(|q| q.0 <= at);
+        late - waited.map(|q| q.1).max().unwrap_or(0)
+    };
+    let mut lowest = u64::MAX;
+    let mut last = VecDeque::new();
+    for k in 1..=s.t / 1_000_000 {
         let (lo, hi) = ((k - 1) * 1_000_000, k * 1_000_000);
-        let late = fills.iter().filter(|f| f.0 > lo && f.0 <= hi);
-        if let Some(severe) = reorder_verdict(late.map(|f| f.1).collect()) {
-            severe_at = severe.then_some(k);
+        let audio = s.audio_late.partition_point(|a| a.0 <= k as f64);
+        let delay = audio.checked_sub(1).map_or(0, |i| s.audio_late[i].1);
+        lowest = lowest.min(delay);
+        if (k as f64) < from {
+            continue;
         }
-        let severe = severe_at.is_some_and(|at| k - at <= 10);
-        let asked = s
-            .client_asks
+        let late: Vec<u64> = h
+            .fills
+            .iter()
+            .filter(|f| f.0 > lo && f.0 <= hi)
+            .map(path_late)
+            .collect();
+        let nacked = s
+            .client_nacks
             .iter()
             .any(|&t| t > (k - 1) as f64 && t <= k as f64);
-        counted.push_back(severe && asked);
-        if counted.len() > 10 {
-            counted.pop_front();
+        last.push_back(if delay - lowest > REORDER_QUEUE_US {
+            (0, 0, false)
+        } else {
+            let over = late.iter().filter(|&&l| l >= REORDER_LATE_US).count();
+            (late.len(), over, nacked)
+        });
+        if last.len() > 10 {
+            last.pop_front();
         }
-        if counted.iter().filter(|&&c| c).count() >= 3 {
+        if reorder_falls_back(&last) {
             return Some(k as f64);
         }
     }
@@ -8829,15 +8831,14 @@ fn reorder_lab_row(
 
 /// #1446 on the lab's path with Chrome's line (`Horizon`), idle as lab pass 1 ran and with the mouse
 /// at 125 Hz and the microphone on, 16 seeds; fallback is `reorder_fallback_at`, the web rule run on
-/// the fills and keyframe requests that reach the client. 5 ms: no sender falls back and the defaults
+/// the fills and first NACKs of the client. 5 ms: no sender falls back and the defaults
 /// never reach 360p. The old bound (at most 1 seed under 1080p, no freeze) fails here for 0.6.4 too
 /// (idle 10 and 6 freezes; with input 15 seeds under 1080p, Chrome's discards cost frames), so the
 /// defaults are held to 0.6.4's freezes and seconds under 1080p instead (measured equal). 10 and 20 ms:
-/// every sender sits at 360p and the defaults fall back on every seed within 15 s (measured 3-8 s).
-/// v2 (#1757) is held to what it measured: at 5 ms with input 360p for at most 75 s on a seed and 80
-/// freezes (60, 64); idle at 10 ms it falls back on at least 10 seeds, 7 of them within 15 s, with at
-/// most 160 freezes (10, 7, 135), with input on at least 12, 10 of them within 15 s (14, 11; 15 ms
-/// is on the edge of 10 ms's lateness, as lab pass 2 saw); at 20 ms on all within 15 s.
+/// every sender sits at 360p and falls back on every seed within 15 s (measured 7 s; the old rule,
+/// on keyframe requests and one second's percentile, missed v2 (#1757) on 2 to 6 seeds of 16 at
+/// 10 ms). v2 is held to what it measured otherwise: at 5 ms with input 360p for at most 75 s on a
+/// seed and 80 freezes (60, 64); idle at 10 ms at most 160 freezes (135).
 #[test]
 fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
     let mut bad = Vec::new();
@@ -8856,7 +8857,7 @@ fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
                      max {at_360:.0} s, {freezes} freezes, fallback after {at:.0?}"
                 );
                 eprintln!("{line}");
-                let within = |n: usize| at.len() >= n && at.iter().take(n).all(|&t| t <= 15.0);
+                let moved = at.len() == 16 && at.iter().all(|&t| t <= 15.0);
                 let ok = match (spread, kind) {
                     (5, 2) => at.is_empty() && (input_hz == 0 || at_360 <= 75.0 && freezes <= 80),
                     (5, _) => {
@@ -8873,9 +8874,8 @@ fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
                             && freezes <= old_freezes
                             && under.iter().sum::<f64>() <= old_under + 1.0
                     }
-                    (10, 2) if input_hz == 0 => at.len() >= 10 && within(7) && freezes <= 160,
-                    (10, 2) => at.len() >= 12 && within(10),
-                    _ => within(16),
+                    (10, 2) if input_hz == 0 => moved && freezes <= 160,
+                    _ => moved,
                 };
                 if !ok {
                     bad.push(line);
@@ -8914,10 +8914,11 @@ fn a_capped_link_that_reorders_still_steps_down() {
             .collect();
         let mean = setpoints.iter().sum::<f64>() / setpoints.len() as f64;
         eprintln!("  setpoint 90-210 s: mean {mean:.0}");
-        (under, mean)
+        (under, mean, reorder_fallback_at(&s, 30.0))
     };
-    let (_, clean) = run(0);
-    let (under, mean) = run(10);
+    let (_, clean, left) = run(0);
+    assert_eq!(left, None, "no reordering: the client stays");
+    let (under, mean, _) = run(10);
     assert!(
         under > 150.0 && mean <= 1.1 * clean,
         "reordering: {under:.1} s under 1080p, setpoint mean {mean:.0} against {clean:.0}"
