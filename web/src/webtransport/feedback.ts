@@ -1,6 +1,8 @@
 // Receiver feedback for congestion control: protocol/transport-webtransport.md §Feedback.
 // The agent turns it into the rate estimate that drives the session's ABR.
 
+import { CHANNEL_AUDIO } from "./framing";
+
 /** §Feedback: every 50 ms while datagrams arrive. */
 export const FEEDBACK_MS = 50;
 const MAX_COUNT = 8192;
@@ -28,6 +30,13 @@ export const REORDER_LATE_MS = 10;
 /** No agent datagram read for longer than this is a stall, not the stream: audio sends one every
  *  10 ms. The reorder fallback takes a fill's longest stall off its lateness (#1446). */
 export const STALL_MS = 10;
+/** Audio leaves the agent every 10 ms whatever the picture does, in a rhythm: its sound server's
+ *  blocks (512 or 1024 samples, `deploy/audio/`) against Opus packets of 480. That repeats every 16
+ *  or 32 packets, so two packets this many apart leave exactly this many times 10 ms apart. */
+const AUDIO_LAG = 32;
+const AUDIO_PACKET_MS = 10;
+/** Fewer pairs than this in a second give no jitter: half of what a second of audio has. */
+const AUDIO_MIN_PAIRS = 50;
 /** The most missing ranges held for the reorder window: past it, the oldest go first (read as lost). */
 export const MAX_GAPS = 4096;
 /** Channels whose datagrams carry `pkt_seq` (§Channels): video, audio, audio redundancy, FEC. */
@@ -127,10 +136,12 @@ export interface Lateness {
   p99Ms: number | null;
 }
 
-/** What the reorder fallback judges: the last second's fills, and those {@link REORDER_LATE_MS} late. */
+/** What the reorder fallback judges of the last second: its fills, those {@link REORDER_LATE_MS} late,
+ *  and how unevenly the path delivered the audio (null: too little of it, or none). */
 export interface PathLateness {
   fills: number;
   late: number;
+  jitterMs: number | null;
 }
 
 export interface FeedbackMessage {
@@ -172,6 +183,11 @@ export class FeedbackRecorder {
   /** The stalls of the last {@link MAX_REORDER_MS}, when each ended; longest first, each later one
    *  shorter, so the first after a gap opened is the longest it saw. */
   private stalls: { at: number; ms: number }[] = [];
+  /** When each of the last 64 audio packets arrived, by `packet_seq`. */
+  private readonly audioAt: { seq: number; at: number }[] = [];
+  /** The last second's audio packets: how much later than {@link AUDIO_LAG} packets before it each
+   *  came than it was sent, squared. */
+  private audioShifts: { at: number; sq: number }[] = [];
   private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
   /** Datagrams that arrived since the last emitted message (for judging pending burst gaps). */
   private received = 0;
@@ -211,16 +227,25 @@ export class FeedbackRecorder {
     return { samples: this.rawWin.count(now), p99Ms: b === null ? null : b * BUCKET_MS };
   }
 
-  /** The same fills, less the page's own stalls ({@link STALL_MS}), for the reorder fallback. */
+  /** The same fills, less the page's own stalls ({@link STALL_MS}), and the standard deviation of the
+   *  path's delay as the audio saw it, for the reorder fallback: that measures the link, whatever
+   *  the picture's size (#1446 lab: 3 ms at a 5 ms spread, 5.7 ms at 10 ms). */
   pathLateness(now: number): PathLateness {
-    return { fills: this.pathWin.count(now), late: this.pathWin.atLeast(REORDER_LATE_MS, now) };
+    this.audioShifts = this.audioShifts.filter((d) => now - d.at <= REORDER_HISTORY_MS);
+    const n = this.audioShifts.length;
+    // Each shift is the difference of two packets' delays: twice the variance of one.
+    const jitterMs = n < AUDIO_MIN_PAIRS ? null : Math.sqrt(this.audioShifts.reduce((sum, d) => sum + d.sq, 0) / n / 2);
+    return { fills: this.pathWin.count(now), late: this.pathWin.atLeast(REORDER_LATE_MS, now), jitterMs };
   }
 
   /** One datagram as it arrived, at `at` ms on the monotonic clock. */
   record(datagram: Uint8Array, at: number): void {
     if (datagram.length < 5 || !COUNTED.has(datagram[0])) return;
-    const pktSeq = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength).getUint32(1, true);
+    const view = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength);
+    const pktSeq = view.getUint32(1, true);
     this.timeReordering(pktSeq, at);
+    // §Audio: the u16 `packet_seq` follows. Not its `0x06` copy, which leaves one packet later.
+    if (datagram[0] === CHANNEL_AUDIO && datagram.length >= 7) this.timeAudio(view.getUint16(5, true), at);
     this.received++;
     this.rateReceived++;
     if (this.next === null) this.next = pktSeq;
@@ -230,6 +255,13 @@ export class FeedbackRecorder {
     if (this.arrivals.size >= MAX_HELD) this.arrivals.delete(this.arrivals.keys().next().value!);
     this.arrivals.set(pktSeq, at);
     this.bytes += datagram.length;
+  }
+
+  private timeAudio(seq: number, at: number): void {
+    const before = (seq - AUDIO_LAG) & 0xffff;
+    const was = this.audioAt[before % 64];
+    if (was?.seq === before) this.audioShifts.push({ at, sq: (at - was.at - AUDIO_LAG * AUDIO_PACKET_MS) ** 2 });
+    this.audioAt[seq % 64] = { seq, at };
   }
 
   private timeReordering(pktSeq: number, at: number): void {

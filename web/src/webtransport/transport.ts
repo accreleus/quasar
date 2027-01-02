@@ -75,7 +75,7 @@ export interface MediaSink {
   /** A video datagram arrived, whether or not its frame will complete. */
   videoDatagram?(): void;
   /** Once a second while connected: how late datagrams filled gaps (`FeedbackRecorder.lateness`),
-   *  and the same less the page's own stalls (`pathLateness`). */
+   *  and the same less the page's own stalls, with the audio's jitter (`pathLateness`). */
   second?(late: Lateness, path: PathLateness): void;
   /** PyroWave frames, complete or at their deadline, in frame_seq order. */
   pyrowave(frame: PyroWaveFrame): void;

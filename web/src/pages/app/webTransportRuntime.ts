@@ -45,15 +45,18 @@ export const MEDIA_SILENCE_MS = 5_000;
 /** The longest a keyframe wait may last, however slow the path: a connection that never shows a
  *  picture must still end (#1426). */
 export const KEY_WAIT_MAX_MS = 30_000;
-/** Seconds of the last REORDER_WINDOW_S that must lose fragments for the reorder fallback. */
-export const REORDER_DAMAGE_S = 7;
+/** Bad seconds of the last REORDER_WINDOW_S at which the reorder fallback leaves WebTransport. */
+export const REORDER_DAMAGE_S = 8;
 export const REORDER_WINDOW_S = 10;
-/** The fills at least REORDER_LATE_MS late in those seconds, as a share of all (%) and as a count.
- *  #1446 lab: at most 4.2 % at a 5 ms spread (while the page stalled), at least 9.9 % at 10 ms. The
- *  count keeps out loss bursts that hold back two or three datagrams a second (#1836). The
- *  simulator's `reorder_fallback_at` (congestion/tests.rs) is a copy of this rule. */
+/** A second is bad when the audio came at least this unevenly (`PathLateness.jitterMs`). Delays spread
+ *  evenly over 0-10 ms (a 5 ms spread) make 2.9 ms, over 0-20 ms 5.8 ms (#1446 lab: 3.0 and 5.7). */
+const REORDER_JITTER_MS = 4.5;
+/** And this share of its fills (%), and this many, came REORDER_LATE_MS late: a page that reads in
+ *  bursts makes jitter too, but the fills have its stalls taken off. Without audio the share decides
+ *  alone, and must be higher. The simulator's `reorder_second_is_bad` (congestion/tests.rs) is a copy. */
 const REORDER_LATE_PCT = 6;
-const REORDER_LATE_MIN = 40;
+const REORDER_LATE_PCT_NO_AUDIO = 15;
+const REORDER_LATE_MIN = 2;
 /** A round trip this far over the connection's lowest is a standing queue (#1446 lab: up to 59 ms on
  *  links that only reorder, over 1 s behind a full queue). */
 const REORDER_QUEUE_MS = 100;
@@ -234,8 +237,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let shownAt: number | null = null;
   /** Fragments first NACKed since the last `second`. */
   let nacked = 0;
-  /** The last REORDER_WINDOW_S seconds: what the reorder rule saw in each, and whether it counts. */
-  let reorderSeconds: (PathLateness & { lost: number; counts: boolean })[] = [];
+  /** The last REORDER_WINDOW_S seconds: what the reorder rule saw in each bad one, null for the rest. */
+  let reorderSeconds: (string | null)[] = [];
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
 
@@ -568,27 +571,26 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
 
   /** #1330: Chrome discards the datagrams a reordering path delivers late, so there fragments are lost
    *  for good and the picture shrinks. The view leaves WebTransport, without the reconnect (the same
-   *  path loses the same way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a fragment
-   *  was NACKed for the first time, and of those ten seconds' fills (`FeedbackRecorder.pathLateness`)
-   *  REORDER_LATE_PCT %, and REORDER_LATE_MIN of them, came REORDER_LATE_MS late (#1446): plain loss
-   *  fills no gap that late, and a path that reorders mildly few. Pooled, because with input on Chrome
-   *  discards most of the latest and one second's percentile flips. A second behind a queue (a round
-   *  trip over REORDER_QUEUE_MS above this connection's lowest) makes its own loss and lateness: it
-   *  adds neither. Not before this connection has shown a picture for MEDIA_SILENCE_MS, nor in a hidden
-   *  tab. Both counts cover the same second, between two calls. PyroWave never NACKs: it never counts. */
-  function judgeReordering(path: PathLateness): void {
+   *  path loses the same way), when REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds were bad: a
+   *  fragment was NACKed for the first time, the audio came REORDER_JITTER_MS unevenly, and
+   *  REORDER_LATE_PCT % of the fills (`FeedbackRecorder.pathLateness`) came REORDER_LATE_MS late
+   *  (#1446). Plain loss moves no audio, and a path that reorders mildly moves it less. A second
+   *  behind a queue (a round trip over REORDER_QUEUE_MS above this connection's lowest) makes its own
+   *  loss and lateness: it is not bad. Not before this connection has shown a picture for
+   *  MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same second, between two calls.
+   *  PyroWave never NACKs: it never counts. */
+  function judgeReordering({ fills, late, jitterMs }: PathLateness): void {
     const lost = nacked;
     nacked = 0;
     const queued = pong !== null && pong.rttMs - lowestRttMs > REORDER_QUEUE_MS;
     const shown = shownAt !== null && performance.now() - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible";
-    const second = { ...(queued ? { fills: 0, late: 0 } : path), lost, counts: shown && lost > 0 && !queued };
-    reorderSeconds = [...reorderSeconds, second].slice(-REORDER_WINDOW_S);
-    const damaged = reorderSeconds.filter((s) => s.counts);
-    const fills = reorderSeconds.reduce((n, s) => n + s.fills, 0);
-    const late = reorderSeconds.reduce((n, s) => n + s.late, 0);
-    if (damaged.length < REORDER_DAMAGE_S || late < REORDER_LATE_MIN || late * 100 < REORDER_LATE_PCT * fills) return;
+    const share = jitterMs === null ? REORDER_LATE_PCT_NO_AUDIO : REORDER_LATE_PCT;
+    const reorders = (jitterMs ?? Infinity) >= REORDER_JITTER_MS && late >= REORDER_LATE_MIN && late * 100 >= share * fills;
+    const bad = shown && !queued && lost > 0 && reorders;
+    reorderSeconds = [...reorderSeconds, bad ? `${late}/${fills}/${lost}/${jitterMs?.toFixed(1) ?? "?"}` : null].slice(-REORDER_WINDOW_S);
+    const damaged = reorderSeconds.filter((s) => s !== null);
     // The per-second numbers go into the cause, which fail() logs once and cuts at 200 characters.
-    fail("stream_lost", false, undefined, `reorder: late/fills/lost ${damaged.map((s) => `${s.late}/${s.fills}/${s.lost}`).join(", ")}`);
+    if (damaged.length >= REORDER_DAMAGE_S) fail("stream_lost", false, undefined, `reorder: late/fills/lost/jitter ${damaged.join(", ")}`);
   }
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before

@@ -145,9 +145,11 @@ struct Sim {
     audio_us: u64,
     /// Bytes the link carries for each datagram over its own: QUIC, UDP and IP.
     wire_overhead: usize,
-    /// Production's audio instead (amendment 67): every 10 ms a `0x06` copy and its `0x02` packet,
-    /// `AUDIO_BYTES` each, back to back.
+    /// Production's audio instead (amendment 67): a `0x06` copy and its `0x02` packet, `AUDIO_BYTES`
+    /// each, back to back, 100 pairs a second in the sound server's rhythm (`audio_pair_at`).
     audio_pairs: bool,
+    /// Pairs handed over so far.
+    audio_pair: u32,
     audio_sent: u32,
     /// The path's base one-way delay, both ways, µs: the client's packets reach the agent this long
     /// after they leave.
@@ -255,6 +257,8 @@ struct InAir {
     carries: Option<u64>,
     /// The video `pkt_seq` and the `pkt_seq` it resends; `None` for audio.
     what: Option<(u32, Option<u32>)>,
+    /// The audio packet it carries (`0x02`; not its copy).
+    audio: Option<u32>,
 }
 
 /// Chrome's QUIC line (#1446, PR #1443): quiche drops a packet numbered at or under the largest
@@ -301,6 +305,10 @@ struct Horizon {
     /// (when it ended, how long, µs).
     read_at: Option<u64>,
     stalls: Vec<(u64, u64)>,
+    /// When each `0x02` audio packet reached the page; and each one's (arrival, how much later than
+    /// `AUDIO_LAG` packets before it than it was sent, µs).
+    audio: std::collections::HashMap<u32, u64>,
+    audio_shifts: Vec<(u64, i64)>,
     /// Packets the client discarded that QUIC has not yet read as unacknowledged.
     refused: std::collections::HashSet<u64>,
 }
@@ -761,6 +769,7 @@ impl Sim {
             audio_us: 20_000,
             wire_overhead: 0,
             audio_pairs: false,
+            audio_pair: 0,
             audio_sent: 0,
             one_way_us: 10_000,
             tbf_burst: None,
@@ -1117,6 +1126,15 @@ impl Sim {
                 self.discarded += 1;
                 continue;
             }
+            if let Some(k) = e.audio {
+                h.audio.insert(k, e.arrival);
+                let was = k.checked_sub(AUDIO_LAG).and_then(|b| h.audio.get(&b));
+                if let Some(was) = was {
+                    let sent = i64::from(AUDIO_LAG) * 10_000;
+                    h.audio_shifts
+                        .push((e.arrival, e.arrival as i64 - *was as i64 - sent));
+                }
+            }
             let quiet = e.arrival - h.read_at.replace(e.arrival).unwrap_or(e.arrival);
             if quiet > STALL_US {
                 h.stalls.push((e.arrival, quiet));
@@ -1299,6 +1317,7 @@ impl Sim {
                     arrival,
                     carries,
                     what: None,
+                    audio: None,
                 });
             }
         }
@@ -1436,26 +1455,34 @@ impl Sim {
 
     /// Audio, the resends, the client's decoder and the keyframe requests due now.
     fn client_due(&mut self) {
-        if self.audio && self.t >= self.next_audio {
-            let (bytes, n, every) = match self.audio_pairs {
-                true => (AUDIO_BYTES, 2, 10_000),
-                false => (self.audio_bytes, 1, self.audio_us),
+        while self.audio && self.t >= self.next_audio {
+            let (bytes, n) = match self.audio_pairs {
+                true => (AUDIO_BYTES, 2),
+                false => (self.audio_bytes, 1),
             };
-            for _ in 0..n {
+            for k in 0..n {
+                // The `0x02` packet's number, which the client's jitter needs.
+                let packet = if k == 1 { self.audio_pair } else { u32::MAX };
                 self.audio_due.push(self.t as f64 / 1e6);
                 match self.quic.as_mut().filter(|_| self.quic_in_full) {
                     Some(quic) => {
                         let mut d = vec![AUDIO; bytes];
                         d[1..9].copy_from_slice(&self.t.to_le_bytes());
+                        d[9..13].copy_from_slice(&packet.to_le_bytes());
                         quic.queued += d.len();
                         quic.queue.push_back(d.into());
                     }
                     None => {
-                        self.put_audio(self.t, bytes);
+                        self.put_audio(self.t, bytes, packet);
                     }
                 }
             }
-            self.next_audio = self.t + every;
+            self.next_audio = if self.audio_pairs {
+                self.audio_pair += 1;
+                audio_pair_at(self.audio_pair)
+            } else {
+                self.t + self.audio_us
+            };
         }
         let Some(mut c) = self.client.take() else {
             return;
@@ -1482,8 +1509,9 @@ impl Sim {
         self.client = Some(c);
     }
 
-    /// The audio datagram handed over at `from` onto the path now; its arrival.
-    fn put_audio(&mut self, from: u64, bytes: usize) -> Option<u64> {
+    /// The audio datagram handed over at `from` onto the path now; its arrival. `packet`: its number
+    /// if it is a pair's `0x02`, else `u32::MAX`.
+    fn put_audio(&mut self, from: u64, bytes: usize, packet: u32) -> Option<u64> {
         let base = from + self.one_way_us + (self.extra_us)(self.t);
         // Its own draw on a path that reorders: a key no video `pkt_seq` reaches, one per datagram.
         self.audio_sent += 1;
@@ -1493,6 +1521,9 @@ impl Sim {
         };
         let key = 0x8000_0000 | (n & 0x7FFF_FFFF);
         let at = self.path(bytes, false, key)?;
+        if let Some(entry) = self.in_air.back_mut().filter(|_| packet != u32::MAX) {
+            entry.audio = Some(packet);
+        }
         self.audio_late
             .push((from as f64 / 1e6, at.saturating_sub(base)));
         Some(at)
@@ -1563,7 +1594,11 @@ impl Sim {
             quic.queued -= d.len();
             quic.in_flight += d.len();
             let arrival = match d[0] {
-                AUDIO => self.put_audio(u64::from_le_bytes(d[1..9].try_into().unwrap()), d.len()),
+                AUDIO => self.put_audio(
+                    u64::from_le_bytes(d[1..9].try_into().unwrap()),
+                    d.len(),
+                    u32::from_le_bytes(d[9..13].try_into().unwrap()),
+                ),
                 _ => self.transmit(wire_seq(&d), d.len()),
             };
             let pn = self.horizon.as_ref().map(|h| h.sent - 1);
@@ -8717,44 +8752,67 @@ fn chrome_discards_match_the_lab() {
 }
 
 /// `webTransportRuntime.ts` and `feedback.ts`: how late a fill the reorder fallback counts, the
-/// silence it takes off a fill's lateness, and the round trip over the lowest that is a standing queue.
+/// silence it takes off a fill's lateness, the round trip over the lowest that is a standing queue,
+/// and how many packets apart the audio's arrivals are compared.
 const REORDER_LATE_US: u64 = 10_000;
 const STALL_US: u64 = 10_000;
 const REORDER_QUEUE_US: u64 = 100_000;
+const AUDIO_LAG: u32 = 32;
 
-/// The web client's reorder rule on its last ten seconds, each (fills, those `REORDER_LATE_US` late,
-/// whether it counts): 7 count, and of all the fills 40 and 6 % were late.
-fn reorder_falls_back(last: &VecDeque<(usize, usize, bool)>) -> bool {
-    let fills: usize = last.iter().map(|s| s.0).sum();
-    let late: usize = last.iter().map(|s| s.1).sum();
-    last.iter().filter(|s| s.2).count() >= 7 && late >= 40 && late * 100 >= 6 * fills
+/// When pair `k` of production's audio is handed over, µs: with the block that completes its 480
+/// samples, in the sound server's blocks of 512 at 48 kHz (`deploy/audio/`): 16 packets in 15 blocks.
+fn audio_pair_at(k: u32) -> u64 {
+    (u64::from(k + 1) * 480).div_ceil(512) * 32_000 / 3
+}
+
+/// The jitter of one second's audio as the web client has it, ms: `None` under 50 pairs of packets.
+fn audio_jitter_ms(shifts: impl Iterator<Item = i64>) -> Option<f64> {
+    let sq: Vec<f64> = shifts.map(|d| (d as f64 / 1e3).powi(2)).collect();
+    (sq.len() >= 50).then(|| (sq.iter().sum::<f64>() / sq.len() as f64 / 2.0).sqrt())
+}
+
+/// The web client's reorder rule on one second in which a fragment was NACKed and no queue stood:
+/// 4.5 ms of audio jitter, and of the fills 2 and 6 % at least `REORDER_LATE_US` late; 15 % where the
+/// jitter is not known.
+fn reorder_second_is_bad(fills: usize, late: usize, jitter_ms: Option<f64>) -> bool {
+    let share = if jitter_ms.is_some() { 6 } else { 15 };
+    jitter_ms.is_none_or(|j| j >= 4.5) && late >= 2 && late * 100 >= share * fills
 }
 
 /// The rule's edges, as `webTransportRuntime.ts judgeReordering` has them.
 #[test]
 fn the_sims_reorder_rule_is_the_web_clients() {
-    let last = |fills: usize, late: usize, counted: usize| {
-        (0..10)
-            .map(|k| (fills, late, k < counted))
-            .collect::<VecDeque<_>>()
-    };
-    for (fills, late, counted, want) in [
-        (100, 6, 7, true),
-        (100, 6, 6, false),
-        (100, 5, 10, false),
-        (4, 4, 10, true),
-        (3, 3, 10, false),
+    for (fills, late, jitter, want) in [
+        (100, 6, Some(4.5), true),
+        (100, 5, Some(20.0), false),
+        (100, 100, Some(4.4), false),
+        (2, 2, Some(4.5), true),
+        (1, 1, Some(20.0), false),
+        (100, 15, None, true),
+        (100, 14, None, false),
     ] {
-        let got = reorder_falls_back(&last(fills, late, counted));
-        assert_eq!(got, want, "{late} of {fills} late, {counted} s counted");
+        let got = reorder_second_is_bad(fills, late, jitter);
+        assert_eq!(got, want, "{late} of {fills} late, jitter {jitter:?}");
     }
 }
 
-/// The second the client's reorder fallback fires, from `from` on: the browser's rule
-/// (`reorder_falls_back`) on the fills that reached the page (`Horizon::fills`, each less the longest
-/// silence it waited through) and its first NACKs, judged once a second. A second counts when a
-/// fragment was NACKed; one whose last audio datagram queued over `REORDER_QUEUE_US` more than the
-/// lowest (the web reads its pongs) adds nothing.
+/// The audio's rhythm repeats within `AUDIO_LAG` packets, so the agent's own timing is no jitter.
+#[test]
+fn audio_pairs_leave_in_a_rhythm_the_lag_cancels() {
+    let gaps: Vec<u64> = (0..64)
+        .map(|k| audio_pair_at(k + 1) - audio_pair_at(k))
+        .collect();
+    assert!(gaps.contains(&0) && gaps.contains(&10_667), "{gaps:?}");
+    let shifts =
+        (0..64).map(|k| (audio_pair_at(k + AUDIO_LAG) - audio_pair_at(k)) as i64 - 320_000);
+    assert!(audio_jitter_ms(shifts).unwrap() < 0.001);
+}
+
+/// The second the client's reorder fallback fires, from `from` on: 8 bad seconds of the last 10 by
+/// the browser's rule (`reorder_second_is_bad`) on what reached the page (`Horizon`): the fills, each
+/// less the longest silence it waited through, and the audio's jitter. A second without a first NACK
+/// is not bad, nor one whose last audio datagram queued over `REORDER_QUEUE_US` more than the lowest
+/// (the web reads its pongs).
 fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
     let h = s.horizon.as_ref()?;
     let path_late = |&(at, late): &(u64, u64)| {
@@ -8778,20 +8836,19 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
             .filter(|f| f.0 > lo && f.0 <= hi)
             .map(path_late)
             .collect();
+        let over = late.iter().filter(|&&l| l >= REORDER_LATE_US).count();
+        let shifts = h.audio_shifts.iter().filter(|d| d.0 > lo && d.0 <= hi);
+        let jitter = audio_jitter_ms(shifts.map(|d| d.1));
         let nacked = s
             .client_nacks
             .iter()
             .any(|&t| t > (k - 1) as f64 && t <= k as f64);
-        last.push_back(if delay - lowest > REORDER_QUEUE_US {
-            (0, 0, false)
-        } else {
-            let over = late.iter().filter(|&&l| l >= REORDER_LATE_US).count();
-            (late.len(), over, nacked)
-        });
+        let queued = delay - lowest > REORDER_QUEUE_US;
+        last.push_back(nacked && !queued && reorder_second_is_bad(late.len(), over, jitter));
         if last.len() > 10 {
             last.pop_front();
         }
-        if reorder_falls_back(&last) {
+        if last.iter().filter(|&&bad| bad).count() >= 8 {
             return Some(k as f64);
         }
     }
@@ -8835,10 +8892,10 @@ fn reorder_lab_row(
 /// never reach 360p. The old bound (at most 1 seed under 1080p, no freeze) fails here for 0.6.4 too
 /// (idle 10 and 6 freezes; with input 15 seeds under 1080p, Chrome's discards cost frames), so the
 /// defaults are held to 0.6.4's freezes and seconds under 1080p instead (measured equal). 10 and 20 ms:
-/// every sender sits at 360p and falls back on every seed within 15 s (measured 7 s; the old rule,
+/// every sender sits at 360p and falls back on every seed within 15 s (measured 8 to 9 s; the 0.6.8 rule,
 /// on keyframe requests and one second's percentile, missed v2 (#1757) on 2 to 6 seeds of 16 at
 /// 10 ms). v2 is held to what it measured otherwise: at 5 ms with input 360p for at most 75 s on a
-/// seed and 80 freezes (60, 64); idle at 10 ms at most 160 freezes (135).
+/// seed and 80 freezes (0, 49); idle at 10 ms at most 160 freezes (127).
 #[test]
 fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
     let mut bad = Vec::new();

@@ -276,7 +276,7 @@ describe("FeedbackRecorder", () => {
         r.record(dgram(seq), t + 25);
       }
       expect(r.lateness(450)).toEqual({ samples: 10, p99Ms: 25 });
-      expect(r.pathLateness(450)).toEqual({ fills: 10, late: 0 });
+      expect(r.pathLateness(450)).toEqual({ fills: 10, late: 0, jitterMs: null });
     });
 
     it("pathLateness keeps silences of up to 10 ms, audio's own spacing", () => {
@@ -288,7 +288,47 @@ describe("FeedbackRecorder", () => {
         r.record(dgram(seq + 2), t + 10);
         r.record(dgram(seq), t + 20);
       }
-      expect(r.pathLateness(450)).toEqual({ fills: 10, late: 10 });
+      expect(r.pathLateness(450)).toEqual({ fills: 10, late: 10, jitterMs: null });
+    });
+
+    /** `jitterMs` once two seconds of audio have come through a path that delays each packet 0 to
+     *  2 x `spreadMs`, sent as the agent sends it: each packet with the sound server's block of
+     *  `block` samples that completes its 480. */
+    function jitter(spreadMs: number, { block = 512, tickMs = 0, keep = (_n: number): boolean => true, from = 0 } = {}) {
+      const r = new FeedbackRecorder(0);
+      const arrivals: [number, number][] = [];
+      for (let n = 0; n < 200; n++) {
+        const at = (Math.ceil(((n + 1) * 480) / block) * block) / 48 + spreadMs * 2 * ((n * 0.618034) % 1);
+        if (keep(n)) arrivals.push([tickMs ? Math.ceil(at / tickMs) * tickMs : at, n]);
+      }
+      for (const [at, n] of arrivals.sort((a, b) => a[0] - b[0])) {
+        const d = dgram(n, 0x02, 7);
+        new DataView(d.buffer).setUint16(5, (from + n) & 0xffff, true);
+        r.record(d, at);
+      }
+      return r.pathLateness(2_010).jitterMs;
+    }
+
+    it("jitterMs is the path's, not the rhythm the agent sends audio in", () => {
+      for (const block of [512, 1024]) expect(jitter(0, { block })).toBeCloseTo(0, 6);
+    });
+
+    it("jitterMs lies under 4.5 ms at a 5 ms spread and over it at 10 and 20 ms, also when the page reads every 8 ms", () => {
+      for (const tickMs of [0, 2, 4, 8]) {
+        expect(jitter(5, { tickMs })).toBeLessThan(4.5);
+        expect(jitter(10, { tickMs })).toBeGreaterThan(4.5);
+        expect(jitter(20, { tickMs })).toBeGreaterThan(4.5);
+      }
+    });
+
+    it("jitterMs compares across a packet_seq wrap", () => {
+      expect(jitter(10, { from: 0xffff - 150 })).toBe(jitter(10));
+    });
+
+    it("jitterMs is null with too little audio in the last second, or with none", () => {
+      expect(jitter(10, { keep: (n) => n % 2 === 0 })).not.toBeNull();
+      expect(jitter(10, { keep: (n) => n % 3 === 0 })).toBeNull();
+      expect(jitter(10, { keep: () => false })).toBeNull();
     });
   });
 });
