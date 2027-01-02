@@ -3373,26 +3373,22 @@ pub(crate) mod tests {
         };
         let manager = cleanup_mgr(dir.path(), Arc::new(scanner), None);
         let (tx, mut rx) = mpsc::channel(8);
-        let _guard = manager.attach_upstream(tx);
+        let guard = manager.attach_upstream(tx);
         let _initial = rx.try_recv().unwrap();
         assert!(manager
             .handle_inventory_reconcile("first".into(), vec![identity.clone()])
             .is_none());
-        first_entered_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
+        first_entered_rx.recv().unwrap();
         assert!(manager
             .handle_inventory_reconcile("second".into(), vec![identity])
             .is_none());
+        // Both queued batches own clones of `tx`, so dropping the upstream guard makes channel
+        // close an exact completion barrier when the reconcile worker exits.
+        drop(guard);
         release_first_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
         let mut messages = Vec::new();
-        while messages.len() < 4 && Instant::now() < deadline {
-            if let Ok(msg) = rx.try_recv() {
-                messages.push(serde_json::to_value(msg).unwrap());
-            } else {
-                std::thread::sleep(Duration::from_millis(2));
-            }
+        while let Some(msg) = rx.blocking_recv() {
+            messages.push(serde_json::to_value(msg).unwrap());
         }
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0]["id"], "first");
@@ -3443,31 +3439,39 @@ pub(crate) mod tests {
             image_ref: "ghcr.io/x/steam:sha-1234567".into(),
         };
         manager.handle_inventory_reconcile("first".into(), vec![identity.clone()]);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !manager.version_snapshot().0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        let first_ack = serde_json::to_value(old_rx.blocking_recv().unwrap()).unwrap();
+        assert_eq!(first_ack["type"], "ack");
+        assert_eq!(first_ack["id"], "first");
+        let first_state = serde_json::to_value(old_rx.blocking_recv().unwrap()).unwrap();
+        assert_eq!(first_state["type"], "image_versions_state");
+        assert_eq!(first_state["image_versions_complete"], true);
         assert!(manager.version_snapshot().0);
         let refresh_manager = manager.clone();
         let refresh = std::thread::spawn(move || refresh_manager.refresh_version_inventory());
-        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        entered_rx.recv().unwrap();
         manager.begin_connection();
         let (new_tx, mut new_rx) = mpsc::channel(8);
         let new_guard = manager.attach_upstream(new_tx);
+        let first = serde_json::to_value(new_rx.blocking_recv().unwrap()).unwrap();
+        assert_eq!(first["image_versions_complete"], false);
         assert!(!manager.version_snapshot().0);
         manager.handle_inventory_reconcile("new-epoch".into(), vec![identity]);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !manager.version_snapshot().0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        let new_ack = serde_json::to_value(new_rx.blocking_recv().unwrap()).unwrap();
+        assert_eq!(new_ack["type"], "ack");
+        assert_eq!(new_ack["id"], "new-epoch");
+        let new_state = serde_json::to_value(new_rx.blocking_recv().unwrap()).unwrap();
+        assert_eq!(new_state["type"], "image_versions_state");
+        assert_eq!(new_state["image_versions_complete"], true);
         assert!(manager.version_snapshot().0);
         release_tx.send(()).unwrap();
         refresh.join().unwrap();
         let (complete, versions) = manager.version_snapshot();
         assert!(complete);
         assert_eq!(versions[0].state, "present");
-        let first = serde_json::to_value(new_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(first["image_versions_complete"], false);
+        assert!(
+            new_rx.try_recv().is_err(),
+            "stale refresh emitted a snapshot on the new connection"
+        );
         drop(new_guard);
         drop(old_guard);
     }

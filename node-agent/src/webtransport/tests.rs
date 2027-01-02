@@ -6778,45 +6778,93 @@ async fn on_the_coarse_timer_a_4k120_pacer_keeps_up_with_the_encoder() {
     let mut pacing = Pacing::default();
     let mut frames = tokio::time::interval(Duration::from_secs(1) / 120);
     let (mut late, mut most, mut spreads) = (0, 0, Vec::new());
+    let mut prev_push: Option<Instant> = None;
+    let mut prev_started = false;
+    let mut frame_spreads = Vec::new();
+    let mut max_ratio = 0.0_f64;
     let size = |d: &[Bytes]| d.iter().map(Bytes::len).sum::<usize>();
     for k in 0..120u16 {
         loop {
             tokio::select! {
                 _ = frames.tick() => break,
                 () = timer.sleep_until(pacing.deadline().unwrap_or_else(Instant::now)), if pacing.deadline().is_some() => {
-                    most = most.max(size(&pacing.pop(Instant::now()).unwrap_or_default()));
+                    let popped = pacing.pop(Instant::now()).unwrap_or_default();
+                    if !popped.is_empty() {
+                        prev_started = true;
+                        most = most.max(size(&popped));
+                    }
                 }
             }
-            spreads.extend(pacing.finished.take());
+            frame_spreads.extend(pacing.finished.take());
         }
+        let now = Instant::now();
         let mut rest = frame.iter().cloned();
         let slices = plan
             .iter()
             .map(|n| rest.by_ref().take(*n).collect())
             .collect();
-        let (rushed, dropped) = pacing.push(k, gap, slices, Instant::now());
+        let (rushed, dropped) = pacing.push(k, gap, slices, now);
         if !rushed.is_empty() || dropped > 0 {
             late += 1;
         }
-        let first = pacing.pop(Instant::now()).unwrap_or_default();
+        frame_spreads.extend(pacing.finished.take());
+        if let Some(pushed_at) = prev_push {
+            let actual_interval = now.saturating_duration_since(pushed_at);
+            if prev_started {
+                assert_eq!(
+                    frame_spreads.len(),
+                    1,
+                    "frame {} did not stop at frame {k} ({frame_spreads:?})",
+                    k - 1
+                );
+                let spread = frame_spreads[0];
+                assert!(
+                    spread <= actual_interval,
+                    "frame {} spread {spread:?} passed next frame at {actual_interval:?}",
+                    k - 1
+                );
+                if !actual_interval.is_zero() {
+                    let ratio = spread.as_secs_f64() / actual_interval.as_secs_f64();
+                    max_ratio = max_ratio.max(ratio);
+                }
+                spreads.push(spread);
+            } else {
+                assert!(
+                    frame_spreads.is_empty(),
+                    "frame {} recorded spread without sending a slice ({frame_spreads:?})",
+                    k - 1
+                );
+            }
+        }
+        frame_spreads.clear();
+        let first = pacing.pop(now).unwrap_or_default();
+        prev_push = Some(now);
+        prev_started = !first.is_empty();
         most = most.max(size(&rushed) + size(&first));
-        spreads.extend(pacing.finished.take());
+        frame_spreads.extend(pacing.finished.take());
     }
     let interval = Duration::from_secs(1) / 120;
+    assert!(!spreads.is_empty(), "no frame recorded a spread");
     spreads.sort_unstable();
+    let p50 = spreads[(spreads.len() - 1) * 50 / 100];
     let p95 = spreads[(spreads.len() - 1) * 95 / 100];
     let biggest = plan.iter().max().unwrap() * 1200;
     eprintln!(
         "coarse timer, 4K120: {} slices of up to {biggest} B, gap {gap:?}; {late} of 120 frames \
-         late; most handed over in one turn {most} B; spread p95 {:.3} of the interval",
+         late; most handed over in one turn {most} B; spread p50 {:.3}, p95 {:.3} of the \
+         interval; max spread/actual_interval {max_ratio:.3}",
         plan.len(),
+        p50.as_secs_f64() / interval.as_secs_f64(),
         p95.as_secs_f64() / interval.as_secs_f64()
     );
+    // Real-clock CI-contention ceiling: sits above parallel-suite contention (18/120 seen in CI)
+    // and far below an unfit coarse plan (5 slices or 2 ms gap), not a real-stream quality target.
     assert!(late < 30, "{late} of 120 frames late");
     // The fallback's price: a planned slice may pass the clean bound, and the spread half an
-    // interval, but never a whole slice more or the next frame.
+    // interval, but never a whole slice more or the next frame (checked per frame above against
+    // the actual time to the next tick, since tokio's 1 ms wheel varies around 8.33 ms).
     assert!(most <= biggest, "{most} B in one turn");
-    assert!(p95 < interval, "spread p95 {p95:?}");
+    assert!(p50 < interval, "spread p50 {p50:?} >= {interval:?}");
 }
 
 /// #1633: past ~167 fps not even two slices fit the coarse timer's ticks; the plan still never
