@@ -8,24 +8,18 @@ type Msg = Record<string, unknown>;
 
 let video: HTMLVideoElement;
 let sent: Msg[];
-let poll: (() => void) | null;
 let harness: ReturnType<typeof setupCapture>;
 let pads: (unknown | null)[];
 
 const pad = (index: number, value = 1) => ({ index, id: `pad${index}`, mapping: "standard", buttons: [{ value }], axes: [0] });
 const gps = () => sent.filter((m) => m.t === "gp");
-const tick = () => poll?.();
+/** One period of the poll timer. */
+const tick = () => vi.advanceTimersByTime(4);
 
 beforeEach(async () => {
   vi.useFakeTimers();
   delete (Element.prototype as unknown as Record<string, unknown>).requestPointerLock;
   Object.defineProperty(document, "pointerLockElement", { value: null, configurable: true });
-  poll = null;
-  vi.stubGlobal("requestAnimationFrame", (cb: () => void) => {
-    poll = cb;
-    return 1;
-  });
-  vi.stubGlobal("cancelAnimationFrame", () => {});
   pads = [];
   Object.defineProperty(navigator, "getGamepads", { value: () => pads, configurable: true });
   video = document.createElement("video");
@@ -39,7 +33,6 @@ afterEach(() => {
   harness.cleanup();
   document.body.innerHTML = "";
   vi.useRealTimers();
-  vi.unstubAllGlobals();
 });
 
 describe("controller numbers", () => {

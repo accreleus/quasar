@@ -4,8 +4,7 @@
 // - PointerEvent is not available in jsdom; it is stubbed globally in beforeEach.
 // - navigator.getGamepads: absent in jsdom; defined per-test via Object.defineProperty.
 // - RTCDataChannel: absent in jsdom; built as a plain mock object.
-// - requestAnimationFrame: stubbed to a no-op in beforeEach (prevents gamepad
-//   rAF loop from firing automatically; tests invoke it manually).
+// - setInterval: the tests that read a gamepad stub it and call the poll themselves.
 // - performance.now(): fake timers must include 'performance' so that
 //   vi.advanceTimersByTime also advances performance.now() — the rate-window
 //   denominator. Use vi.useFakeTimers({ toFake: ['performance'] }) in each
@@ -95,10 +94,6 @@ beforeEach(() => {
     }
     vi.stubGlobal("PointerEvent", FakePointerEvent);
   }
-
-  // Prevent the gamepad rAF loop from auto-firing; tests invoke rafCb manually.
-  vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
-  vi.stubGlobal("cancelAnimationFrame", vi.fn());
 });
 
 afterEach(() => {
@@ -542,14 +537,14 @@ describe("CaptureMetrics — pads identity list (sparse getGamepads array)", () 
 });
 
 describe("CaptureMetrics — gamepad send rate", () => {
-  it("counts a gamepad state-change send via manual rAF invocation", () => {
+  it("counts a gamepad state-change send via a manual poll", () => {
     vi.useFakeTimers({ toFake: ["performance"] });
 
-    // Capture the rAF callback so we can drive pollGamepads manually.
+    // Capture the timer callback so we can drive pollGamepads manually.
     // Use an object wrapper to avoid TS control-flow narrowing of `let` to `never`.
-    const rafHolder: { cb: ((t: number) => void) | null } = { cb: null };
-    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: (t: number) => void) => {
-      rafHolder.cb = cb;
+    const pollHolder: { cb: ((t: number) => void) | null } = { cb: null };
+    vi.stubGlobal("setInterval", vi.fn((cb: (t: number) => void) => {
+      pollHolder.cb = cb;
       return 1;
     }));
 
@@ -570,17 +565,17 @@ describe("CaptureMetrics — gamepad send rate", () => {
     // Advance 1 s so the window denominator is 1.
     vi.advanceTimersByTime(1000);
 
-    // First rAF tick: no prev state → sends once.
-    if (rafHolder.cb) rafHolder.cb(0);
-    // Second tick: state unchanged → no send.
-    if (rafHolder.cb) rafHolder.cb(16);
+    // First poll: no prev state → sends once.
+    if (pollHolder.cb) pollHolder.cb(0);
+    // Second poll: state unchanged → no send.
+    if (pollHolder.cb) pollHolder.cb(16);
 
     const m = getMetrics();
     // Exactly one send in 1 s → rate should be ≈ 1.0/s (within 0.1).
     expect(m.gamepadSendPerSec).toBeCloseTo(1.0, 1);
     expect(send).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: "gp", i: 0 }));
-    // The no-send second tick (state unchanged) must not inflate the count.
+    // The no-send second poll (state unchanged) must not inflate the count.
     expect(send).not.toHaveBeenCalledTimes(2);
 
     cleanup();
@@ -890,17 +885,17 @@ describe("input release — held-key flush on unlock", () => {
 });
 
 describe("gamepad — capture gating and reset on unlock", () => {
-  function withRaf() {
-    const rafHolder: { cb: ((t: number) => void) | null } = { cb: null };
-    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: (t: number) => void) => {
-      rafHolder.cb = cb;
+  function withPoll() {
+    const pollHolder: { cb: ((t: number) => void) | null } = { cb: null };
+    vi.stubGlobal("setInterval", vi.fn((cb: (t: number) => void) => {
+      pollHolder.cb = cb;
       return 1;
     }));
-    return rafHolder;
+    return pollHolder;
   }
 
   it("does NOT forward gamepad state while pointer is unlocked", () => {
-    const rafHolder = withRaf();
+    const pollHolder = withPoll();
     Object.defineProperty(navigator, "getGamepads", {
       value: () => [{ index: 0, buttons: [{ value: 1 }], axes: [0.5] }],
       configurable: true,
@@ -912,7 +907,7 @@ describe("gamepad — capture gating and reset on unlock", () => {
     });
 
     // Not locked → poll must not forward the pad.
-    if (rafHolder.cb) rafHolder.cb(0);
+    if (pollHolder.cb) pollHolder.cb(0);
     expect(send).not.toHaveBeenCalledWith(
       expect.objectContaining({ t: "gp" }),
     );
@@ -921,7 +916,7 @@ describe("gamepad — capture gating and reset on unlock", () => {
   });
 
   it("forwards gamepad state once captured, sends a neutral state on release, and resets so re-capture resends full state", () => {
-    const rafHolder = withRaf();
+    const pollHolder = withPoll();
     Object.defineProperty(navigator, "getGamepads", {
       value: () => [{ index: 0, buttons: [{ value: 1 }], axes: [0.5] }],
       configurable: true,
@@ -935,7 +930,7 @@ describe("gamepad — capture gating and reset on unlock", () => {
 
     lockPointer(video);
     // First poll while captured → full state forwarded.
-    if (rafHolder.cb) rafHolder.cb(0);
+    if (pollHolder.cb) pollHolder.cb(0);
     expect(send).toHaveBeenCalledWith({ t: "gp", i: 0, buttons: [1], axes: [0.5] });
 
     send.mockClear();
@@ -946,7 +941,7 @@ describe("gamepad — capture gating and reset on unlock", () => {
     // Re-capture: gpPrev was cleared, so the next poll resends the full state.
     send.mockClear();
     lockPointer(video);
-    if (rafHolder.cb) rafHolder.cb(1);
+    if (pollHolder.cb) pollHolder.cb(1);
     expect(send).toHaveBeenCalledWith({ t: "gp", i: 0, buttons: [1], axes: [0.5] });
 
     cleanup();
@@ -957,7 +952,7 @@ describe("gamepad — capture gating and reset on unlock", () => {
   // HID order and the d-pad as a hat on an axis. It is still forwarded, but
   // never silently: the page is told once per pad.
   it("reports a non-standard pad once, still forwarding it", () => {
-    const rafHolder = withRaf();
+    const pollHolder = withPoll();
     const standard = {
       index: 0, id: "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)",
       mapping: "standard", buttons: [{ value: 1 }], axes: [0, 0, 0, 0],
@@ -980,11 +975,11 @@ describe("gamepad — capture gating and reset on unlock", () => {
     });
 
     // Not captured yet: nothing is forwarded, so nothing to warn about.
-    if (rafHolder.cb) rafHolder.cb(0);
+    if (pollHolder.cb) pollHolder.cb(0);
     expect(onNonStandardGamepad).not.toHaveBeenCalled();
 
     lockPointer(video);
-    if (rafHolder.cb) rafHolder.cb(1);
+    if (pollHolder.cb) pollHolder.cb(1);
     expect(onNonStandardGamepad).toHaveBeenCalledTimes(1);
     expect(onNonStandardGamepad).toHaveBeenCalledWith({
       index: 1, id: "8BitDo Pro 2 (Vendor: 2dc8 Product: 6006)", mapping: "",
@@ -994,10 +989,10 @@ describe("gamepad — capture gating and reset on unlock", () => {
 
     // More input, and a release/re-capture cycle: still one notice for this pad.
     hid.buttons[0] = { value: 1 };
-    if (rafHolder.cb) rafHolder.cb(2);
+    if (pollHolder.cb) pollHolder.cb(2);
     unlockPointer();
     lockPointer(video);
-    if (rafHolder.cb) rafHolder.cb(3);
+    if (pollHolder.cb) pollHolder.cb(3);
     expect(onNonStandardGamepad).toHaveBeenCalledTimes(1);
 
     expect(getMetrics().pads.map((p) => p.mapping)).toEqual(["standard", ""]);
@@ -1109,9 +1104,9 @@ describe("pointerLockSupported — probes the ELEMENT method, not the document p
 });
 
 describe("engage() without Pointer Lock — the send gate opens anyway", () => {
-  function withRaf() {
+  function withPoll() {
     const holder: { cb: ((t: number) => void) | null } = { cb: null };
-    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: (t: number) => void) => {
+    vi.stubGlobal("setInterval", vi.fn((cb: (t: number) => void) => {
       holder.cb = cb;
       return 1;
     }));
@@ -1147,7 +1142,7 @@ describe("engage() without Pointer Lock — the send gate opens anyway", () => {
 
   it("FORWARDS a gamepad state change — the defect: the pad was polled, never sent", async () => {
     setPointerLockApi(null);
-    const rafHolder = withRaf();
+    const pollHolder = withPoll();
     Object.defineProperty(navigator, "getGamepads", {
       value: () => [{ index: 0, buttons: [{ value: 1 }], axes: [0.5] }],
       configurable: true,
@@ -1162,11 +1157,11 @@ describe("engage() without Pointer Lock — the send gate opens anyway", () => {
     });
 
     // Before capture: polled, not sent (unchanged behaviour).
-    if (rafHolder.cb) rafHolder.cb(0);
+    if (pollHolder.cb) pollHolder.cb(0);
     expect(send).not.toHaveBeenCalled();
 
     await engage();
-    if (rafHolder.cb) rafHolder.cb(1);
+    if (pollHolder.cb) pollHolder.cb(1);
     expect(send).toHaveBeenCalledWith({ t: "gp", i: 0, buttons: [1], axes: [0.5] });
 
     cleanup();
@@ -1315,7 +1310,7 @@ describe("engage() without Pointer Lock — the send gate opens anyway", () => {
 
   it("Escape releases capture and flushes held keys + gamepads — the no-lock way out", async () => {
     setPointerLockApi(null);
-    const rafHolder = withRaf();
+    const pollHolder = withPoll();
     Object.defineProperty(navigator, "getGamepads", {
       value: () => [{ index: 0, buttons: [{ value: 1 }], axes: [0.5] }],
       configurable: true,
@@ -1332,7 +1327,7 @@ describe("engage() without Pointer Lock — the send gate opens anyway", () => {
 
     await engage();
     dispatchKeyDown("ShiftLeft");
-    if (rafHolder.cb) rafHolder.cb(0);
+    if (pollHolder.cb) pollHolder.cb(0);
     send.mockClear();
 
     dispatchKeyDown("Escape");
@@ -1348,7 +1343,7 @@ describe("engage() without Pointer Lock — the send gate opens anyway", () => {
     // Released: nothing forwards any more.
     send.mockClear();
     dispatchKeyDown("KeyW");
-    if (rafHolder.cb) rafHolder.cb(1);
+    if (pollHolder.cb) pollHolder.cb(1);
     expect(send).not.toHaveBeenCalled();
 
     cleanup();
@@ -1559,7 +1554,7 @@ describe("gamepad — Nintendo layout (control-api.md §Region and Input setting
 
   function open(pad: object, mouse?: typeof NIN) {
     let poll: ((t: number) => void) | null = null;
-    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: (t: number) => void) => ((poll = cb), 1)));
+    vi.stubGlobal("setInterval", vi.fn((cb: (t: number) => void) => ((poll = cb), 1)));
     Object.defineProperty(navigator, "getGamepads", { value: () => [pad], configurable: true });
     const video = makeVideo();
     const send = vi.fn();
@@ -1624,7 +1619,7 @@ describe("gamepad — Nintendo layout (control-api.md §Region and Input setting
     const down = (b: number[]) => b.flatMap((v, i) => (v ? [i] : []));
     const openWith = (pad: object, mouse?: typeof NIN, onNonStandardGamepad = vi.fn()) => {
       let poll: ((t: number) => void) | null = null;
-      vi.stubGlobal("requestAnimationFrame", vi.fn((cb: (t: number) => void) => ((poll = cb), 1)));
+      vi.stubGlobal("setInterval", vi.fn((cb: (t: number) => void) => ((poll = cb), 1)));
       Object.defineProperty(navigator, "getGamepads", { value: () => [pad], configurable: true });
       const video = makeVideo();
       const send = vi.fn();
