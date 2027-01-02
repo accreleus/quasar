@@ -3911,8 +3911,9 @@ impl Governor {
 
     /// The estimator's loss may be the last keyframe's own, for the room it was given: that is not
     /// all acknowledged, or lost a packet under `ROOM_MAX` ago. At most `ROOM_MAX` from either, so a
-    /// loss that lasts does raise FEC. The refusal answers such a loss; FEC for it took 17 % off the setpoint for 12 s
-    /// (sim, 20 Mbit/s and 87 kB). Nor is a reading then the link's ([`Estimator::measured`]).
+    /// loss that lasts does raise FEC. The refusal answers such a loss; FEC for it took 17 % off the
+    /// setpoint for 12 s (sim, 20 Mbit/s and 87 kB). Nor is a reading then the link's
+    /// ([`Estimator::measured`]).
     pub(crate) fn keyframe_risked(&self, now: Instant) -> bool {
         self.4.risked(now)
     }

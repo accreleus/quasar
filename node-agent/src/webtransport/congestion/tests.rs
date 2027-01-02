@@ -10104,21 +10104,22 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
     }
 }
 
-/// #1792: where the link has no room, the keyframe's costs nothing. Per row, with it against without:
-/// over the seeds no more freezes or forced keyframes, and at the median seed no later audio at its
-/// p99, no more queued on the link at most (beyond the row's own ms, below), the mean setpoint within
-/// 1 % and at most one keyframe's share of datagrams (30) more dropped in the minute. The first eight
-/// also on capacity `v2`. Every row is at 40 or 50 ms, where the old pace spreads a keyframe
-/// (`Governor::spreads`): each has keyframes that want room.
+/// #1792: where the link has no room, the keyframe's costs queue and nothing else. Per row, with it
+/// against without: over the seeds no more freezes or forced keyframes, and at the median seed no
+/// later audio at its p99, no more queued on the link at most than the row's own ms (below), the mean
+/// setpoint within 1 % and at most one keyframe's share of datagrams (30) more dropped in the minute.
+/// The first ten also on capacity `v2`. Every row is at 40 or 50 ms, where the old pace spreads a
+/// keyframe (`Governor::spreads`): each has keyframes that want room.
 ///
 /// The first three have a buffer that loses more of the keyframe at the new pace than at the old one,
 /// which at 87 kB loses a few packets of each already. At 108 kB it is under the `LOSS_LOW` that ends
 /// room, so only QUIC's loss of a packet sent with room refuses the next.
 ///
-/// A row's own ms is for its deepest queue, which one keyframe sent near 60 Mbit/s and not near 35
-/// sets before any loss can refuse the next. Measured without and with room: 36 and 43 ms at 108 kB
-/// (10 allowed, and 43 ms is that buffer full), 2 and 4 ms with reordering (5 allowed). The audio's
-/// p99 has no allowance, so a queue that delays it still fails the row.
+/// A row's own ms is for its deepest queue: a link slower than the new pace, near 60 Mbit/s, queues
+/// what the agent held at the old one, near 35. Measured without and with room, legacy then `v2`:
+/// 83 and 89, 82 and 82 ms (no room given) at 12 Mbit/s; 36 and 47 ms on both at 20 Mbit/s; 2 and
+/// 4, 2 and 2 ms with reordering; 36 and 43 ms at 108 kB, which is that buffer full, so this limit
+/// cannot fail there and what the row dropped is its test.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_only_queue() {
     const WHAT: [&str; 6] = [
@@ -10139,7 +10140,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_only_queue
     let rows: [(&str, u64, Shape); 13] = [
         (
             "20 Mbit/s, 108 kB",
-            10,
+            7,
             Box::new(faster(20_000.0, 108_000.0)),
         ),
         ("20 Mbit/s, 87 kB", 0, Box::new(faster(20_000.0, 87_000.0))),
@@ -10151,8 +10152,8 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_only_queue
                 s.bucket_bytes = Some(100_000.0);
             }),
         ),
-        ("12 Mbit/s", 15, Box::new(faster(12_000.0, 1_250_000.0))),
-        ("20 Mbit/s", 15, Box::new(faster(20_000.0, 1_250_000.0))),
+        ("12 Mbit/s", 7, Box::new(faster(12_000.0, 1_250_000.0))),
+        ("20 Mbit/s", 12, Box::new(faster(20_000.0, 1_250_000.0))),
         ("5 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 5000.0))),
         ("2 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 2000.0))),
         (
@@ -10173,7 +10174,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_only_queue
         ),
         (
             "reordering 20 ms",
-            5,
+            3,
             Box::new(|s, k| {
                 s.with_line(0, false);
                 s.reorder_us = Box::new(move |seq| netem_us(seq, k, 20_000));
