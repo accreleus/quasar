@@ -602,6 +602,10 @@ fn write_encoder_bitrate_with(
             encoder.set_property_from_str(name, v);
         }
     };
+    // LAB ONLY (#1810): a probe walk owns the encoder's rate.
+    if crate::session::settings::probe_1810().is_some() {
+        return;
+    }
     let cpb = cpb_size_kbits(kbps, fps);
     match choice {
         EncoderChoice::Openh264 => set_u32("bitrate", kbps.saturating_mul(1000)), // bit/s

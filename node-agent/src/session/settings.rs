@@ -927,6 +927,15 @@ pub fn arm_1810(letter: char) -> bool {
     .contains(letter)
 }
 
+/// LAB ONLY (#1810, never merged): the walk named by `probe-<letter>`.
+pub fn probe_1810() -> Option<char> {
+    static WALK: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
+    *WALK.get_or_init(|| {
+        let raw = std::env::var("QUASAR_NVENC_SOFT_RETARGET").unwrap_or_default();
+        raw.strip_prefix("probe-").and_then(|w| w.chars().next())
+    })
+}
+
 /// The agent's `QUASAR_NVENC_SOFT_RETARGET`, read once for the life of the process.
 pub fn nvenc_soft_retarget() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

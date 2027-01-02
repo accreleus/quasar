@@ -575,6 +575,57 @@ fn log_sizes_1810(pad: &gst::Pad, buffer: &gst::BufferRef, sizes: &Mutex<Vec<Str
         sizes.join(",")
     );
     sizes.clear();
+    step_probe_1810(pad);
+}
+
+/// LAB ONLY (#1810, never merged): `QUASAR_NVENC_SOFT_RETARGET=probe-<a|b|c|d>` walks the encoder
+/// through fixed (bitrate kbit/s, buffer kbit) pairs, one 600-frame log block each, while the
+/// governor's own writes are left out. `a`/`b`: the grid, forwards and backwards. `c`/`d`:
+/// 3500 kbit/s with one and with two frames of buffer in turn, for the queue on a capped link.
+fn step_probe_1810(pad: &gst::Pad) {
+    const GRID: [(u32, u32); 33] = [
+        (3000, 50), (3000, 63), (3000, 75), (3000, 88), (3000, 100),
+        (2400, 50), (2000, 50), (1600, 50), (2400, 40), (2000, 33), (1600, 27),
+        (3500, 58), (3500, 73), (3500, 88), (3500, 117),
+        (2800, 58), (2300, 58), (1900, 58), (2800, 47), (2300, 38),
+        (4000, 67), (4000, 83), (4000, 100), (4000, 133),
+        (3200, 67), (2700, 67), (2200, 67), (3200, 53), (2700, 45),
+        (5000, 83), (5000, 125), (6000, 100), (6000, 150),
+    ];
+    static BLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(walk) = crate::session::settings::probe_1810() else {
+        return;
+    };
+    let n = BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let capped = |first: (u32, u32), second: (u32, u32)| {
+        (n >= 4).then(|| if ((n - 4) / 6) % 2 == 0 { first } else { second })
+    };
+    let next = match walk {
+        'a' => GRID.get(n).copied(),
+        'b' => GRID.iter().rev().nth(n).copied(),
+        'c' => capped((3500, 58), (3500, 117)),
+        'd' => capped((3500, 117), (3500, 58)),
+        _ => None,
+    };
+    let (Some((kbps, vbv)), Some(enc)) = (next, pad.parent_element()) else {
+        return;
+    };
+    if enc.find_property("vbv-buffer-size").is_none()
+        || (matches!(walk, 'c' | 'd') && (n - 4) % 6 != 0)
+    {
+        return;
+    }
+    let enc = enc.downgrade();
+    // Off the encoder's own streaming thread.
+    let _ = std::thread::Builder::new()
+        .name("q1810-probe".into())
+        .spawn(move || {
+            if let Some(enc) = enc.upgrade() {
+                enc.set_property_from_str("bitrate", &kbps.to_string());
+                enc.set_property_from_str("vbv-buffer-size", &vbv.to_string());
+                tracing::info!("test1810 probe step {n}: bitrate={kbps} vbv={vbv}");
+            }
+        });
 }
 
 /// G1 buffer-reuse gate verification (multi-session Vulkan spec 2c). The compositor hands
