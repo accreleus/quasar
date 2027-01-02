@@ -1794,8 +1794,8 @@ describe("createWebTransportRuntime fallback", () => {
      *  that many ms later (`true`: 25 ms, as a 20 ms spread; a function of the time: per pair, `false`
      *  in order); `lose` drops one delta in ten, which the
      *  client NACKs and gives up. Audio every 5 ms, unless `audio` is false: then the page reads nothing
-     *  between video datagrams. Runs `ms` or until the connection closes; returns how long it ran. */
-    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number; audio?: boolean }, from = { seq: 0, pkt: { n: 0 } }) {
+     *  between video datagrams. Frames are `size` bytes (10: one fragment). Runs `ms` or until the connection closes; returns how long it ran. */
+    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number; audio?: boolean; size?: number }, from = { seq: 0, pkt: { n: 0 } }) {
       const wait = async (total: number) => {
         let left = total;
         for (; o.audio !== false && left > 5; left -= 5) {
@@ -1815,7 +1815,7 @@ describe("createWebTransportRuntime fallback", () => {
         const lateMs = swap === true ? 25 : Number(swap);
         const pair = [from.seq, from.seq + 1].filter((q) => !(lose && q % 10 === 3));
         from.seq += 2;
-        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % (o.gop ?? 30) === 0, data: bytes(10, q) }, from.pkt));
+        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % (o.gop ?? 30) === 0, data: bytes(o.size ?? 10, q) }, from.pkt));
         if (swap === false || d.length < 2) {
           s.agent.last.datagrams(d.flat());
           await wait(33);
@@ -1868,6 +1868,27 @@ describe("createWebTransportRuntime fallback", () => {
         s.agent.last.control({ type: "pong", id: 2, tc: performance.now() - rttMs, ts: 0, tw: 0 });
         const ran = await streamFor(s, 15_000, { swap: true, lose: true });
         expect(ran < 15_000).toBe(falls);
+        s.rt.destroy();
+      }
+    });
+
+    it("forgets how late the fills were while a queue stood, once it has drained (#1446)", async () => {
+      const s = await up(20);
+      const from = { seq: 0, pkt: { n: 0 } };
+      s.agent.last.control({ type: "pong", id: 2, tc: performance.now() - 121, ts: 0, tw: 0 });
+      expect(await streamFor(s, 8_000, { swap: true, lose: true }, from)).toBeGreaterThanOrEqual(8_000);
+      s.agent.last.control({ type: "pong", id: 3, tc: performance.now() - 20, ts: 0, tw: 0 });
+      expect(await streamFor(s, 12_000, { swap: 2, lose: true }, from)).toBeGreaterThanOrEqual(12_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("never while under REORDER_LATE_PCT of many fills are late, however many that is (#1446)", async () => {
+      // 8 fragments a frame, one pair in 24 (about 4 %) or in 12 (8 %) 25 ms late, the others 2 ms.
+      for (const [every, falls] of [[24, false], [12, true]] as const) {
+        const s = await up();
+        const ran = await streamFor(s, 20_000, { swap: (ms) => ((ms / 33) % every === 0 ? 25 : 2), lose: true, size: 8_000 });
+        expect(ran < 20_000).toBe(falls);
         s.rt.destroy();
       }
     });
