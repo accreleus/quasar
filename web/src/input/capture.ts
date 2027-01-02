@@ -44,9 +44,9 @@ const INPUT_TRACE =
   new URLSearchParams(typeof location !== "undefined" ? location.search : "").get("itrace") === "1";
 
 /** Never poll on requestAnimationFrame: while anything asks for every refresh, Chrome draws a
- *  WebTransport frame that lands near one over the frame before it (#1930). 4 ms is how often
- *  Chrome reads the hardware. */
-const PAD_POLL_MS = 4;
+ *  WebTransport frame that lands near one over the frame before it (#1930). 8 ms is no
+ *  staler than one refresh at 60 or 120 Hz; less only adds messages while a stick moves. */
+const PAD_POLL_MS = 8;
 
 /** `index` is the W3C Gamepad.index (sparse slots). `id` is the raw vendor
  *  string, kept verbatim — the vendor/product ids are what dead-pad debugging

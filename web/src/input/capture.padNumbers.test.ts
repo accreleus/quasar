@@ -14,7 +14,7 @@ let pads: (unknown | null)[];
 const pad = (index: number, value = 1) => ({ index, id: `pad${index}`, mapping: "standard", buttons: [{ value }], axes: [0] });
 const gps = () => sent.filter((m) => m.t === "gp");
 /** One period of the poll timer. */
-const tick = () => vi.advanceTimersByTime(4);
+const tick = () => vi.advanceTimersByTime(8);
 
 beforeEach(async () => {
   vi.useFakeTimers();

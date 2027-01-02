@@ -28,7 +28,7 @@ let pads: unknown[];
 
 const gp = () => sent.filter((m) => m.t === "gp");
 /** One period of the poll timer. */
-const poll = () => vi.advanceTimersByTime(4);
+const poll = () => vi.advanceTimersByTime(8);
 const pressA = () => setButton(neutralPad(), BTN.A, true);
 
 beforeEach(async () => {

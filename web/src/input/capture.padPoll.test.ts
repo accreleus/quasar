@@ -9,7 +9,7 @@ const animationFrame = vi.fn(() => 1);
 const getGamepads = vi.fn(() => pads);
 let harness: ReturnType<typeof setupCapture>;
 
-const POLL_MS = 4;
+const POLL_MS = 8;
 const pad = (value = 1, axis = 0) => ({ index: 0, id: "pad", mapping: "standard", buttons: [{ value }], axes: [axis] });
 const gp = (button: number, axis = 0) => ({ t: "gp", i: 0, buttons: [button], axes: [axis] });
 const wait = (ms: number) => vi.advanceTimersByTime(ms);
@@ -74,6 +74,7 @@ describe("the gamepad poll", () => {
     connect();
     wait(1000);
     expect(sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
     await harness.engage();
     wait(POLL_MS);
     expect(sent).toEqual([gp(1)]);
@@ -141,9 +142,10 @@ describe("the gamepad poll", () => {
   it("leaves no timer and no listener behind", () => {
     pads = [pad()];
     wait(POLL_MS);
+    const removed = vi.spyOn(window, "removeEventListener");
     harness.cleanup();
     expect(vi.getTimerCount()).toBe(0);
-    connect();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(removed).toHaveBeenCalledWith("gamepadconnected", expect.any(Function));
+    removed.mockRestore();
   });
 });
