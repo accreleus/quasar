@@ -1952,7 +1952,7 @@ async fn only_a_client_that_sends_feedback_takes_quic_congestion_control_away() 
 
 /// #1792: the send loop gives a governed connection's keyframe room past QUIC's window, and quinn's
 /// acknowledgements give it back (`Window::on_ack`, which takes an `RttEstimator` no test can make).
-/// At 4 Mbit/s and 100 ms quinn's own pace spreads the 49 kB keyframe over 39 ms, past its 33 ms
+/// At 2.5 Mbit/s and 100 ms quinn's own pace spreads the 49 kB keyframe over 63 ms, past its 33 ms
 /// frame. Over 10 s, because one overuse reading on a loaded machine refuses room for about 2 s.
 #[tokio::test]
 async fn a_keyframe_on_a_clean_governed_path_is_given_room() {
@@ -1965,7 +1965,8 @@ async fn a_keyframe_on_a_clean_governed_path_is_given_room() {
         "snow",
         |_| {
             Some(Rate {
-                ceiling_kbps: 4000.0,
+                ceiling_kbps: 2500.0,
+                floor_kbps: Box::new(|| 2500.0),
                 ..rate(true)
             })
         },
@@ -2009,7 +2010,7 @@ async fn a_keyframe_on_a_clean_governed_path_is_given_room() {
     };
     assert!(field(" keyframes_given_room=") > 0, "none was: {line}");
     assert!(line.contains(" keyframes_refused_room="));
-    // 2 × rate × RTT, about 100 kB, and a tenth for the RTT moving with the last ACK. Room not given
+    // 2 × rate × RTT, about 63 kB, and a tenth for the RTT moving with the last ACK. Room not given
     // back is 49 kB more.
     let window = 2 * kbps * field(" rtt_ms=").max(100) / 8 * 11 / 10;
     let cwnd = field(" cwnd_bytes=");

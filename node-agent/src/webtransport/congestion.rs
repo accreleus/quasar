@@ -3728,6 +3728,8 @@ struct Room {
     /// Its bytes not given back, and when the last of them were.
     left: u64,
     spent: Option<Instant>,
+    /// They were all given back by acknowledgements: no older packet's loss cut them short.
+    whole: bool,
     /// When QUIC last lost a packet sent with room, and how long after it none is given.
     lost: Option<Instant>,
     refuse: Duration,
@@ -3765,10 +3767,10 @@ impl KeyRoom {
             return false;
         }
         // Read here, not when its last byte is acknowledged: quinn declares the losses after.
-        if room.spent.is_some() && room.clean() {
+        if room.whole && room.clean() {
             room.refuse = Duration::ZERO;
         }
-        (room.at, room.left, room.spent) = (Some(now), bytes, None);
+        (room.at, room.left, room.spent, room.whole) = (Some(now), bytes, None, false);
         true
     }
 
@@ -3778,7 +3780,8 @@ impl KeyRoom {
         let mut room = self.lock();
         if room.left > 0 && room.at.is_some_and(|at| sent >= at) {
             room.left = room.left.saturating_sub(bytes);
-            room.spent = (room.left == 0).then_some(now);
+            room.whole = room.left == 0;
+            room.spent = room.whole.then_some(now);
         }
     }
 
@@ -3982,6 +3985,11 @@ impl Window {
         (governed_window(bps, rtt) as u64).max(self.first)
     }
 
+    /// The window while governed at `bps`, a keyframe's room included.
+    fn roomy(&self, bps: f64) -> u64 {
+        self.sized(bps) + self.key.left()
+    }
+
     /// Follows the governor: a release starts a new Cubic from `seed`.
     fn sync(&mut self, now: Instant) {
         match self.governing() {
@@ -4058,7 +4066,7 @@ impl Controller for Window {
             return u64::MAX;
         }
         match self.governing() {
-            Some(bps) => self.sized(bps as f64) + self.key.left(),
+            Some(bps) => self.roomy(bps as f64),
             // Released since the last call that could rebuild Cubic.
             None if self.held != 0 => self.seed(),
             None => self.cubic.window(),

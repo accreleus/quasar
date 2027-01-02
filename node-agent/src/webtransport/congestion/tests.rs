@@ -212,6 +212,8 @@ struct Sim {
     /// Production's `Governor::keyframe` on each keyframe (`Sim::lab_vulkan`). Off, the window has
     /// no room past the governed one, as through 0.6.8.
     key_room: bool,
+    /// Keyframes that wanted room: given it, and refused (`webtransport-client-quic-stats`).
+    key_rooms: [u64; 2],
 }
 
 /// `Sim::reno`: the window (datagrams), and until when a drop no longer halves it (µs).
@@ -787,6 +789,7 @@ impl Sim {
             wire_ratio: 1.0,
             hw_key: None,
             key_room: false,
+            key_rooms: [0; 2],
         }
     }
 
@@ -1064,13 +1067,11 @@ impl Sim {
                 };
                 quic.video.push(held, BUFFER);
             }
-            if key
-                && self.key_room
-                && self.governor.spreads(unit, quic.window.0.srtt, SIM_FRAME)
-                && self.est.keyframe_room(queued_at)
-            {
+            if key && self.key_room && self.governor.spreads(unit, quic.window.0.srtt, SIM_FRAME) {
                 quic.window.0.key = self.governor.4.clone();
-                self.governor.keyframe(queued_at, unit);
+                let given =
+                    self.est.keyframe_room(queued_at) && self.governor.keyframe(queued_at, unit);
+                self.key_rooms[usize::from(!given)] += 1;
             }
             self.probe_frame = Some((fragments, 0));
             self.drain();
@@ -1566,9 +1567,9 @@ impl Sim {
             quic.in_flight -= quic.flight.pop_front().unwrap().2;
         }
         quic.window.0.held = (est_kbps * 1000.0) as u64;
-        // `Window::window` by hand. The real one reads the production governor's rate, and Cubic
-        // before the first RTT sample: calling it here would move every row of the simulator.
-        let window = (quic.window.0.sized(est_kbps * 1000.0) + quic.window.0.key.left()) as usize;
+        // Not `Window::window`: that reads the production governor's rate, and Cubic before the
+        // first RTT sample, which would move every row of the simulator.
+        let window = quic.window.0.roomy(est_kbps * 1000.0) as usize;
         // quinn's `Pacer`: 1.25 × the window a smoothed RTT, in bursts of 2 ms of that, from 10 to
         // 256 datagrams.
         if let Some((tokens, at)) = quic.pacer.as_mut() {
@@ -3172,7 +3173,7 @@ fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
 
 /// #1792: a buffer just under a keyframe at the faster pace drops some of every keyframe given room.
 /// Each such keyframe in a row doubles the refusal, up to `ROOM_REFUSED_MAX`, however many ACKs its
-/// losses take, and one that had room and lost nothing puts it back to `HOLD`.
+/// losses take, and one acknowledged whole with nothing lost puts it back to `HOLD`.
 #[test]
 fn each_keyframe_in_a_row_that_loses_its_room_doubles_the_refusal() {
     let start = Instant::now();
@@ -3199,7 +3200,11 @@ fn each_keyframe_in_a_row_that_loses_its_room_doubles_the_refusal() {
     assert!(governor.keyframe(at(t), 145_000));
     governor.4.acked(at(t + 57), at(t), 146_000);
     let t = lose(t + 1000, 1);
-    lose(t, 2);
+    let t = lose(t, 2);
+    // An older packet's loss cuts this one's room short: it has shown nothing.
+    assert!(governor.keyframe(at(t), 145_000));
+    governor.4.lost(at(t + 10), at(t - 1));
+    lose(t + 1000, 4);
 }
 
 /// #1792: at 57 ms quinn's own pace, 1.25 × 200 kB a round trip, carries 73.1 kB in a frame at
@@ -10016,9 +10021,8 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 /// p99, no more queued on the link at most (on links a little over the rate, which take the keyframe
 /// faster than they carry it, up to 15 ms more) and the mean setpoint within 1 %. The first seven also
 /// on capacity `v2`. The first two have a buffer the keyframe fits at the old pace and not at the new
-/// one: QUIC's loss of a packet sent with room is what refuses the next. The shallow, policed 5 Mbit/s
-/// and reordering rows run at a 20 ms round trip, where few keyframes or none want room
-/// (`Governor::spreads`): they hold that they get none that costs them.
+/// one: QUIC's loss of a packet sent with room is what refuses the next. Every row is at 40 or 50 ms,
+/// where the old pace spreads a keyframe (`Governor::spreads`): each has keyframes that want room.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
     const WHAT: [&str; 5] = [
@@ -10047,8 +10051,22 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
         ),
         ("5 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 5000.0))),
         ("2 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 2000.0))),
-        ("shallow 5 Mbit/s", 0, Box::new(|s, _| shallow(s))),
-        ("policed 5 Mbit/s", 0, Box::new(|s, _| policer(s))),
+        (
+            "shallow 5 Mbit/s",
+            0,
+            Box::new(|s, _| {
+                shallow(s);
+                s.extra_us = Box::new(|_| 30_000);
+            }),
+        ),
+        (
+            "policed 5 Mbit/s",
+            0,
+            Box::new(|s, _| {
+                policer(s);
+                s.extra_us = Box::new(|_| 30_000);
+            }),
+        ),
         (
             "reordering 20 ms",
             0,
@@ -10056,6 +10074,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                 s.with_line(0, false);
                 s.reorder_us = Box::new(move |seq| netem_us(seq, k, 20_000));
                 s.hold_us = 25_000;
+                s.extra_us = Box::new(|_| 30_000);
             }),
         ),
         (
@@ -10092,17 +10111,21 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                     let queue = s.waits.iter().filter(|w| w.0 >= 10.0).map(|w| w.1 / 1000);
                     let set = s.setpoints.iter().filter(|w| w.0 >= 10.0);
                     let set: Vec<u64> = set.map(|w| u64::from(w.1)).collect();
-                    [
+                    let figures = [
                         freezes_between(&s, 10.0, 70.0) as u64,
                         s.forced_keys.iter().filter(|&&t| t >= 10.0).count() as u64,
                         audio_late_at(&s, 10.0, 70.0, 0.99),
                         queue.max().unwrap(),
                         set.iter().sum::<u64>() / set.len() as u64,
-                    ]
+                    ];
+                    (figures, s.key_rooms)
                 })
             });
+            let [given, refused] = [0, 1].map(|i| runs.iter().map(|r| r[1].1[i]).sum::<u64>());
+            eprintln!("{name}, legacy {legacy}: given room {given}, refused {refused}");
+            assert!(given + refused > 0, "{name}: no keyframe wanted room");
             let of = |on: usize, i: usize| {
-                let seeds = runs.iter().map(|r| r[on][i]);
+                let seeds = runs.iter().map(|r| r[on].0[i]);
                 match i {
                     0 | 1 => seeds.sum::<u64>(),
                     _ => median(seeds.collect()),
