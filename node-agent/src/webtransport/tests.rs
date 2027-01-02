@@ -3445,7 +3445,7 @@ fn fec_never_takes_a_session_over_its_configured_maximum() {
 }
 
 /// #1301: from the ceiling onto a link of 5000 kbit/s a governor with FEC settles no later than
-/// one without (smooth: 15 s; old code took 22 s at level 5, one step more).
+/// one without (smooth's window loop: 2 s, the limited step and the follow-up of `abr::CONFIRM_AFTER`).
 #[test]
 fn a_step_down_with_fec_is_no_slower_than_without() {
     let protective = crate::session::abr::AbrConfig::new(2500, 8000, 60);
@@ -3479,8 +3479,8 @@ fn a_step_down_with_fec_is_no_slower_than_without() {
         governed(0, 5000.0, 20)
             .iter()
             .position(|&(sp, _)| sp == governed(0, 5000.0, 60)[59].0),
-        Some(14),
-        "smooth without FEC settles at 15 s"
+        Some(1),
+        "smooth without FEC settles at 2 s"
     );
 }
 

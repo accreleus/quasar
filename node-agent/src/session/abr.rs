@@ -403,6 +403,11 @@ fn parse_validated_ms(
 /// the silence decay's.
 const REPORT_GAP: Duration = Duration::from_millis(500);
 
+/// `Smooth` window loop: an estimate still under the deadband this long after a limited
+/// downshift confirms the congestion. Waiting for the ~5 s window's verdict instead held the
+/// encoder over a full 5 Mbit/s link for 2-5 s, where 71-97 % of a run's losses fell (#1810).
+pub(crate) const CONFIRM_AFTER: Duration = Duration::from_secs(1);
+
 /// The ABR governor state machine. Fed the rtpgccbwe estimate; emits a new CBR
 /// setpoint when (and only when) a retarget is warranted.
 #[derive(Debug)]
@@ -418,6 +423,9 @@ pub struct Governor {
     /// first one fires, so the dwell never blocks it — only subsequent ones. Emergency
     /// drops bypass the dwell and don't stamp this.
     last_down: Option<Instant>,
+    /// `Smooth` window loop only: when the last limited (non-emergency) downshift was written,
+    /// until a reading clears the deadband again ([`CONFIRM_AFTER`]).
+    limited_at: Option<Instant>,
     /// `Smooth` only: the latest per-window adaptation hint, pushed by the glue each
     /// drain. `Protective`/`Off` never read it.
     hint: AdaptationHint,
@@ -470,6 +478,7 @@ impl Governor {
             ewma: None,
             last_retarget: start,
             last_down: None,
+            limited_at: None,
             hint: AdaptationHint::default(),
             rate: cfg.ceiling_kbps as f64,
             fed: None,
@@ -499,7 +508,7 @@ impl Governor {
 
     /// The ceiling on video: the configured one less the FEC share, so video plus repairs
     /// never exceeds the configured maximum (#1301). Never under the floor.
-    fn ceiling(&self) -> u32 {
+    pub fn ceiling_kbps(&self) -> u32 {
         ((self.cfg.ceiling_kbps as f64 / (1.0 + self.share)).floor() as u32)
             .max(self.cfg.floor_kbps)
     }
@@ -519,7 +528,7 @@ impl Governor {
         {
             (self.share, self.share_lower_since) = (share, Some(now));
         }
-        let ceiling = self.ceiling();
+        let ceiling = self.ceiling_kbps();
         let gap = self.cfg.per_report.unwrap_or(self.cfg.min_interval);
         if self.setpoint <= ceiling || now.saturating_duration_since(self.last_retarget) < gap {
             return None;
@@ -653,7 +662,7 @@ impl Governor {
         let back = self.back && target as f64 >= estimate.floor();
         let up = target > self.setpoint
             && (target as f64 >= sp * (1.0 + self.cfg.deadband)
-                || target == self.ceiling()
+                || target == self.ceiling_kbps()
                 || back);
         if !up || !self.write_due(now) {
             return None;
@@ -740,7 +749,7 @@ impl Governor {
     }
 
     fn clamp(&self, kbps: f64) -> u32 {
-        (kbps.round() as i64).clamp(self.cfg.floor_kbps as i64, self.ceiling() as i64) as u32
+        (kbps.round() as i64).clamp(self.cfg.floor_kbps as i64, self.ceiling_kbps() as i64) as u32
     }
 
     /// Per-report loop: an encoder whose bitrate write costs a keyframe is written at most
@@ -767,6 +776,9 @@ impl Governor {
             None => estimate_kbps,
         };
         self.ewma = Some(smoothed);
+        if estimate_kbps >= self.setpoint as f64 * (1.0 - self.cfg.deadband) {
+            self.limited_at = None; // the dip was a blip
+        }
 
         // Anti-thrash: at most one retarget per min_interval (both directions). A bound written
         // at this estimate is the same write.
@@ -784,7 +796,7 @@ impl Governor {
         // permanently stranding recovery ~4-13% below the configured rate (measured:
         // stuck at 7645/8000 with the estimate pinned at max). No churn risk finishing
         // the climb: the ceiling clamps further steps and the down path still rules.
-        let ceiling = self.ceiling() as f64;
+        let ceiling = self.ceiling_kbps() as f64;
         let ceiling_headroom = estimate_kbps >= ceiling && sp < ceiling;
 
         // DOWN: raw estimate below the deadband ⇒ a downshift is warranted.
@@ -796,7 +808,11 @@ impl Governor {
                 DownPolicy::Smooth => {
                     // Confirmed congestion: the protective one-step descent, bypassing
                     // the cap AND dwell — preserves #68's fast drop.
-                    if self.hint.network_congested {
+                    let persisted = !self.hint.encoder_saturation_fresh
+                        && self
+                            .limited_at
+                            .is_some_and(|t| now.saturating_duration_since(t) >= CONFIRM_AFTER);
+                    if self.hint.network_congested || persisted {
                         clamp(estimate_kbps)
                     } else {
                         // Dwell only spaces SUBSEQUENT downshifts; the first (no prior
@@ -846,6 +862,9 @@ impl Governor {
         if is_smooth_nonemergency_down {
             self.last_down = Some(now);
         }
+        // The per-report loop has its own down path; only its silence decay comes through here.
+        self.limited_at =
+            (is_smooth_nonemergency_down && self.cfg.per_report.is_none()).then_some(now);
         Some(target)
     }
 }
@@ -1120,7 +1139,9 @@ mod tests {
         let mut g = smooth_at_ceiling(base);
         // first smooth down @ t=4
         assert_eq!(g.observe(4000.0, at(base, 4)), Some(7000));
-        // t=7: min_interval (2 s) passed, but dwell (7 s) since the down has NOT.
+        // t=5: the estimate is back within the deadband of 7000, so that dip was a blip.
+        assert_eq!(g.observe(6500.0, at(base, 5)), None);
+        // t=7: a NEW dip. min_interval passed, but dwell (7 s) since the down has NOT.
         assert_eq!(
             g.observe(3000.0, at(base, 7)),
             None,
@@ -1132,6 +1153,27 @@ mod tests {
             .observe(3000.0, at(base, 12))
             .expect("after the dwell a further smooth downshift is allowed");
         assert_eq!(out, (7000.0_f64 * 0.875).round() as u32); // 6125
+    }
+
+    #[test]
+    fn smooth_dip_that_lasts_a_second_is_followed_down_inside_the_dwell() {
+        let base = Instant::now();
+        let mut g = smooth_at_ceiling(base);
+        assert_eq!(g.observe(4000.0, ms(base, 4000)), Some(7000));
+        assert_eq!(g.observe(3000.0, ms(base, 4999)), None, "not yet a second");
+        assert_eq!(g.observe(3000.0, ms(base, 5000)), Some(3000));
+    }
+
+    #[test]
+    fn smooth_dip_that_lasts_waits_while_the_encoder_is_freshly_saturated() {
+        let base = Instant::now();
+        let mut g = smooth_at_ceiling(base);
+        assert_eq!(g.observe(4000.0, at(base, 4)), Some(7000));
+        g.set_adaptation_hint(AdaptationHint {
+            network_congested: false,
+            encoder_saturation_fresh: true,
+        });
+        assert_eq!(g.observe(3000.0, at(base, 6)), None, "the dwell holds");
     }
 
     #[test]
@@ -1318,6 +1360,7 @@ mod tests {
         let mut g = smooth_at_ceiling(base);
         assert_eq!(g.floor_kbps(), 2500);
         assert_eq!(g.observe(4000.0, at(base, 4)), Some(7000));
+        assert_eq!(g.observe(6500.0, at(base, 5)), None); // back up, so t=7 is a new dip
         assert_eq!(g.observe(3000.0, at(base, 7)), None);
         assert_eq!(g.observe(3000.0, at(base, 12)), Some(6125));
         assert_eq!(g.floor_kbps(), 2500, "the floor never moves on its own");
