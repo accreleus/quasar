@@ -253,11 +253,17 @@ pub(super) fn cpb_size_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     (bitrate_kbps / fps).max(1)
 }
 
+/// LAB ONLY: the launch bitrate of the last NVENC encoder built, i.e. the governor's ceiling.
+static LAUNCH_KBPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// NVENC's `vbv-buffer-size`: two frames. With one, H.264 at 1080p60 sent 93 % of an
 /// 8 Mbit/s target; with two, 99.7 % (#1810).
 pub(super) fn nvenc_vbv_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     // LAB ONLY
-    let frames = if crate::session::settings::arm_1810('d') {
+    let full = bitrate_kbps >= LAUNCH_KBPS.load(std::sync::atomic::Ordering::Relaxed);
+    let frames = if crate::session::settings::arm_1810('d')
+        || (crate::session::settings::arm_1810('e') && full)
+    {
         2
     } else {
         1
@@ -938,6 +944,7 @@ pub(super) fn make_nvenc_encoder(
 
     // Two-frame VBV cap (SO-02): smooth the bitstream into the WebRTC pacer so an
     // IDR/scene-cut frame can't spike and collapse congestion control (#68 family).
+    LAUNCH_KBPS.store(bitrate_kbps, std::sync::atomic::Ordering::Relaxed);
     let vbv = nvenc_vbv_kbits(bitrate_kbps, fps);
     props.set("vbv-buffer-size", &vbv.to_string()); // kbits
 

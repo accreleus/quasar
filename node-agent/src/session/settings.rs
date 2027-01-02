@@ -916,7 +916,8 @@ pub fn parse_nvenc_soft_retarget(raw: Option<&str>) -> bool {
 
 /// LAB ONLY (#1810, never merged): `arm-<letters>` in the value of a variable the recovery
 /// actor already passes. `d` = two-frame buffer, `s` = soft retarget, `c` = confirm a fall
-/// after 1 s, `r` = limit resends (#1963). `arm-a` is today's encoder and governor.
+/// after 1 s, `r` = limit resends (#1963). `e` = two frames at the launch
+/// bitrate and one below it. `arm-a` is today's encoder and governor.
 pub fn arm_1810(letter: char) -> bool {
     static ARM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ARM.get_or_init(|| {
