@@ -2296,6 +2296,51 @@ fn a_released_transport_never_reclaims_another_sessions_sctp_association() {
     );
 }
 
+/// #1914: `VideoTransport::retire` sets the video `webrtcbin` to `NULL` while its
+/// transport bin is still `PLAYING`, then waits for the tail to go idle before setting
+/// the bin to `NULL`. Without locking `webrtc`'s state, the bin's `PLAYING -> PAUSED ->
+/// READY -> NULL` walk bounces the stopped `webrtcbin` back through `PAUSED`, reclaiming
+/// any `sctp-association-id` another session claimed in the meantime.
+#[test]
+fn a_retired_transport_keeps_its_webrtcbin_locked_at_null() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("retire-sctp");
+    let _peer_a = first_attach(&mut host);
+    let old_webrtc = host.transports.video.webrtc.clone();
+    let old_bin = old_webrtc
+        .parent()
+        .and_then(|p| p.downcast::<gst::Bin>().ok())
+        .expect("video webrtcbin lives in a transport bin");
+
+    // A take-over retires the old video transport (`VideoTransport::retire`) and replaces
+    // it with a fresh one.
+    let _peer_b = attach(&mut host);
+    assert_ne!(
+        old_webrtc, host.transports.video.webrtc,
+        "take-over must replace the video transport"
+    );
+    assert_eq!(old_webrtc.current_state(), gst::State::Null);
+    assert!(
+        old_webrtc.is_locked_state(),
+        "retired webrtcbin must be state-locked so its bin's shutdown cannot bounce it \
+         back through PAUSED"
+    );
+    // Verify the lock prevents the parent bin from bouncing `old_webrtc` back up to
+    // PAUSED, the exact transition `GstBin::change_state(PLAYING -> PAUSED)` triggers on
+    // an unlocked NULL child during `self.bin.set_state(Null)`.
+    let _ = old_bin.set_state(gst::State::Paused);
+    let bounced = old_webrtc.current_state();
+    let _ = old_bin.set_state(gst::State::Null);
+    assert_eq!(
+        bounced,
+        gst::State::Null,
+        "parent bin transition bounced retired webrtcbin out of NULL to {bounced:?}"
+    );
+}
+
 /// Evidence, not a gate: what the wire carries across a takeover, one line per SDP.
 /// `cargo test wire_evidence -- --ignored --nocapture`
 #[test]
