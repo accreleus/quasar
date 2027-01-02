@@ -927,8 +927,9 @@ fn first_attach(host: &mut Host) -> Peer {
     });
     assert!(
         up,
-        "the first peer never received media: {}",
-        describe(&peer)
+        "the first peer never received media: {} | {}",
+        describe(&peer),
+        describe_host(host),
     );
     peer
 }
@@ -946,9 +947,9 @@ fn attach_as(host: &mut Host, mut peer: Peer) -> Peer {
     });
     assert!(
         up,
-        "the peer that attached never received media: {} (host replaced {:?})",
+        "the peer that attached never received media: {} | {}",
         describe(&peer),
-        host.replaced
+        describe_host(host),
     );
     peer
 }
@@ -957,13 +958,152 @@ fn streaming(peer: &Peer) -> bool {
     rtp(&peer.video) > 30 && rtp(&peer.audio) > 10 && peer.video.channel.lock().unwrap().is_some()
 }
 
-fn describe(peer: &Peer) -> String {
+fn enum_prop(obj: &glib::Object, name: &str) -> String {
+    if obj.find_property(name).is_none() {
+        return "-".into();
+    }
+    let value = obj.property_value(name);
+    if value.type_().is_a(glib::Type::ENUM) {
+        if let Some((_, en)) = glib::EnumValue::from_value(&value) {
+            return en.nick().to_string();
+        }
+        return "new(0)".into();
+    }
+    value
+        .serialize()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "?".into())
+}
+
+fn dc_state(dc: Option<&glib::Object>) -> String {
+    match dc {
+        Some(dc) => format!(
+            "{}({})",
+            enum_prop(dc, "ready-state"),
+            dc.property::<String>("label")
+        ),
+        None => "none".into(),
+    }
+}
+
+fn describe_webrtc_detail(webrtc: &gst::Element) -> String {
+    let obj: &glib::Object = webrtc.upcast_ref();
+    let conn = enum_prop(obj, "connection-state");
+    let ice = enum_prop(obj, "ice-connection-state");
+    let sig = enum_prop(obj, "signaling-state");
+    let sctp = webrtc
+        .property::<Option<glib::Object>>("sctp-transport")
+        .map(|t| {
+            let dtls = t
+                .property::<Option<glib::Object>>("transport")
+                .map(|d| enum_prop(&d, "state"))
+                .unwrap_or_else(|| "none".into());
+            format!("{}(dtls={dtls})", enum_prop(&t, "state"))
+        })
+        .unwrap_or_else(|| "none".into());
+    let mut sctp_elems = Vec::new();
+    let mut rx_blocked = String::from("none");
+    if let Some(bin) = webrtc.downcast_ref::<gst::Bin>() {
+        for elem in bin.iterate_recurse().into_iter().flatten() {
+            let fname = elem.factory().map(|f| f.name().to_string());
+            if matches!(fname.as_deref(), Some("sctpenc" | "sctpdec")) {
+                let assoc = elem.property::<u32>("sctp-association-id");
+                sctp_elems.push(format!(
+                    "{}(id={assoc},{:?})",
+                    fname.unwrap_or_default(),
+                    elem.current_state()
+                ));
+            } else if elem.type_().name() == "TransportReceiveBin" {
+                let rtp_b = elem.static_pad("rtp_src").map(|p| p.is_blocked());
+                let data_b = elem.static_pad("data_src").map(|p| p.is_blocked());
+                rx_blocked = format!("rtp={rtp_b:?},data={data_b:?}");
+            }
+        }
+    }
+    let sdp_text = |prop: &str| {
+        webrtc
+            .property::<Option<gstreamer_webrtc::WebRTCSessionDescription>>(prop)
+            .and_then(|d| d.sdp().as_text().ok())
+    };
+    let local_sdp = sdp_text("local-description");
+    let remote_sdp = sdp_text("remote-description");
+    let rtp_mlines = local_sdp
+        .as_deref()
+        .or(remote_sdp.as_deref())
+        .map(|s| {
+            sdp_values(s, "m=")
+                .into_iter()
+                .filter(|m| m.starts_with("video ") || m.starts_with("audio "))
+                .count()
+        })
+        .unwrap_or(1)
+        .max(1) as i32;
+    let mut transceivers = Vec::new();
+    for i in 0i32..rtp_mlines {
+        let Some(t) = webrtc.emit_by_name::<Option<glib::Object>>("get-transceiver", &[&i]) else {
+            break;
+        };
+        let mid = t
+            .find_property("mid")
+            .and_then(|_| t.property::<Option<String>>("mid"))
+            .unwrap_or_else(|| "-".into());
+        let dir = enum_prop(&t, "direction");
+        let cur = enum_prop(&t, "current-direction");
+        let tx = t
+            .property::<Option<glib::Object>>("sender")
+            .and_then(|s| s.property::<Option<glib::Object>>("transport"))
+            .map(|d| enum_prop(&d, "state"))
+            .unwrap_or_else(|| "none".into());
+        let rx = t
+            .property::<Option<glib::Object>>("receiver")
+            .and_then(|r| r.property::<Option<glib::Object>>("transport"))
+            .map(|d| enum_prop(&d, "state"))
+            .unwrap_or_else(|| "none".into());
+        transceivers.push(format!("#{i}(mid={mid},{dir}/{cur},tx={tx},rx={rx})"));
+    }
+    let facts = |sdp: Option<String>| {
+        sdp.as_deref()
+            .map(sdp_facts)
+            .unwrap_or_else(|| "none".into())
+    };
     format!(
-        "video rtp={} audio rtp={} ice={} dtls={}",
+        "conn={conn} ice={ice} sig={sig} sctp={sctp} sctp_elems={sctp_elems:?} rx_blocked=({rx_blocked}) transceivers={transceivers:?} local=[{}] remote=[{}]",
+        facts(local_sdp),
+        facts(remote_sdp),
+    )
+}
+
+fn describe(peer: &Peer) -> String {
+    let dc = {
+        let guard = peer.video.channel.lock().unwrap();
+        dc_state(guard.as_ref().map(|c| &c.0))
+    };
+    format!(
+        "video rtp={} audio rtp={} ice={} dtls={} dc={dc} peer_video=[{}]",
         rtp(&peer.video),
         rtp(&peer.audio),
         peer.video.ice_state(),
-        peer.video.dtls_state()
+        peer.video.dtls_state(),
+        describe_webrtc_detail(&peer.video.webrtc),
+    )
+}
+
+fn describe_host(host: &Host) -> String {
+    let ans = {
+        let own = host.transports.ownership.lock();
+        [own.answerable(PcId::Video), own.answerable(PcId::Audio)]
+    };
+    format!(
+        "host: offer_seqs={:?} answerable={ans:?} replaced={:?} sending={} holds_inbound={:?} keyframes={} dc={} bus_errors={:?} errors={:?} video=[{}]",
+        host.offer_seqs,
+        host.replaced,
+        host.transports.video.sending(),
+        super::webrtc::holds_inbound(&host.transports.video.webrtc),
+        host.keyframes.lock().unwrap().len(),
+        dc_state(host.transports.video.data_channel.as_ref()),
+        host.bus_errors,
+        host.errors,
+        describe_webrtc_detail(&host.transports.video.webrtc),
     )
 }
 
@@ -2084,6 +2224,75 @@ fn a_streamed_session_gives_back_the_encode_pipelines_contexts() {
     assert!(
         held.upgrade().is_none(),
         "an element of the ended session still holds the encode pipeline's contexts"
+    );
+}
+
+/// #1914: `VideoTransport::release` sets the video `webrtcbin` to `NULL` ahead of source
+/// teardown while the encode pipeline is still `PLAYING`, freeing its process-global
+/// `sctp-association-id`. Without locking `webrtc`'s state, the later `encode_pipe`
+/// `set_state(NULL)` bounces the stopped `webrtcbin` upward (`NULL -> READY -> PAUSED ->
+/// READY -> NULL`), re-opening the same id and closing another session's association that
+/// claimed it in the meantime.
+#[test]
+fn a_released_transport_never_reclaims_another_sessions_sctp_association() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let sctp_id = |webrtc: &gst::Element| -> Option<u32> {
+        webrtc
+            .downcast_ref::<gst::Bin>()?
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == "sctpdec"))
+            .map(|e| e.property::<u32>("sctp-association-id"))
+    };
+
+    let mut first = Host::start("release-sctp-a");
+    let peer_a = first_attach(&mut first);
+    let id = sctp_id(&first.transports.video.webrtc).expect("session 1 has an sctpdec");
+    drop(peer_a);
+
+    // Step 1 of `runner::stop_source`: release the video transport while `first.pipeline`
+    // is still PLAYING.
+    first.transports.video.release();
+    assert_eq!(
+        first.transports.video.webrtc.current_state(),
+        gst::State::Null
+    );
+
+    // While session 1 tears down its source, session 2 starts up and claims the freed
+    // `sctp-association-id` before its peer connects.
+    let mut second = Host::start("release-sctp-b");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sctp_id(&second.transports.video.webrtc) != Some(id) {
+        assert!(
+            Instant::now() < deadline,
+            "session 2 never claimed freed sctp-association-id {id} (got {:?})",
+            sctp_id(&second.transports.video.webrtc)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Step 2 of `runner::run_blocking`: the encode pipeline goes to NULL.
+    let _ = first.source.set_state(gst::State::Null);
+    let _ = first.pipeline.set_state(gst::State::Null);
+    first.transports.audio_pipeline.finish();
+
+    let mut peer_b = Peer::new();
+    let up = pump(&mut second, &mut peer_b, Duration::from_secs(5), |_, p| {
+        streaming(p)
+    });
+    assert!(
+        up,
+        "session 2's peer never streamed after session 1 finished teardown: {} | {}",
+        describe(&peer_b),
+        describe_host(&second),
+    );
+    assert!(
+        input_reaches_host(&mut second, &mut peer_b),
+        "session 2's input channel did not reach the host"
     );
 }
 

@@ -72,6 +72,7 @@ own; the two do not move together, and that is deliberate.
 - **Classic layout is gone (#857).** It was deprecated in 0.5.1. If you still had it on, you now get the current library, game page, search and single account page, with nothing to do; the Account ▸ Appearance section, which held only its switch, went with it, and a bookmark to it opens the account page. The stored choice is ignored.
 
 ### Fixed
+- A stopping session or a replaced WebRTC transport on a host can no longer bounce its stopped `webrtcbin` back through `PAUSED` during pipeline teardown and close another session's SCTP input channel (#1914).
 - Host settings distinguish changed restart-class overrides from existing saved ones, and show a pending restart only for a saved value that has not reached the agent or a server-reported pending restart (#1929).
 - **A brief database fault during token verification no longer signs clients out.** Bearer-token authentication now answers `503` with `Retry-After` when the database check itself fails instead of `401`, and a failed advisory `last_used_at` timestamp update is logged and leaves the request served. Unknown, expired, revoked tokens and disabled accounts still answer `401`.
 - **A stream profile that sessions have used can now be deleted (#1936).** Remove it from every launch profile first. Past sessions keep it in their history, so its id cannot be used again. Adds migration 0131 (one nullable column, `stream_profiles.retired_at`).
