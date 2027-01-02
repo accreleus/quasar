@@ -3729,10 +3729,9 @@ pub(crate) struct WindowFactory(pub(crate) Governor);
 /// A keyframe's room past the governed window ([`Governor::keyframe`]).
 #[derive(Default)]
 struct Room {
-    /// When the last keyframe given room was handed over.
+    /// When the keyframe the room counts from was handed over ([`KeyRoom::give`]).
     at: Option<Instant>,
-    /// Its bytes not given back, and when the last of them were.
-    left: u64,
+    /// When the last of its bytes were given back.
     spent: Option<Instant>,
     /// They were all given back by acknowledgements: no older packet's loss cut them short.
     whole: bool,
@@ -3742,37 +3741,68 @@ struct Room {
 }
 
 /// The longest a keyframe is refused room. The refusal doubles from `HOLD` to this with each
-/// keyframe given room that loses a packet, or a buffer just under them costs one a minute.
+/// keyframe given room that loses a packet, or a buffer just under them costs one a minute. A new
+/// connection starts with none.
 const ROOM_REFUSED_MAX: Duration = HOLD.saturating_mul(16);
+
+/// The longest a keyframe keeps its room with neither an acknowledgement nor a loss to end it: its
+/// tail never reached QUIC ([`Backlog::clear`]), or the path stalled. Also how long a loss takes to
+/// be counted and leave the estimator's window.
+const ROOM_MAX: Duration = RUN_MAX_WAIT.saturating_add(LOSS_WINDOW);
 
 impl Room {
     /// The last keyframe given room has lost nothing sent with it.
     fn clean(&self) -> bool {
         self.lost.zip(self.at).is_none_or(|(lost, at)| lost < at)
     }
-
-    /// [`Governor::keyframe_risked`].
-    fn risked(&self, now: Instant) -> bool {
-        match self.lost.filter(|_| !self.clean()) {
-            Some(at) => now.saturating_duration_since(at) < RUN_MAX_WAIT + LOSS_WINDOW,
-            None => self.left > 0,
-        }
-    }
 }
 
+/// The room's bytes not given back, and the rest of it. The bytes change only under the lock; quinn
+/// reads them for each packet without it.
 #[derive(Clone, Default)]
-struct KeyRoom(Arc<Mutex<Room>>);
+struct KeyRoom(Arc<(AtomicU64, Mutex<Room>)>);
 
 impl KeyRoom {
     fn lock(&self) -> std::sync::MutexGuard<'_, Room> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0 .1.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn left(&self) -> u64 {
-        self.lock().left
+        self.0 .0.load(Ordering::Relaxed)
+    }
+
+    fn keep(&self, left: u64) {
+        self.0 .0.store(left, Ordering::Relaxed);
+    }
+
+    /// Ends room older than `ROOM_MAX`.
+    fn expire(&self, now: Instant) {
+        if self.left() == 0 {
+            return;
+        }
+        let mut room = self.lock();
+        if self.left() > 0
+            && room
+                .at
+                .is_some_and(|at| now.saturating_duration_since(at) >= ROOM_MAX)
+        {
+            self.keep(0);
+            room.spent = Some(now);
+        }
+    }
+
+    /// [`Governor::keyframe_risked`].
+    fn risked(&self, now: Instant) -> bool {
+        self.expire(now);
+        let room = self.lock();
+        match room.lost.filter(|_| !room.clean()) {
+            Some(at) => now.saturating_duration_since(at) < ROOM_MAX,
+            None => self.left() > 0,
+        }
     }
 
     fn give(&self, now: Instant, bytes: u64) -> bool {
+        self.expire(now);
         let mut room = self.lock();
         let refused = room
             .lost
@@ -3784,24 +3814,31 @@ impl KeyRoom {
         if room.whole && room.clean() {
             room.refuse = Duration::ZERO;
         }
-        (room.at, room.left, room.spent, room.whole) = (Some(now), bytes, None, false);
+        // Counted from the keyframe before while that one is not all in, or its loss would miss.
+        room.at = room.at.filter(|_| self.left() > 0).or(Some(now));
+        (room.spent, room.whole) = (None, false);
+        self.keep(bytes);
         true
     }
 
     /// A packet sent at `sent` was acknowledged: whatever it carried, so nothing sent behind the
     /// keyframe keeps its room.
     fn acked(&self, now: Instant, sent: Instant, bytes: u64) {
+        if self.left() == 0 {
+            return;
+        }
         let mut room = self.lock();
-        if room.left > 0 && room.at.is_some_and(|at| sent >= at) {
-            room.left = room.left.saturating_sub(bytes);
-            room.whole = room.left == 0;
+        if self.left() > 0 && room.at.is_some_and(|at| sent >= at) {
+            self.keep(self.left().saturating_sub(bytes));
+            room.whole = self.left() == 0;
             room.spent = room.whole.then_some(now);
         }
     }
 
-    /// A packet sent at `sent` was lost. Judged on when it was sent, not on `left`: quinn counts an
-    /// ACK's packets, headers and all, before it declares the losses, so a keyframe that lost only
-    /// its last few datagrams has given its room back by then.
+    /// QUIC lost packets, the newest of them sent at `sent`: quinn tells of a round of losses once.
+    /// Judged on when it was sent, not on the bytes left: quinn counts an ACK's packets, headers and
+    /// all, before it declares the losses, so a keyframe that lost only its last few datagrams has
+    /// given its room back by then.
     fn lost(&self, now: Instant, sent: Instant) {
         let mut room = self.lock();
         if room.at.is_some_and(|at| sent >= at) && room.spent.is_none_or(|end| sent <= end) {
@@ -3811,8 +3848,9 @@ impl KeyRoom {
             }
             room.lost = Some(now);
         }
-        if room.left > 0 {
-            (room.left, room.spent) = (0, Some(now));
+        if self.left() > 0 {
+            self.keep(0);
+            room.spent = Some(now);
         }
     }
 }
@@ -3860,8 +3898,8 @@ impl Governor {
 
     /// A keyframe of `bytes` goes to QUIC at `now` on a path with room for it
     /// ([`Estimator::keyframe_room`]): the governed window is that much wider, and quinn, which
-    /// paces at 1.25 × window / RTT, that much faster, until as much is acknowledged or any packet
-    /// is lost (#1792). At most the window again (at the 100 ms RTT floor), never added to the room
+    /// paces at 1.25 × window / RTT, that much faster, until as much is acknowledged, any packet is
+    /// lost or `ROOM_MAX` has passed (#1792). At most the window again (at the 100 ms RTT floor), never added to the room
     /// of the keyframe before. `false`, and no room, for `HOLD` or longer (`ROOM_REFUSED_MAX`) after
     /// QUIC lost a packet sent with some: a buffer just under the faster keyframe drops a datagram
     /// or two of each, which no report's `LOSS_LOW` shows.
@@ -3872,11 +3910,11 @@ impl Governor {
     }
 
     /// The estimator's loss may be the last keyframe's own, for the room it was given: that is not
-    /// all acknowledged, or lost a packet no longer ago than a loss takes to be counted and leave
-    /// `LOSS_WINDOW`. The refusal answers such a loss; FEC for it took 17 % off the setpoint for 12 s
+    /// all acknowledged, or lost a packet under `ROOM_MAX` ago. At most `ROOM_MAX` from either, so a
+    /// loss that lasts does raise FEC. The refusal answers such a loss; FEC for it took 17 % off the setpoint for 12 s
     /// (sim, 20 Mbit/s and 87 kB). Nor is a reading then the link's ([`Estimator::measured`]).
     pub(crate) fn keyframe_risked(&self, now: Instant) -> bool {
-        self.4.lock().risked(now)
+        self.4.risked(now)
     }
 
     /// A keyframe of `bytes` wants room ([`Self::keyframe`]): at the governed window's own pace
@@ -4028,6 +4066,7 @@ impl Window {
 impl Controller for Window {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.probe.store(false, Ordering::Relaxed);
+        self.key.expire(now);
         self.sync(now);
         self.cubic.on_sent(now, bytes, last_packet_number);
     }

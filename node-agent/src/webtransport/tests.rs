@@ -2760,6 +2760,25 @@ fn a_loss_while_a_keyframe_has_room_raises_no_fec() {
     assert_eq!([fec(false), fec(true)], [(0.25, false), (0.0, true)]);
 }
 
+/// #1792: a loss that outlasts the keyframe's room is the path's, and raises FEC.
+#[test]
+fn a_loss_that_outlasts_a_keyframes_room_raises_fec() {
+    let base = std::time::Instant::now();
+    let governor = congestion::Governor::default();
+    governor.govern(8000.0);
+    assert!(governor.keyframe(base, 145_000));
+    let hello = rate(true);
+    let mut control = Control::new(&hello, Arc::default(), true, governor);
+    // Read 250 ms after each `at`: the last at 1000 ms.
+    let levels = [0u32, 1, 2, 3].map(|k| {
+        let at = base + Duration::from_millis(250 * u64::from(k));
+        answered_but(&mut control, 200 * k, at, |i| i % 20 == 4);
+        control.fec.as_ref().unwrap().overhead()
+    });
+    assert_eq!(levels[..3], [0.0; 3]);
+    assert!(levels[3] > 0.0, "{levels:?}");
+}
+
 /// #1433 lab R3 (NVIDIA lab host, 2026-11-22): the hold's line reaches the ABR as video under the
 /// FEC its loss called for, kept as the level calms, never the share the floor leaves. At 1080p's
 /// floor that share was 3 %, and the rung read the line as 720p video for 37 s.

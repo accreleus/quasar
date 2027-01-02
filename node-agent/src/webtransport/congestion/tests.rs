@@ -1536,6 +1536,8 @@ impl Sim {
         let w = &quic.window.0;
         let legacy = self.est.legacy && self.quic_in_full;
         w.legacy.store(legacy, Ordering::Relaxed);
+        // As quinn: this tick's acknowledgements first, then its losses once, by the newest sent.
+        let mut lost = None;
         while let Some(&(sent, done, bytes, arrived, pn)) = quic.flight.front() {
             if done > now {
                 break;
@@ -1560,12 +1562,17 @@ impl Sim {
                 };
                 w.acknowledged(at, at - rtt, bytes as u64, idle);
             } else {
-                let sent = self.start + Duration::from_micros(sent);
-                let at = self.start + Duration::from_micros(done);
-                quic.window.0.key.lost(at, sent);
+                lost = lost.max(Some(sent));
             }
             quic.in_flight -= quic.flight.pop_front().unwrap().2;
         }
+        let at = self.start + Duration::from_micros(now);
+        if let Some(sent) = lost {
+            let sent = self.start + Duration::from_micros(sent);
+            quic.window.0.key.lost(at, sent);
+        }
+        // Production's `on_sent`.
+        quic.window.0.key.expire(at);
         quic.window.0.held = (est_kbps * 1000.0) as u64;
         // Not `Window::window`: that reads the production governor's rate, and Cubic before the
         // first RTT sample, which would move every row of the simulator.
@@ -3178,6 +3185,55 @@ fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
         !governor.keyframe(at(3157 + hold), 145_000),
         "with room left"
     );
+}
+
+/// #1792: a keyframe whose tail never reached QUIC, or that a stall holds up, has no acknowledgement
+/// or loss to end its room: `ROOM_MAX` does, for the window and for what waits on `keyframe_risked`.
+#[test]
+fn a_keyframes_room_ends_without_an_acknowledgement_or_a_loss() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let governor = Governor::default();
+    let mut w = window(&governor, start);
+    acked(&mut w, Duration::from_millis(57), Duration::from_millis(50));
+    governor.govern(8000.0);
+    let most = super::ROOM_MAX.as_millis() as u64;
+    assert_eq!(most, 1000);
+
+    assert!(governor.keyframe(at(100), 145_000));
+    w.acknowledged(at(157), at(100), 30_000, false);
+    w.on_sent(at(99 + most), 1200, 1);
+    assert!(governor.keyframe_risked(at(99 + most)));
+    assert_eq!(w.window(), 315_000);
+    w.on_sent(at(100 + most), 1200, 2);
+    assert_eq!(w.window(), 200_000);
+    assert!(!governor.keyframe_risked(at(100 + most)));
+    // A keyframe's own loss declared only then, after a stall, still refuses the next.
+    w.on_congestion_event(at(150 + most), at(140), false, 1200);
+    assert!(!governor.keyframe(at(200 + most), 145_000));
+
+    // Nothing sent since: the report ends it.
+    let governor = Governor::default();
+    governor.govern(8000.0);
+    assert!(governor.keyframe(at(100), 145_000));
+    assert!(!governor.keyframe_risked(at(100 + most)));
+    assert_eq!(governor.4.left(), 0);
+}
+
+/// #1792: a second keyframe inside the first one's round trip replaces its room, and a loss of the
+/// first still refuses the next.
+#[test]
+fn a_loss_of_the_first_of_two_keyframes_in_a_round_trip_refuses_room() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let governor = Governor::default();
+    let mut w = window(&governor, start);
+    acked(&mut w, Duration::from_millis(57), Duration::from_millis(50));
+    governor.govern(8000.0);
+    assert!(governor.keyframe(at(100), 145_000));
+    assert!(governor.keyframe(at(130), 145_000));
+    w.on_congestion_event(at(160), at(110), false, 1200);
+    assert!(!governor.keyframe(at(1000), 145_000));
 }
 
 /// #1792: a buffer just under a keyframe at the faster pace drops some of every keyframe given room.
@@ -10064,7 +10120,7 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 /// (10 allowed, and 43 ms is that buffer full), 2 and 4 ms with reordering (5 allowed). The audio's
 /// p99 has no allowance, so a queue that delays it still fails the row.
 #[test]
-fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
+fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_only_queue() {
     const WHAT: [&str; 6] = [
         "freezes",
         "forced keys",
@@ -10095,6 +10151,8 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                 s.bucket_bytes = Some(100_000.0);
             }),
         ),
+        ("12 Mbit/s", 15, Box::new(faster(12_000.0, 1_250_000.0))),
+        ("20 Mbit/s", 15, Box::new(faster(20_000.0, 1_250_000.0))),
         ("5 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 5000.0))),
         ("2 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 2000.0))),
         (
@@ -10140,12 +10198,10 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                 reno_traffic(s);
             }),
         ),
-        ("12 Mbit/s", 15, Box::new(faster(12_000.0, 1_250_000.0))),
-        ("20 Mbit/s", 15, Box::new(faster(20_000.0, 1_250_000.0))),
         ("20 Mbit/s, 60 kB", 0, Box::new(faster(20_000.0, 60_000.0))),
     ];
     let mut bad = Vec::new();
-    for (legacy, rows) in [(true, &rows[..]), (false, &rows[..8])] {
+    for (legacy, rows) in [(true, &rows[..]), (false, &rows[..10])] {
         for (name, queue_ms, shape) in rows {
             let runs = over(KEY_ROOM_SEEDS, |k| {
                 [false, true].map(|on| {
