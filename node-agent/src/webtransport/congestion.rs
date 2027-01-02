@@ -29,7 +29,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -847,6 +847,8 @@ pub(crate) struct Estimator {
     /// What the encoder is asked to send now, setpoint plus FEC, kbit/s on the wire; `None`
     /// counts every window busy. Only a busy window sets or renews the hold.
     pub(crate) encoder_kbps: Option<f64>,
+    /// [`Governor::keyframe_risked`] at the report being taken: it gives no reading.
+    pub(crate) keyframe_risked: bool,
     /// v2: the open loss-floor bin (start, received, lost), the closed ones (datagrams a
     /// second, loss), and the loss floor ([`Self::loss_floor`]).
     floor_bin: Option<(Instant, i64, i64)>,
@@ -856,6 +858,8 @@ pub(crate) struct Estimator {
     last_feedback: Option<Instant>,
     last_decay: Option<Instant>,
     loss: Option<f64>,
+    /// The last report that lost over `LOSS_LOW` ([`Self::keyframe_room`]).
+    lossy_at: Option<Instant>,
     bound: Bound,
     /// What the link carried when the current silence decay began, and when that memory stops
     /// being used (`RECOVERY_HOLD` after the last decay): the estimate grows back toward it
@@ -1210,6 +1214,7 @@ impl Estimator {
             heavy_since: None,
             random_burst: None,
             encoder_kbps: None,
+            keyframe_risked: false,
             floor_bin: None,
             floor_bins: VecDeque::new(),
             floor: 0.0,
@@ -1217,6 +1222,7 @@ impl Estimator {
             last_feedback: None,
             last_decay: None,
             loss: None,
+            lossy_at: None,
             bound: Bound::Ceiling,
             recover_to: None,
             outage: None,
@@ -1271,6 +1277,23 @@ impl Estimator {
     /// carries less, and pacing a recovery keyframe at a decayed rate only delays it.
     pub(crate) fn found_link(&self) -> bool {
         (self.bound != Bound::Ceiling || self.held.is_some()) && self.recover_to.is_none()
+    }
+
+    /// The path has room for a keyframe past the governed window ([`Governor::keyframe`]): nothing
+    /// bounds the sender, the last arrival was near the floor, and no report lost over `LOSS_LOW` in
+    /// `HOLD`: a shallow buffer that takes a keyframe at the old pace can drop it at the new one.
+    /// An overuse that cuts the estimate refuses it until that is back at the ceiling, about 2 s at
+    /// `GROWTH_PER_S`: where jitter reads as overuse, some keyframes get none (#1792). Never for a
+    /// keyed sender, which paces its own keyframes.
+    pub(crate) fn keyframe_room(&self, now: Instant) -> bool {
+        !self.keyed
+            && self.bound == Bound::Ceiling
+            && self.held.is_none()
+            && self.recover_to.is_none()
+            && self.off_floor.is_none()
+            && self
+                .lossy_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= HOLD)
     }
 
     /// `legacy`, with `audio_pacing`, at the delay bound, and the queue stood (every video arrival
@@ -2293,6 +2316,9 @@ impl Estimator {
     /// Act on what one message measured.
     fn apply(&mut self, m: Measured, now: Instant, path: QuicPath) -> Option<f64> {
         self.loss = m.loss;
+        if m.loss.is_some_and(|l| l > LOSS_LOW) {
+            self.lossy_at = Some(now);
+        }
         let was_held = self.held.is_some();
         let dt = now
             .saturating_duration_since(self.last_update)
@@ -2472,9 +2498,12 @@ impl Estimator {
 
         // Rule 2 (#1433): arrivals stretched past their send spacing after the gap correction.
         // Loss is no reading: the datagrams that arrived are measured against their own sending.
+        // Nor is a keyframe at risk for its room: it was sent over what a slower link carries, and
+        // the hold it set took 13 % off the setpoint for 10 s (sim, 20 Mbit/s and 87 kB).
         let read = m
             .delivered_kbps
             .zip(m.arrived_sent_kbps)
+            .filter(|_| !self.keyframe_risked)
             .filter(|&(d, s)| m.fresh && !app_limited && d < LINK_LIMITED * s)
             .map(|(d, _)| BETA * d);
         // The hold (`HOLD`): what a congested window delivered, or a confirmed reading. Only while
@@ -3607,6 +3636,8 @@ const WINDOW_GAIN: f64 = 2.0;
 /// shortcut: a route step to over 200 ms RTT is window-limited until the RTT floor adopts it
 /// (10–20 s); size on srtt with a queue cap if a real path shows it.
 const WINDOW_RTT_MIN: Duration = Duration::from_millis(100);
+/// quinn's `Pacer`: this × window / smoothed RTT.
+const QUINN_PACE: f64 = 1.25;
 /// The RTT floor is the least sample of this long, as BBR's: quinn's minimum is for the
 /// connection's life, so a longer route on the same path kept the window at the old BDP.
 const RTT_FLOOR_SPAN: Duration = Duration::from_secs(10);
@@ -3680,6 +3711,7 @@ pub(crate) struct Window {
     probe: Arc<AtomicBool>,
     acks: Arc<AtomicU64>,
     legacy: Arc<AtomicBool>,
+    key: KeyRoom,
     /// The rate it was last governed at, bit/s; 0 while Cubic has it.
     held: u64,
     srtt: Duration,
@@ -3694,6 +3726,135 @@ pub(crate) struct Window {
 /// Builds a connection's [`Window`]; its handle is the connection's [`Governor`].
 pub(crate) struct WindowFactory(pub(crate) Governor);
 
+/// A keyframe's room past the governed window ([`Governor::keyframe`]).
+#[derive(Default)]
+struct Room {
+    /// When the keyframe the room counts from was handed over ([`KeyRoom::give`]).
+    at: Option<Instant>,
+    /// When the last of its bytes were given back.
+    spent: Option<Instant>,
+    /// They were all given back by acknowledgements: no older packet's loss cut them short.
+    whole: bool,
+    /// When QUIC last lost a packet sent with room, and how long after it none is given.
+    lost: Option<Instant>,
+    refuse: Duration,
+}
+
+/// The longest a keyframe is refused room. The refusal doubles from `HOLD` to this with each
+/// keyframe given room that loses a packet, or a buffer just under them costs one a minute. A new
+/// connection starts with none.
+const ROOM_REFUSED_MAX: Duration = HOLD.saturating_mul(16);
+
+/// The longest a keyframe keeps its room with neither an acknowledgement nor a loss to end it: its
+/// tail never reached QUIC ([`Backlog::clear`]), or the path stalled. Also how long a loss takes to
+/// be counted and leave the estimator's window.
+const ROOM_MAX: Duration = RUN_MAX_WAIT.saturating_add(LOSS_WINDOW);
+
+impl Room {
+    /// The last keyframe given room has lost nothing sent with it.
+    fn clean(&self) -> bool {
+        self.lost.zip(self.at).is_none_or(|(lost, at)| lost < at)
+    }
+}
+
+/// The room's bytes not given back, and the rest of it. The bytes change only under the lock; quinn
+/// reads them for each packet without it.
+#[derive(Clone, Default)]
+struct KeyRoom(Arc<(AtomicU64, Mutex<Room>)>);
+
+impl KeyRoom {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Room> {
+        self.0 .1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn left(&self) -> u64 {
+        self.0 .0.load(Ordering::Relaxed)
+    }
+
+    fn keep(&self, left: u64) {
+        self.0 .0.store(left, Ordering::Relaxed);
+    }
+
+    /// Ends room older than `ROOM_MAX`.
+    fn expire(&self, now: Instant) {
+        if self.left() == 0 {
+            return;
+        }
+        let mut room = self.lock();
+        if self.left() > 0
+            && room
+                .at
+                .is_some_and(|at| now.saturating_duration_since(at) >= ROOM_MAX)
+        {
+            self.keep(0);
+            room.spent = Some(now);
+        }
+    }
+
+    /// [`Governor::keyframe_risked`].
+    fn risked(&self, now: Instant) -> bool {
+        self.expire(now);
+        let room = self.lock();
+        match room.lost.filter(|_| !room.clean()) {
+            Some(at) => now.saturating_duration_since(at) < ROOM_MAX,
+            None => self.left() > 0,
+        }
+    }
+
+    fn give(&self, now: Instant, bytes: u64) -> bool {
+        self.expire(now);
+        let mut room = self.lock();
+        let refused = room
+            .lost
+            .is_some_and(|at| now.saturating_duration_since(at) < room.refuse);
+        if refused || bytes == 0 {
+            return false;
+        }
+        // Read here, not when its last byte is acknowledged: quinn declares the losses after.
+        if room.whole && room.clean() {
+            room.refuse = Duration::ZERO;
+        }
+        // Counted from the keyframe before while that one is not all in, or its loss would miss.
+        room.at = room.at.filter(|_| self.left() > 0).or(Some(now));
+        (room.spent, room.whole) = (None, false);
+        self.keep(bytes);
+        true
+    }
+
+    /// A packet sent at `sent` was acknowledged: whatever it carried, so nothing sent behind the
+    /// keyframe keeps its room.
+    fn acked(&self, now: Instant, sent: Instant, bytes: u64) {
+        if self.left() == 0 {
+            return;
+        }
+        let mut room = self.lock();
+        if self.left() > 0 && room.at.is_some_and(|at| sent >= at) {
+            self.keep(self.left().saturating_sub(bytes));
+            room.whole = self.left() == 0;
+            room.spent = room.whole.then_some(now);
+        }
+    }
+
+    /// QUIC lost packets, the newest of them sent at `sent`: quinn tells of a round of losses once.
+    /// Judged on when it was sent, not on the bytes left: quinn counts an ACK's packets, headers and
+    /// all, before it declares the losses, so a keyframe that lost only its last few datagrams has
+    /// given its room back by then.
+    fn lost(&self, now: Instant, sent: Instant) {
+        let mut room = self.lock();
+        if room.at.is_some_and(|at| sent >= at) && room.spent.is_none_or(|end| sent <= end) {
+            // Once a keyframe, however many ACKs its losses take.
+            if room.clean() {
+                room.refuse = (room.refuse * 2).clamp(HOLD, ROOM_REFUSED_MAX);
+            }
+            room.lost = Some(now);
+        }
+        if self.left() > 0 {
+            self.keep(0);
+            room.spent = Some(now);
+        }
+    }
+}
+
 /// What sets a connection's window: the estimate, while it governs the encoder. Also counts
 /// the packets QUIC newly acknowledged ([`Self::acks`]).
 #[derive(Clone, Default)]
@@ -3702,6 +3863,7 @@ pub(crate) struct Governor(
     Arc<AtomicBool>,
     Arc<AtomicU64>,
     Arc<AtomicBool>,
+    KeyRoom,
 );
 
 impl Governor {
@@ -3734,6 +3896,38 @@ impl Governor {
         self.0.load(Ordering::Relaxed) / 1000
     }
 
+    /// A keyframe of `bytes` goes to QUIC at `now` on a path with room for it
+    /// ([`Estimator::keyframe_room`]): the governed window is that much wider, and quinn, which
+    /// paces at 1.25 × window / RTT, that much faster, until as much is acknowledged, any packet is
+    /// lost or `ROOM_MAX` has passed (#1792). At most the window again (at the 100 ms RTT floor), never added to the room
+    /// of the keyframe before. `false`, and no room, for `HOLD` or longer (`ROOM_REFUSED_MAX`) after
+    /// QUIC lost a packet sent with some: a buffer just under the faster keyframe drops a datagram
+    /// or two of each, which no report's `LOSS_LOW` shows.
+    pub(crate) fn keyframe(&self, now: Instant, bytes: u64) -> bool {
+        let bps = self.0.load(Ordering::Relaxed) as f64;
+        let most = governed_window(bps, WINDOW_RTT_MIN);
+        self.4.give(now, bytes.min(most as u64))
+    }
+
+    /// The estimator's loss may be the last keyframe's own, for the room it was given: that is not
+    /// all acknowledged, or lost a packet under `ROOM_MAX` ago. At most `ROOM_MAX` from either, so a
+    /// loss that lasts does raise FEC. The refusal answers such a loss; FEC for it took 17 % off the
+    /// setpoint for 12 s (sim, 20 Mbit/s and 87 kB). Nor is a reading then the link's
+    /// ([`Estimator::measured`]).
+    pub(crate) fn keyframe_risked(&self, now: Instant) -> bool {
+        self.4.risked(now)
+    }
+
+    /// A keyframe of `bytes` wants room ([`Self::keyframe`]): at the governed window's own pace
+    /// quinn spreads it past one `frame`. Under that, room gains nothing and only deepens the
+    /// link's queue (sim, 20 ms RTT, 50 Mbit/s: 69 to 97 KB).
+    pub(crate) fn spreads(&self, bytes: u64, srtt: Duration, frame: Duration) -> bool {
+        let bps = self.0.load(Ordering::Relaxed) as f64;
+        let in_a_frame =
+            QUINN_PACE * governed_window(bps, srtt) * frame.as_secs_f64() / srtt.as_secs_f64();
+        bps > 0.0 && !srtt.is_zero() && bytes as f64 > in_a_frame
+    }
+
     /// Packets QUIC newly acknowledged: proof the path carries what is sent. Never quinn's count
     /// of ACK frames: a peer that still sends (a `nack` on the control stream) repeats ACK frames
     /// on a path that carries nothing to it, and one resumed video into an outage
@@ -3741,6 +3935,11 @@ impl Governor {
     pub(crate) fn acks(&self) -> u64 {
         self.2.load(Ordering::Relaxed)
     }
+}
+
+/// The governed window at `bps` over a round trip of `rtt`, bytes.
+fn governed_window(bps: f64, rtt: Duration) -> f64 {
+    WINDOW_GAIN * bps / 8.0 * rtt.max(WINDOW_RTT_MIN).as_secs_f64()
 }
 
 /// Rule 1 (#1433): the rate the pacer and QUIC's window are governed at. What the encoder sends,
@@ -3803,6 +4002,7 @@ impl ControllerFactory for WindowFactory {
             probe: self.0 .1.clone(),
             acks: self.0 .2.clone(),
             legacy: self.0 .3.clone(),
+            key: self.0 .4.clone(),
             held: 0,
             srtt: Duration::ZERO,
             min_rtt: Duration::ZERO,
@@ -3829,6 +4029,12 @@ impl Window {
         self.min_rtt = self.floor.sample(now, rtt, idle);
     }
 
+    /// What [`Self::on_ack`] reads of one acknowledged packet besides the smoothed RTT.
+    fn acknowledged(&mut self, now: Instant, sent: Instant, bytes: u64, idle: bool) {
+        self.rtt_sample(now, now.saturating_duration_since(sent), idle);
+        self.key.acked(now, sent, bytes);
+    }
+
     /// The governed window at `bps`: on the RTT floor, not the smoothed RTT, which a queue at the
     /// link inflates: the window never grows with a standing queue (#1503). Legacy sizes it on the
     /// smoothed RTT, as 0.6.3.
@@ -3837,8 +4043,12 @@ impl Window {
             true => self.srtt,
             false => self.min_rtt,
         };
-        let rtt = rtt.max(WINDOW_RTT_MIN).as_secs_f64();
-        ((WINDOW_GAIN * bps / 8.0 * rtt) as u64).max(self.first)
+        (governed_window(bps, rtt) as u64).max(self.first)
+    }
+
+    /// The window while governed at `bps`, a keyframe's room included.
+    fn roomy(&self, bps: f64) -> u64 {
+        self.sized(bps) + self.key.left()
     }
 
     /// Follows the governor: a release starts a new Cubic from `seed`.
@@ -3857,6 +4067,7 @@ impl Window {
 impl Controller for Window {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.probe.store(false, Ordering::Relaxed);
+        self.key.expire(now);
         self.sync(now);
         self.cubic.on_sent(now, bytes, last_packet_number);
     }
@@ -3873,7 +4084,7 @@ impl Controller for Window {
         // Before quinn's first sample this is its initial RTT; by `hello` the handshake gave one.
         self.srtt = rtt.get();
         // Per packet: quinn's estimator keeps no latest sample a controller can read.
-        self.rtt_sample(now, now.saturating_duration_since(sent), app_limited);
+        self.acknowledged(now, sent, bytes, app_limited);
         self.sync(now);
         self.cubic.on_ack(now, sent, bytes, app_limited, rtt);
     }
@@ -3897,6 +4108,7 @@ impl Controller for Window {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        self.key.lost(now, sent);
         self.sync(now);
         self.cubic
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
@@ -3916,7 +4128,7 @@ impl Controller for Window {
             return u64::MAX;
         }
         match self.governing() {
-            Some(bps) => self.sized(bps as f64),
+            Some(bps) => self.roomy(bps as f64),
             // Released since the last call that could rebuild Cubic.
             None if self.held != 0 => self.seed(),
             None => self.cubic.window(),
@@ -3930,6 +4142,7 @@ impl Controller for Window {
             probe: self.probe.clone(),
             acks: self.acks.clone(),
             legacy: self.legacy.clone(),
+            key: self.key.clone(),
             held: self.held,
             srtt: self.srtt,
             min_rtt: self.min_rtt,
