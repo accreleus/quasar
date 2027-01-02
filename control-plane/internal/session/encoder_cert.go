@@ -294,29 +294,6 @@ func (s *Store) CertForRung(ctx context.Context, hostID string, gpuIndex int, id
 	return &cert, nil
 }
 
-// GPUDriverIdentity is the driver identity a host's GPU reports RIGHT NOW, which the
-// launch path matches certification rows against. Empty means unknown (no such GPU row,
-// or an agent that reports none), and unknown filters nothing.
-func (s *Store) GPUDriverIdentity(ctx context.Context, hostID string, gpuIndex int) (string, error) {
-	if !isValidUUID(hostID) {
-		return "", nil
-	}
-	var identity *string
-	err := s.pool.QueryRow(ctx,
-		`SELECT driver_identity FROM gpus WHERE host_id = $1::uuid AND index = $2`,
-		hostID, gpuIndex).Scan(&identity)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("gpu driver identity: %w", err)
-	}
-	if identity == nil {
-		return "", nil
-	}
-	return *identity, nil
-}
-
 // CertsForRungs returns every fresh cert row this host+GPU holds for any of
 // rungIDs — the batch form of CertForRung, used by the launch path.
 //
@@ -401,6 +378,39 @@ func (s *Store) ResolveCertTarget(ctx context.Context, profileID, rungID string)
 		return CertTarget{Rung: lp.Rungs[0], LaunchProfileID: lp.ID}, nil
 	}
 	return s.certTargetForRung(ctx, profileID, "")
+}
+
+// ResolveFinalizeTarget is ResolveCertTarget for a cell that already ran. Its rung
+// may have left every launch profile since (and been retired), which must not lose
+// the verdict or leave the bench session running, so the session's own launch
+// profile stands in.
+func (s *Store) ResolveFinalizeTarget(ctx context.Context, sessionID, profileID, rungID string) (CertTarget, error) {
+	target, err := s.ResolveCertTarget(ctx, profileID, rungID)
+	if !errors.Is(err, ErrCertTargetOrphanRung) {
+		return target, err
+	}
+	sess, err := s.Get(ctx, sessionID)
+	if err != nil {
+		return CertTarget{}, fmt.Errorf("read cert session: %w", err)
+	}
+	if rungID == "" {
+		rungID = profileID
+	}
+	rung, err := s.GetStreamProfile(ctx, rungID)
+	if err != nil {
+		return CertTarget{}, err
+	}
+	// The caller names the rung, so check it is what this session encoded: a mixed-up
+	// id would file one cell's metrics under another rung.
+	if wire, _ := catalogToWire(rung.Codec); sess.Width != rung.Width || sess.Height != rung.Height ||
+		sess.FPS != rung.FPS || sess.Codec != wire {
+		return CertTarget{}, fmt.Errorf("%w: session %s did not run at rung %s", ErrCertTargetOrphanRung, sessionID, rungID)
+	}
+	target = CertTarget{Rung: rung}
+	if sess.ProfileID != nil {
+		target.LaunchProfileID = *sess.ProfileID
+	}
+	return target, nil
 }
 
 // certTargetForRung validates a rung id and resolves the launch profile to

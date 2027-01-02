@@ -25,6 +25,7 @@ func (f fakeMicSettings) MicCaptureEnabled(context.Context) (bool, error) {
 // grants. A request against a disabled/unwired gate is never an error — the
 // launch always succeeds; only the granted flag differs.
 func TestMicGrantMatrix(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		requestMic  bool
@@ -75,6 +76,7 @@ func TestMicGrantMatrix(t *testing.T) {
 // must never grant a mic (and must never fail the launch either — same
 // posture as every other best-effort read on the launch path).
 func TestMicGrantSettingsReadErrorFailsClosed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)

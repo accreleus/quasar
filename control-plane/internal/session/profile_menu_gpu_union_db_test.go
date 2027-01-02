@@ -18,6 +18,7 @@ import (
 // same host does not. The union still offers av1 — a busy or otherwise
 // non-preferred GPU is not dropped from the menu, only the free-slot term is.
 func TestProfileMenuUnionOverMixedGPUCodecSets(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	addGPU(t, pool, s.hostID, 1, 4)
@@ -56,6 +57,7 @@ func TestProfileMenuUnionOverMixedGPUCodecSets(t *testing.T) {
 // readiness-blocked, and the other GPU on the host does not report av1 — the
 // union must then exclude av1 with host_encoder_not_supported.
 func TestProfileMenuReadinessBlockedGPUDropsItsCodec(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	addGPU(t, pool, s.hostID, 1, 4)
@@ -91,6 +93,7 @@ func TestProfileMenuReadinessBlockedGPUDropsItsCodec(t *testing.T) {
 // TestProfileMenuGPUNullCodecsInheritsHost: a GPU that never reported its own
 // codecs inherits the host's set for the purpose of the union.
 func TestProfileMenuGPUNullCodecsInheritsHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	srv, authSvc, _ := newMetricsServer(t, pool)
@@ -117,6 +120,7 @@ func TestProfileMenuGPUNullCodecsInheritsHost(t *testing.T) {
 // comes only from its pinned home host, even when another online host in the
 // fleet advertises a codec the home host does not.
 func TestProfileMenuDerivedTileUnionLimitedToHomeHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	parent := seedSteamApp(t, pool, `{"image":"steam:1"}`)
@@ -154,6 +158,7 @@ func TestProfileMenuDerivedTileUnionLimitedToHomeHost(t *testing.T) {
 // capability never names a host or GPU in the response body a non-admin user
 // receives — only the stable reason code/message.
 func TestProfileMenuNonAdminBodyCarriesOnlyReasons(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	srv, authSvc, _ := newMetricsServer(t, pool)
@@ -191,6 +196,7 @@ func TestProfileMenuNonAdminBodyCarriesOnlyReasons(t *testing.T) {
 // set from LaunchApp.ManagedHome the same way launcher.go does. A plain app
 // must not be gated by a homes-only block.
 func TestProfileMenuReadinessHomesTermAppliesOnlyToManagedHomeApps(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	managedApp := seedSteamApp(t, pool, `{"image":"steam:1"}`)
@@ -230,6 +236,7 @@ func TestProfileMenuReadinessHomesTermAppliesOnlyToManagedHomeApps(t *testing.T)
 // not a bare "> 0" — a GPU whose total sits below the app's ask is excluded
 // even though it would satisfy a smaller app.
 func TestProfileMenuSlotsTermUsesTheAppsOwnEncodeSlots(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 1) // gpu 0: 1 slot total, below the app's ask
 	setGPUCodecsRaw(t, pool, s.hostID, 0, `["h264","h265","av1"]`)
@@ -260,6 +267,7 @@ func TestProfileMenuSlotsTermUsesTheAppsOwnEncodeSlots(t *testing.T) {
 // window the gate abstains, same as at launch — a block never turns into a
 // standing menu exclusion once its evidence goes stale.
 func TestProfileMenuStaleReadinessBlockDoesNotHideCodec(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	setGPUCodecsRaw(t, pool, s.hostID, 0, `["h264","h265","av1"]`)
@@ -286,6 +294,7 @@ func TestProfileMenuStaleReadinessBlockDoesNotHideCodec(t *testing.T) {
 // slots term outright, so it must not leak the host's wider set into the
 // union through NULL-codec inheritance.
 func TestProfileMenuZeroSlotGPUContributesNothing(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	setGPUCodecsRaw(t, pool, s.hostID, 0, `["h264","h265"]`)
@@ -311,6 +320,7 @@ func TestProfileMenuZeroSlotGPUContributesNothing(t *testing.T) {
 // to an H.264/HEVC host is not offered AV1 because an unselected host has it —
 // the launch could never place there, so the menu must not either.
 func TestProfileMenuUnionHonoursAppPlacement(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	hostB, _ := addHost(t, pool, "host-2", 4)
@@ -341,6 +351,7 @@ func TestProfileMenuUnionHonoursAppPlacement(t *testing.T) {
 // already lives on one host launches only there, so another host's AV1 is not
 // offered.
 func TestProfileMenuUnionHonoursTheManagedHomeOwner(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	managed := seedSteamApp(t, pool, `{"image":"steam:1"}`)
@@ -368,6 +379,7 @@ func TestProfileMenuUnionHonoursTheManagedHomeOwner(t *testing.T) {
 // recorded is unplaceable while its status still reads online, so its AV1 is not
 // offered (#656).
 func TestProfileMenuUnionSkipsADisconnectedHost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	hostB, _ := addHost(t, pool, "host-2", 4)

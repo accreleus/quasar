@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use super::super::console_plan::{self, ConsoleHost, DirectDisplay};
 use super::super::console_vt::ConsoleVt;
-use super::super::container::{AppDisplayMode, ContainerRuntime, LaunchParams, RunningContainer};
+use super::super::container::{
+    AppDisplayMode, ContainerRuntime, ContainerSpec, LaunchParams, RunningContainer,
+};
 use super::super::displaying::{self, Missing, ScanoutMode, Verdict};
 use super::super::metrics::SessionMetrics;
 use super::super::source::{spawn_observer, GenerationObservation};
@@ -184,6 +186,16 @@ fn failed(failure: Failure, reason: String) -> SessionEvent {
     SessionEvent::Failed(reason)
 }
 
+fn launch_desktop(
+    spec: &ContainerSpec,
+    home_root: &str,
+    params: &LaunchParams,
+) -> Result<RunningContainer, String> {
+    super::super::home::validate_nested_mounts(spec, home_root)
+        .and_then(|()| ContainerRuntime::from_env().run(spec, params))
+        .map_err(|e| format!("console desktop launch failed: {e:#}"))
+}
+
 /// Everything the session holds is a local here, released on return.
 fn run_until_end<F: Fn(SessionEvent)>(
     session_id: &str,
@@ -271,14 +283,9 @@ fn run_until_end<F: Fn(SessionEvent)>(
         launch_helper: None,
     };
     let mut observation = GenerationObservation::new();
-    let mut container = match ContainerRuntime::from_env().run(&spec, &params) {
+    let mut container = match launch_desktop(&spec, &cfg.home_root, &params) {
         Ok(container) => container,
-        Err(e) => {
-            return failed(
-                Failure::LaunchFailed,
-                format!("console desktop launch failed: {e:#}"),
-            )
-        }
+        Err(reason) => return failed(Failure::LaunchFailed, reason),
     };
     tracing::info!(
         output = %output.id,
@@ -478,6 +485,59 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    /// The engine is never asked: each launch stops at the mount or at the network name.
+    #[test]
+    fn nested_mount_is_validated_at_console_launch() {
+        crate::session::home::ENGINE_FOR_TEST.set(Some(crate::buildinfo::EngineIdentity {
+            engine: Some("podman".into()),
+            engine_version: None,
+            engine_mode: Some("rootless".into()),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let shared = homes.join("u/steam/.local/share/Steam");
+        std::fs::create_dir_all(&shared).unwrap();
+        let spec = ContainerSpec {
+            image: "desktop".into(),
+            network: Some("refused-by-the-test".into()),
+            mounts: vec![
+                format!("{}:/home/quasar:rw", homes.join("u/kde").display()),
+                format!("{}:/home/quasar/.local/share/Steam:rw", shared.display()),
+            ],
+            ..Default::default()
+        };
+        let launch = || {
+            let params = LaunchParams {
+                session_id: "console-nested",
+                wayland_display: "",
+                runtime_dir: "/nonexistent",
+                device_nodes: Vec::new(),
+                container_name: None,
+                nvidia_lib32_path: "",
+                display: AppDisplayMode {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                },
+                direct_display: None,
+                launch_helper: None,
+            };
+            launch_desktop(&spec, homes.to_str().unwrap(), &params)
+                .err()
+                .expect("the launch is refused")
+        };
+        let valid = launch();
+        assert!(!valid.contains("shared library folder"), "{valid}");
+
+        std::fs::remove_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(dir.path(), &shared).unwrap();
+        assert_eq!(
+            launch(),
+            "console desktop launch failed: the shared library folder .local/share/Steam is not \
+             usable on this host"
+        );
     }
 
     #[test]

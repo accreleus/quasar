@@ -101,6 +101,7 @@ func silent(t *testing.T, ch <-chan RelayFrame) {
 // #1116: host A's agent names a session placed on host B. B's browser gets nothing, A's own
 // session still relays, and B's agent relays its own.
 func TestAgentSignalingForAnotherHostsSessionIsNotRelayed(t *testing.T) {
+	t.Parallel()
 	f := newSignalingFixture(t)
 	wsA, hostA := f.connect(t, "sig-owner-a")
 	wsB, hostB := f.connect(t, "sig-owner-b")
@@ -125,6 +126,7 @@ func TestAgentSignalingForAnotherHostsSessionIsNotRelayed(t *testing.T) {
 // An addressed frame (amendment 111 R5) is behind the same placement check: host A naming host
 // B's session and its socket's real attachment id delivers nothing.
 func TestAddressedFrameForAnotherHostsSessionIsNotDelivered(t *testing.T) {
+	t.Parallel()
 	f := newSignalingFixture(t)
 	wsA, hostA := f.connect(t, "sig-addr-a")
 	wsB, hostB := f.connect(t, "sig-addr-b")
@@ -157,6 +159,7 @@ func TestAddressedFrameForAnotherHostsSessionIsNotDelivered(t *testing.T) {
 // owned id passes the placement query. The relay keys its buffers on the raw string, and Forget
 // evicts only the canonical one, so none may reach it.
 func TestNonCanonicalSpellingsOfAnOwnedSessionAreRefused(t *testing.T) {
+	t.Parallel()
 	f := newSignalingFixture(t)
 	wsA, hostA := f.connect(t, "sig-spell-a")
 	sess := f.seedSession(t, hostA)
@@ -190,6 +193,7 @@ func countingOwners(placed bool, err error, log *slog.Logger) (*signalingOwners,
 }
 
 func TestSignalingOwnersCacheHitAndRefusalWindow(t *testing.T) {
+	t.Parallel()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	o, calls, _ := countingOwners(true, nil, log)
 	for i := 0; i < 3; i++ {
@@ -216,6 +220,7 @@ func TestSignalingOwnersCacheHitAndRefusalWindow(t *testing.T) {
 
 // A non-canonical id is refused before any lookup: the placement query would accept it.
 func TestSignalingOwnersRefuseNonCanonicalIDsWithoutALookup(t *testing.T) {
+	t.Parallel()
 	o, calls, _ := countingOwners(true, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	for _, id := range []string{"", "not-a-uuid", strings.ToUpper(canonicalSession), strings.ReplaceAll(canonicalSession, "-", "")} {
 		if o.allows(context.Background(), id) {
@@ -243,6 +248,7 @@ func (e *failureEvents) AgentSignalingFailure(context.Context, string, string, b
 // one lookup (the read loop blocks once per window, not once per frame), the next window looks up
 // again, and the log is throttled.
 func TestSignalingLookupFailureDropsTheBurstWithOneLookup(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	ev := &failureEvents{}

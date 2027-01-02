@@ -27,6 +27,7 @@ func doBody(t *testing.T, method, url, bearer, body string) (*http.Response, []b
 }
 
 func TestHostWebTransportEndpoint(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, userTok := overrideServer(t, pool)
 	ctx := context.Background()
@@ -135,6 +136,7 @@ func TestHostWebTransportEndpoint(t *testing.T) {
 
 // A report that never mentioned WebTransport reads back as not reported.
 func TestHostWebTransportNeverReported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	var hostID string
@@ -154,6 +156,7 @@ func TestHostWebTransportNeverReported(t *testing.T) {
 
 // transports without webtransport is "reported" only to the agent; the admin read says null.
 func TestHostWebTransportWebRTCOnlyReadsAsNotReported(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, adminTok, _, _ := overrideServer(t, pool)
 	var hostID string

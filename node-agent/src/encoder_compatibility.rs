@@ -14,11 +14,13 @@ pub(crate) const REMEDIATION: &str = "NVIDIA 610.57.04 has been validated for Vu
 
 pub(crate) const VULKAN_ENCODE_CHECK_ID: &str = "nvidia_vulkan_encode_compatibility";
 
-/// NVIDIA driver 620.70.06 corrupts the heap under every Vulkan video encoder and the
-/// process aborts at encoder teardown (#1783). Exact version only: the lab reproduced
-/// this one build, so no range.
-pub(crate) fn vulkan_encode_blocked(nvidia_driver: &str) -> bool {
-    nvidia_driver.trim() == "620.70.06"
+/// Drivers with a recorded Vulkan video encode fault that excludes the whole
+/// Vulkan encode path on NVIDIA (amendment 112, #1793). Empty on GStreamer
+/// 1.28.10+: NVIDIA 620.70.06 was excluded on 1.28.8 (#1783) before upstream
+/// commit `ad4775afa2` (explicit encode feedback flags) shipped in 1.28.10.
+/// Exact version entries only if a future driver requires exclusion.
+pub(crate) fn vulkan_encode_blocked(_nvidia_driver: &str) -> bool {
+    false
 }
 
 /// Per-GPU Vulkan encode exclusion (#1793, amendment 112): true when this GPU's
@@ -228,5 +230,19 @@ mod tests {
         // The host-wide fold still excludes AV1 host-wide — the readiness check is
         // unchanged by the per-GPU classification.
         assert_eq!(inspect(root), Av1Compatibility::KnownCorrupt);
+    }
+
+    #[test]
+    fn nvidia_620_70_06_is_not_vulkan_encode_excluded_on_gst_1_28_10() {
+        assert!(!vulkan_encode_blocked("620.70.06"));
+        assert!(!vulkan_encode_blocked("620.70.06\n"));
+        assert!(!vulkan_encode_excluded_for_gpu(
+            GpuVendor::Nvidia,
+            Some("620.70.06")
+        ));
+        assert!(!vulkan_encode_excluded_for_gpu(
+            GpuVendor::Amd,
+            Some("620.70.06")
+        ));
     }
 }

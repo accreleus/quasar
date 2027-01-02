@@ -149,6 +149,7 @@ func appIDs(items []map[string]any) []string {
 // and the rail is STILL empty, because recently_added is a filler for a user with
 // history, not a fallback rail for a user without one.
 func TestHighlightsEmptyHistoryIsEmptyRail(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 	f.seedApp(t, "brand-new-a", now.Add(-time.Hour))
@@ -167,6 +168,7 @@ func TestHighlightsEmptyHistoryIsEmptyRail(t *testing.T) {
 // session_started_at; every other reason leaves BOTH null. Both keys are always
 // present (the contract has them in `required`), so absent is a failure too.
 func TestHighlightsLiveCarriesSessionFields(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -219,6 +221,7 @@ func TestHighlightsLiveCarriesSessionFields(t *testing.T) {
 // appears exactly once, as live. This is the duplicate case the spec's §4 item 7
 // left open and the contract closed.
 func TestHighlightsOneCardPerApp(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -255,6 +258,7 @@ func TestHighlightsOneCardPerApp(t *testing.T) {
 // entitled + enabled predicate resurrects a revoked title onto the user's home
 // page with its play time attached.
 func TestHighlightsExcludesRevokedEntitlement(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -322,6 +326,7 @@ func TestHighlightsExcludesRevokedEntitlement(t *testing.T) {
 // same pair GET /v1/apps applies. An admin disabling an app takes it off the rail
 // too.
 func TestHighlightsDisabledAppExcluded(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -347,6 +352,7 @@ func TestHighlightsDisabledAppExcluded(t *testing.T) {
 // validation_failed. Out-of-range is refused rather than clamped — a caller asking
 // for a year has a wrong idea about the surface and should be told.
 func TestHighlightsWindowDaysBounds(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 
 	for _, q := range []string{"?window_days=1", "?window_days=90", "?window_days=7", ""} {
@@ -373,6 +379,7 @@ func TestHighlightsWindowDaysBounds(t *testing.T) {
 // 90-day window the older-but-longer session wins most_played; with the default
 // 7-day window it is out of scope and the recent one wins.
 func TestHighlightsWindowDaysNarrowsMostPlayed(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -405,6 +412,7 @@ func TestHighlightsWindowDaysNarrowsMostPlayed(t *testing.T) {
 //     open-ended one: it is clamped to 24 h rather than counting the days since it
 //     was abandoned.
 func TestHighlightsPlaySecondsClampAndFailedExclusion(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -461,6 +469,7 @@ func TestHighlightsPlaySecondsClampAndFailedExclusion(t *testing.T) {
 // TestHighlightsAtMostFive: more qualifying apps than slots yields exactly five,
 // and the maxItems in the contract holds.
 func TestHighlightsAtMostFive(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -490,6 +499,7 @@ func TestHighlightsAtMostFive(t *testing.T) {
 // live → most_played → resume → recently_added, one card per app, and
 // recently_added filling the remaining slots only because history exists.
 func TestHighlightsReasonPriority(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	now := time.Now()
 
@@ -543,6 +553,7 @@ func TestHighlightsReasonPriority(t *testing.T) {
 
 // TestHighlightsRequiresAuth: no bearer is 401, not an empty rail.
 func TestHighlightsRequiresAuth(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	resp, _ := getReq(t, f.srvURL+"/v1/me/highlights", "")
 	if resp.StatusCode != http.StatusUnauthorized {
@@ -555,6 +566,7 @@ func TestHighlightsRequiresAuth(t *testing.T) {
 // parameter, so this is structural — but it is the property that structure exists
 // to provide, so it is asserted.
 func TestHighlightsAreCallerScoped(t *testing.T) {
+	t.Parallel()
 	f := newHighlightsFixture(t)
 	ctx := context.Background()
 	now := time.Now()

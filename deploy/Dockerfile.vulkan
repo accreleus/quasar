@@ -793,7 +793,52 @@ FROM ${TOOLCHAIN_IMAGE} AS build
 # The feature is safe in the vendor-neutral image: the binary links libgstcuda-1.0.so.0
 # (DT_NEEDED, shipped in /opt/gst), and libgstcuda needs no libcuda, so the same binary
 # starts and runs on an AMD/Intel or driver-less host (#927).
-COPY node-agent /src/node-agent
+#
+# Re-declared per stage: a global ARG is empty here without it, and the test below
+# then silently drops --features cuda (image-contract.json asserts the symbol).
+ARG CUDA_ENABLE
+
+# Dependency pre-build layer (#10a): copy only workspace manifests + build.rs so
+# third-party crates (~374 entries) compile once per Cargo.lock/feature change and
+# stay cached across node-agent source edits (both locally and via registry cache).
+COPY node-agent/Cargo.toml node-agent/Cargo.lock node-agent/build.rs /src/node-agent/
+COPY node-agent/crates/quasar-runtime/Cargo.toml /src/node-agent/crates/quasar-runtime/
+COPY node-agent/crates/quasar-recovery/Cargo.toml /src/node-agent/crates/quasar-recovery/
+COPY node-agent/crates/quasar-launch-watch/Cargo.toml /src/node-agent/crates/quasar-launch-watch/
+COPY node-agent/crates/quasar-launch-helper/Cargo.toml /src/node-agent/crates/quasar-launch-helper/
+COPY node-agent/crates/gst-pyrowave/Cargo.toml /src/node-agent/crates/gst-pyrowave/
+RUN --mount=type=cache,id=quasar-cargo-registry,target=/opt/cargo/registry,sharing=private \
+    set -eu \
+    && cd /src/node-agent \
+    && mkdir -p src crates/quasar-runtime/src crates/quasar-recovery/src \
+                crates/quasar-launch-watch/src crates/quasar-launch-helper/src \
+                crates/gst-pyrowave/src \
+    && printf '' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf '' > crates/quasar-runtime/src/lib.rs \
+    && printf '' > crates/quasar-recovery/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/quasar-recovery/src/main.rs \
+    && printf '' > crates/quasar-launch-watch/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/quasar-launch-helper/src/main.rs \
+    && printf '' > crates/gst-pyrowave/src/lib.rs \
+    && awk ' \
+         function flush() { if (sec!="") { p=(path!="" ? path : (sec=="bench" ? "benches/" name ".rs" : "tests/" name ".rs")); if (p!="") print p } sec=""; name=""; path="" } \
+         /^\[/ { flush(); if ($0 ~ /^\[\[bench\]\]/) sec="bench"; else if ($0 ~ /^\[\[test\]\]/) sec="test"; next } \
+         sec!="" && /^name[[:space:]]*=/ { s=$0; sub(/^[^"]*"/, "", s); sub(/".*/, "", s); name=s } \
+         sec!="" && /^path[[:space:]]*=/ { s=$0; sub(/^[^"]*"/, "", s); sub(/".*/, "", s); path=s } \
+         END { flush() } \
+       ' Cargo.toml | while IFS= read -r p; do \
+         mkdir -p "$(dirname "$p")" && printf 'fn main() {}\n' > "$p"; \
+       done \
+    && cargo build --release --locked \
+        -p quasar-node-agent -p gst-plugin-pyrowave \
+        $( [ "$CUDA_ENABLE" = "1" ] && echo --features quasar-node-agent/cuda ) \
+    && cargo clean --release --workspace \
+    && rm -rf src crates/quasar-runtime/src crates/gst-pyrowave/src
+
+COPY node-agent/src /src/node-agent/src
+COPY node-agent/crates/quasar-runtime /src/node-agent/crates/quasar-runtime
+COPY node-agent/crates/gst-pyrowave /src/node-agent/crates/gst-pyrowave
 
 # Build identity (#107): node-agent/build.rs bakes SOURCE_COMMIT and QUASAR_VERSION
 # into the binary, which reports them on `register` (agent-api.md) and logs them at
@@ -806,12 +851,10 @@ COPY node-agent /src/node-agent
 # runtime stage, beside the org.quasar.built.at label.
 ARG SOURCE_COMMIT=unknown
 ARG QUASAR_VERSION=
-# Re-declared per stage: a global ARG is empty here without it, and the test below
-# then silently drops --features cuda (image-contract.json asserts the symbol).
-ARG CUDA_ENABLE
 # The pyrowaveenc plugin (#1056) builds in the same invocation, so the two share one
 # feature resolution and one compile of the gstreamer-rs crates.
-RUN cd /src/node-agent \
+RUN --mount=type=cache,id=quasar-cargo-registry,target=/opt/cargo/registry,sharing=private \
+    cd /src/node-agent \
     && QUASAR_SOURCE_COMMIT="${SOURCE_COMMIT}" \
        QUASAR_VERSION="${QUASAR_VERSION}" cargo build --release --locked \
         -p quasar-node-agent -p gst-plugin-pyrowave \
@@ -824,10 +867,48 @@ RUN cd /src/node-agent \
 # libc, so it is a static musl binary, built like deploy/Dockerfile.recovery on the same
 # digest-pinned rust:1.100.1-alpine. The runtime stage ships it beside the agent, which
 # copies it into its runtime dir for sessions to mount.
+#
+# Isolated inputs (#10a): copy only the workspace manifests and the two crates this
+# binary depends on (quasar-launch-helper + quasar-launch-watch), so edits under
+# node-agent/src or other crates never invalidate this stage.
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS launch-helper
 RUN apk add --no-cache musl-dev
-COPY node-agent /src/node-agent
-RUN cd /src/node-agent \
+COPY node-agent/Cargo.toml node-agent/Cargo.lock /src/node-agent/
+COPY node-agent/crates/quasar-runtime/Cargo.toml /src/node-agent/crates/quasar-runtime/
+COPY node-agent/crates/quasar-recovery/Cargo.toml /src/node-agent/crates/quasar-recovery/
+COPY node-agent/crates/quasar-launch-watch/Cargo.toml /src/node-agent/crates/quasar-launch-watch/
+COPY node-agent/crates/quasar-launch-helper/Cargo.toml /src/node-agent/crates/quasar-launch-helper/
+COPY node-agent/crates/gst-pyrowave/Cargo.toml /src/node-agent/crates/gst-pyrowave/
+RUN --mount=type=cache,id=quasar-musl-cargo-registry,target=/usr/local/cargo/registry,sharing=private \
+    set -eu \
+    && cd /src/node-agent \
+    && mkdir -p src crates/quasar-runtime/src crates/quasar-recovery/src \
+                crates/quasar-launch-watch/src crates/quasar-launch-helper/src \
+                crates/gst-pyrowave/src \
+    && printf '' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf '' > crates/quasar-runtime/src/lib.rs \
+    && printf '' > crates/quasar-recovery/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/quasar-recovery/src/main.rs \
+    && printf '' > crates/quasar-launch-watch/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/quasar-launch-helper/src/main.rs \
+    && printf '' > crates/gst-pyrowave/src/lib.rs \
+    && awk ' \
+         function flush() { if (sec!="") { p=(path!="" ? path : (sec=="bench" ? "benches/" name ".rs" : "tests/" name ".rs")); if (p!="") print p } sec=""; name=""; path="" } \
+         /^\[/ { flush(); if ($0 ~ /^\[\[bench\]\]/) sec="bench"; else if ($0 ~ /^\[\[test\]\]/) sec="test"; next } \
+         sec!="" && /^name[[:space:]]*=/ { s=$0; sub(/^[^"]*"/, "", s); sub(/".*/, "", s); name=s } \
+         sec!="" && /^path[[:space:]]*=/ { s=$0; sub(/^[^"]*"/, "", s); sub(/".*/, "", s); path=s } \
+         END { flush() } \
+       ' Cargo.toml | while IFS= read -r p; do \
+         mkdir -p "$(dirname "$p")" && printf 'fn main() {}\n' > "$p"; \
+       done \
+    && cargo build --release --locked -p quasar-launch-helper \
+    && cargo clean --release --workspace \
+    && rm -rf crates/quasar-launch-watch/src crates/quasar-launch-helper/src
+COPY node-agent/crates/quasar-launch-watch /src/node-agent/crates/quasar-launch-watch
+COPY node-agent/crates/quasar-launch-helper /src/node-agent/crates/quasar-launch-helper
+RUN --mount=type=cache,id=quasar-musl-cargo-registry,target=/usr/local/cargo/registry,sharing=private \
+    cd /src/node-agent \
     && cargo build --release --locked -p quasar-launch-helper \
     && install -Dm0755 target/release/quasar-launch-helper /out/quasar-launch-helper
 

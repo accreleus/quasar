@@ -329,45 +329,6 @@ func (s *Store) CreateControlPlaneAttempt(ctx context.Context, in NewControlPlan
 	return s.Attempt(ctx, id)
 }
 
-// OpenControlPlaneAttempt returns the open control-plane attempt and the
-// source_commit of the release it is moving to — what this binary's own
-// identity is compared against on boot. The commit is empty when the attempt
-// names no release row.
-func (s *Store) OpenControlPlaneAttempt(ctx context.Context) (Attempt, string, error) {
-	var commit *string
-	var a Attempt
-	var requested, previous []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT `+attemptColumns+`, r.source_commit
-		  FROM platform_apply_attempts a
-		  LEFT JOIN hosts h ON h.id = a.host_id
-		  LEFT JOIN platform_releases r ON r.id = a.release_id
-		 WHERE a.target = 'control_plane' AND a.state NOT IN `+terminalStatesSQL+`
-		 ORDER BY a.created_at DESC LIMIT 1
-	`).Scan(&a.ID, &a.RunID, &a.Kind, &a.Target, &a.HostID, &a.NodeName,
-		&a.ReleaseID, &requested, &previous, &a.State, &a.Reason, &a.SessionsRemaining,
-		&a.Force, &a.Output, &a.RequestedBy, &a.CreatedAt, &a.StartedAt, &a.FinishedAt,
-		&a.PreUpdateDump, &commit)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Attempt{}, "", ErrAttemptNotFound
-	}
-	if err != nil {
-		return Attempt{}, "", fmt.Errorf("read open control-plane attempt: %w", err)
-	}
-	a.RequestedDigests = make([]ComponentDigest, 0)
-	a.PreviousDigests = make([]PreviousDigest, 0)
-	if len(requested) > 0 {
-		_ = json.Unmarshal(requested, &a.RequestedDigests)
-	}
-	if len(previous) > 0 {
-		_ = json.Unmarshal(previous, &a.PreviousDigests)
-	}
-	if commit == nil {
-		return a, "", nil
-	}
-	return a, *commit, nil
-}
-
 // SetCordonedHosts records what the run found before it cordoned. Persisted,
 // not held in memory: the run's first target restarts this process (migration
 // 0076).

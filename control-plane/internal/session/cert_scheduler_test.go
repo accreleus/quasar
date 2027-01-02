@@ -16,6 +16,7 @@ const budget60fps = 1000.0 / 60.0
 // --- DeriveVerdict unit tests (pure, always run) --------------------------------
 
 func TestDeriveVerdict_ok(t *testing.T) {
+	t.Parallel()
 	// p95 within 70% of budget, FPS on target, drops clean.
 	verdict := DeriveVerdict(10.0, budget60fps, 60.0, 60.0, 0.0)
 	if verdict != VerdictOK {
@@ -24,6 +25,7 @@ func TestDeriveVerdict_ok(t *testing.T) {
 }
 
 func TestDeriveVerdict_capped(t *testing.T) {
+	t.Parallel()
 	// p95 above 70% threshold but still below budget → capped.
 	// certThreshold * 16.667 ≈ 11.667 ms; p95=14 is above threshold, below budget.
 	verdict := DeriveVerdict(14.0, budget60fps, 60.0, 60.0, 0.0)
@@ -33,6 +35,7 @@ func TestDeriveVerdict_capped(t *testing.T) {
 }
 
 func TestDeriveVerdict_unsafe_p95(t *testing.T) {
+	t.Parallel()
 	// p95 over the frame budget → unsafe.
 	verdict := DeriveVerdict(20.0, budget60fps, 60.0, 60.0, 0.0)
 	if verdict != VerdictUnsafe {
@@ -41,6 +44,7 @@ func TestDeriveVerdict_unsafe_p95(t *testing.T) {
 }
 
 func TestDeriveVerdict_unsafe_byFPS(t *testing.T) {
+	t.Parallel()
 	// p95 fine but FPS materially below target with high drops → unsafe.
 	verdict := DeriveVerdict(10.0, budget60fps, 40.0, 60.0, 0.10)
 	if verdict != VerdictUnsafe {
@@ -49,6 +53,7 @@ func TestDeriveVerdict_unsafe_byFPS(t *testing.T) {
 }
 
 func TestDeriveVerdict_unsafe_highDrops(t *testing.T) {
+	t.Parallel()
 	// Drop rate alone above 5% → unsafe even if FPS looks ok.
 	verdict := DeriveVerdict(10.0, budget60fps, 59.0, 60.0, 0.06)
 	if verdict != VerdictUnsafe {
@@ -57,6 +62,7 @@ func TestDeriveVerdict_unsafe_highDrops(t *testing.T) {
 }
 
 func TestDeriveVerdict_ok_lowDrops(t *testing.T) {
+	t.Parallel()
 	// Drop rate at exactly 1% should still be ok (boundary).
 	verdict := DeriveVerdict(10.0, budget60fps, 60.0, 60.0, 0.01)
 	if verdict != VerdictOK {
@@ -67,6 +73,7 @@ func TestDeriveVerdict_ok_lowDrops(t *testing.T) {
 // --- lowerProfileRung unit tests (pure, always run) -----------------------------
 
 func TestLowerProfileRung(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -112,6 +119,7 @@ func certCap(t *testing.T, store *Store, hostID string, gpu int, chainID, rungID
 }
 
 func TestCertCapRung_noCert(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -124,6 +132,7 @@ func TestCertCapRung_noCert(t *testing.T) {
 }
 
 func TestCertCapRung_okNoCap(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -141,6 +150,7 @@ func TestCertCapRung_okNoCap(t *testing.T) {
 // TestCertCapRung_unsafeCaps is the SPT-06 no-regression case: the h264 behaviour
 // the cap shipped with still fires, unchanged, on today's single-rung data.
 func TestCertCapRung_unsafeCaps(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -167,6 +177,7 @@ func TestCertCapRung_unsafeCaps(t *testing.T) {
 // Pre-0041 both directions were wrong, because certCapProfile looked the verdict
 // up by launch-profile id and got whichever row the bench happened to write.
 func TestCertCapRung_isCodecScoped(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -214,6 +225,7 @@ func TestCertCapRung_isCodecScoped(t *testing.T) {
 // one query spanning both the selected chain's rungs and the cap target's, with
 // the ranking left to pickCert.
 func TestCertsForRungs_batchAcrossChains(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 4)
@@ -245,6 +257,7 @@ func TestCertsForRungs_batchAcrossChains(t *testing.T) {
 // --- certRunManager unit tests (pure, always run) --------------------------------
 
 func TestCertRunManager_startAndGet(t *testing.T) {
+	t.Parallel()
 	m := newCertRunManager()
 
 	// Start a run.
@@ -282,6 +295,7 @@ func TestCertRunManager_startAndGet(t *testing.T) {
 }
 
 func TestCertRunManager_completeAndFail(t *testing.T) {
+	t.Parallel()
 	m := newCertRunManager()
 
 	run, _ := m.Start("host-a", 4)
@@ -318,6 +332,7 @@ func TestCertRunManager_completeAndFail(t *testing.T) {
 // host's run reaches a terminal state, starting a new run for that SAME host must
 // evict the old terminal run from `runs` rather than let it accumulate forever.
 func TestCertRunManager_StartEvictsPriorTerminalRunForHost(t *testing.T) {
+	t.Parallel()
 	m := newCertRunManager()
 
 	run1, ok := m.Start("host-1", 4)
@@ -362,6 +377,7 @@ func TestCertRunManager_StartEvictsPriorTerminalRunForHost(t *testing.T) {
 // a host that never starts another run would otherwise leak its last run
 // forever).
 func TestCertRunManager_StartSweepsExpiredTerminalRuns(t *testing.T) {
+	t.Parallel()
 	m := newCertRunManager()
 
 	stale, ok := m.Start("host-stale", 2)
@@ -389,6 +405,7 @@ func TestCertRunManager_StartSweepsExpiredTerminalRuns(t *testing.T) {
 // TestCertRunManager_RunningNeverPruned confirms the sweep never touches an
 // in-flight run regardless of age (only terminal runs with EndedAt set qualify).
 func TestCertRunManager_RunningNeverPruned(t *testing.T) {
+	t.Parallel()
 	m := newCertRunManager()
 
 	running, ok := m.Start("host-running", 2)

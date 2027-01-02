@@ -97,6 +97,8 @@ function server() {
   return s;
 }
 
+const loggedOut = vi.fn();
+
 function Auth({ children, token = "tok" }: { children: ReactNode; token?: string }) {
   const [status, setStatus] = useState<AuthContextValue["status"]>("authenticated");
   const value: AuthContextValue = {
@@ -107,7 +109,10 @@ function Auth({ children, token = "tok" }: { children: ReactNode; token?: string
     sessionExpired: false,
     login: async () => setStatus("authenticated"),
     claim: vi.fn(),
-    logout: async () => setStatus("unauthenticated"),
+    logout: async (opts) => {
+      loggedOut(opts);
+      setStatus("unauthenticated");
+    },
   };
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
@@ -327,6 +332,7 @@ describe("PairDevicePage", () => {
     await open();
 
     await click("Sign in again");
+    expect(loggedOut).toHaveBeenLastCalledWith({ hereOnly: true }); // a stream in another tab goes on
     expect(window.location.pathname).toBe("/login");
     s.start = null;
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });

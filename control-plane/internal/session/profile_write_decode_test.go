@@ -23,6 +23,7 @@ import (
 // unknown field. A misspelt field name is a client bug; answering 200 to a write
 // that changed nothing is worse than answering 400.
 func TestProfileWritesRejectUnknownFields(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, userTok := newProfileAdminServer(t, pool)
 	seedChain(t, pool, "unk", []chainRung{
@@ -113,6 +114,7 @@ func TestProfileWritesRejectUnknownFields(t *testing.T) {
 // it an admin-authenticated caller could make the control plane buffer an
 // arbitrarily large body before any validation ran.
 func TestProfileWriteRejectsOversizedBody(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 
@@ -132,6 +134,7 @@ func TestProfileWriteRejectsOversizedBody(t *testing.T) {
 // carries; the handler ignores them, and they stay writable only through the
 // admin-gated PATCH /v1/admin/profile-policy.
 func TestProfilePreferencesAcceptsFullContractBody(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, userTok := newProfileAdminServer(t, pool)
 

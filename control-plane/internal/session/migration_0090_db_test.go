@@ -10,6 +10,7 @@ import (
 )
 
 func TestMigration0090PreservesLegacyLocations(t *testing.T) {
+	t.Parallel()
 	url := scratchDB(t)
 	m := newMigrator(t, url)
 	migrateTo(t, m, 86)
@@ -63,6 +64,7 @@ func TestMigration0090PreservesLegacyLocations(t *testing.T) {
 }
 
 func TestMigration0090HeldClaimCannotCascadeAway(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)
@@ -101,6 +103,7 @@ func TestMigration0090HeldClaimCannotCascadeAway(t *testing.T) {
 }
 
 func TestMigration0090HostDeleteRetainsConflict(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 2)
 	appID := seedManagedApp(t, pool, `{}`)

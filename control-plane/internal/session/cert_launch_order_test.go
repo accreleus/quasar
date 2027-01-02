@@ -34,6 +34,7 @@ func launchCertRow(hostID, profileID, rungID string, bitrate int, verdict string
 // SPT-06 shipped, through the reordered launch path, on the data every deployment
 // actually has (one h264 rung per chain).
 func TestLaunchCertCapStillCapsH264(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -87,6 +88,7 @@ func TestLaunchCertCapStillCapsH264(t *testing.T) {
 // indistinguishable from an h264 verdict — so this launch was silently downgraded
 // to 720p60 on the strength of a measurement of a codec it was not going to use.
 func TestLaunchCertCapIgnoresOtherCodecsRung(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -122,6 +124,7 @@ func TestLaunchCertCapIgnoresOtherCodecsRung(t *testing.T) {
 // means no cap. Paired with the test above it separates "not capped because the
 // cert was scoped away" from "never caps anything".
 func TestLaunchCertCapUncertifiedIsOptimistic(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, _ := seed1080pApp(t, pool)
 	store := NewStore(pool)
@@ -145,6 +148,7 @@ func TestLaunchCertCapUncertifiedIsOptimistic(t *testing.T) {
 // resolved rung changes nothing. The rung still resolves (the walk is not
 // conditional on the cap), which is what makes the reorder safe.
 func TestLaunchCertCapSkippedForAdmin(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	userID, appID, hostID := seed1080pApp(t, pool)
 	store := NewStore(pool)

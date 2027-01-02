@@ -428,8 +428,8 @@ func (e *Ensurer) EnsureAll(ctx context.Context) error {
 }
 
 // EnsureImage is EnsureAll narrowed to one image (the P3 install/update path).
-// A lazy adoption resolves to nothing (installedNonLazy excludes it), so a lazy
-// install and a lazy update need no separate code path.
+// A lazy adoption resolves to nothing (requiredImagesForHost excludes it), so a
+// lazy install and a lazy update need no separate code path.
 func (e *Ensurer) EnsureImage(_ context.Context, imageID string) {
 	if e.disp == nil || imageID == "" {
 		return

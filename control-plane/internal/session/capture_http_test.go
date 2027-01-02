@@ -61,6 +61,7 @@ func runningSessionFor(t *testing.T, pool *pgxpool.Pool, store *Store) string {
 // TestArmCaptureAccepted: the happy path. 202 with the minted join key, and the
 // command that reached the agent carries that same id plus a bounded budget.
 func TestArmCaptureAccepted(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	disp := newFakeDispatcher(true)
 	srv, authSvc, store := newCaptureServer(t, pool, disp)
@@ -105,6 +106,7 @@ func TestArmCaptureAccepted(t *testing.T) {
 // TestArmCaptureAckFailures: each documented nack, and the silence that means an
 // old agent, becomes its own status code.
 func TestArmCaptureAckFailures(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		ackErr  string
@@ -150,6 +152,7 @@ func TestArmCaptureAckFailures(t *testing.T) {
 // TestArmCaptureNotRunning / unknown session / non-admin — the three refusals that
 // never reach the agent.
 func TestArmCaptureGates(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	disp := newFakeDispatcher(true)
 	srv, authSvc, store := newCaptureServer(t, pool, disp)
@@ -200,6 +203,7 @@ func TestArmCaptureGates(t *testing.T) {
 // flight — that is the signal, not an error — then 200 with the agent's payload
 // verbatim once the diag.* event lands. The bundle carries it too.
 func TestReadCapture404ThenPresent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	disp := newFakeDispatcher(true)
 	srv, authSvc, store := newCaptureServer(t, pool, disp)
@@ -278,6 +282,7 @@ func TestReadCapture404ThenPresent(t *testing.T) {
 // TestBundleCapturesAlwaysAnArray: a session with no captures still carries the
 // key as [], so a consumer can iterate without a presence check.
 func TestBundleCapturesAlwaysAnArray(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newCaptureServer(t, pool, newFakeDispatcher(true))
 	sid := runningSessionFor(t, pool, store)

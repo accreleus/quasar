@@ -49,6 +49,7 @@ func (h *harness) assetsPresent(t *testing.T, appID string) Record {
 // An appid-resolved row is fetched again by its appid; nothing is searched and
 // the row keeps everything but its (identical, content-addressed) asset names.
 func TestSweepRefetchesMissingFilesOfAnAppidMatch(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -89,6 +90,7 @@ func TestSweepRefetchesMissingFilesOfAnAppidMatch(t *testing.T) {
 // A title-matched row is fetched again by its stored provider ref, never by a
 // new search: the match was already decided.
 func TestSweepRefetchesMissingFilesOfATitleMatchByItsRef(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{
 		results: map[string][]Candidate{"Hades": {{Ref: "h1", Name: "Hades"}}},
@@ -114,6 +116,7 @@ func TestSweepRefetchesMissingFilesOfATitleMatchByItsRef(t *testing.T) {
 // An admin's locked choice is fetched again by its ref and stays locked and
 // manual: repairing a file is not re-matching.
 func TestSweepRefetchesALockedChoiceAndKeepsItLocked(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{art: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -137,6 +140,7 @@ func TestSweepRefetchesALockedChoiceAndKeepsItLocked(t *testing.T) {
 // An upload has no provider reference: nothing can fetch it again, so the row
 // is left exactly as it is and nothing is asked of the provider.
 func TestSweepLeavesAMissingUploadAlone(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{}
 	h := newHarness(t, pool, fp)
@@ -162,6 +166,7 @@ func TestSweepLeavesAMissingUploadAlone(t *testing.T) {
 // A provider outage while repairing changes nothing: the row and its names stay,
 // and the next sweep tries again.
 func TestSweepRepairIsRetriedAfterAProviderError(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -188,6 +193,7 @@ func TestSweepRepairIsRetriedAfterAProviderError(t *testing.T) {
 // A file that cannot be checked is not a missing file: the sweep must not fetch
 // it again or rewrite the row on a stat error other than not-exist.
 func TestSweepDoesNotRefetchAFileItCannotCheck(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)
@@ -213,6 +219,7 @@ func TestSweepDoesNotRefetchAFileItCannotCheck(t *testing.T) {
 // is a plain file, so every look fails with ENOTDIR) warns ONCE per sweep —
 // one warning for all the apps it touches, not one per app (#734).
 func TestSweepLogsUncheckableFilesOnce(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	fp := &fakeProvider{artByExternal: map[string]Candidate{}}
 	h := newHarness(t, pool, fp)

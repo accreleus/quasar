@@ -41,6 +41,7 @@ paths = [
     '''scripts/validate/stream/pack\.test\.mjs$''',
     '''scripts/validate/stream/run\.test\.mjs$''',
     '''web/src/pages/app/account/DeviceCard\.test\.tsx$''',
+    '''control-plane/internal/session/launch_idempotency_db_test\.go$''',
 ]
 
 # --- test harness and deploy fixtures --------------------------------------

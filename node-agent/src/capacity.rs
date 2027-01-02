@@ -2777,8 +2777,9 @@ stepping\t: 2
         );
     }
 
-    /// #1793 / amendment 112: `capacity.gpus[].vulkan_encode_excluded` is per GPU,
-    /// derived from the agent's own compatibility table for the driver loaded now.
+    /// #1793 / amendment 112: `capacity.gpus[].vulkan_encode_excluded` is derived
+    /// per GPU from the agent's compatibility table and omitted on the wire when
+    /// false. On GStreamer 1.28.10+, NVIDIA 620.70.06 is no longer excluded (#1783).
     #[test]
     fn vulkan_encode_excluded_is_reported_per_gpu_from_compatibility_table() {
         let dir = tempfile::tempdir().unwrap();
@@ -2816,17 +2817,20 @@ stepping\t: 2
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].vendor, "nvidia");
         assert!(
-            gpus[0].vulkan_encode_excluded,
-            "NVIDIA GPU on 620.70.06 must report vulkan_encode_excluded=true"
+            !gpus[0].vulkan_encode_excluded,
+            "NVIDIA GPU on 620.70.06 is no longer excluded on GStreamer 1.28.10+"
         );
         assert_eq!(gpus[1].vendor, "amd");
-        assert!(
-            !gpus[1].vulkan_encode_excluded,
-            "sibling AMD GPU on the same host must not inherit NVIDIA exclusion"
-        );
+        assert!(!gpus[1].vulkan_encode_excluded);
 
         let nv_json = serde_json::to_value(&gpus[0]).unwrap();
-        assert_eq!(nv_json["vulkan_encode_excluded"], serde_json::json!(true));
+        assert!(
+            !nv_json
+                .as_object()
+                .unwrap()
+                .contains_key("vulkan_encode_excluded"),
+            "false flag is omitted on the wire (absent means false)"
+        );
         let amd_json = serde_json::to_value(&gpus[1]).unwrap();
         assert!(
             !amd_json
@@ -2836,7 +2840,7 @@ stepping\t: 2
             "false flag is omitted on the wire (absent means false)"
         );
 
-        // Non-excluded NVIDIA driver clears the flag on the next detect.
+        // Non-excluded NVIDIA driver also keeps the flag false.
         std::fs::write(nv_dir.join("version"), "615.78.08\n").unwrap();
         let (gpus, _, status, reason) = detect_gpus_at_with_access_and_vram(
             &drm_root,

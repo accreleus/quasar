@@ -28,6 +28,7 @@ func getTraceClock(t *testing.T, pool *pgxpool.Pool, sessionID string) (offset, 
 // GetClock returns it; a session with no post is unmeasured (GetClock → nil);
 // non-owner → 403; unknown session → 404.
 func TestPostTraceClockOwnerGate(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -111,6 +112,7 @@ func TestPostTraceClockOwnerGate(t *testing.T) {
 
 // TestPostTraceClockAdminCanPost: an admin can post to any session (owner-or-admin).
 func TestPostTraceClockAdminCanPost(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()
@@ -146,6 +148,7 @@ func TestPostTraceClockAdminCanPost(t *testing.T) {
 // TestPostTraceClockMalformed: missing fields, non-finite numbers, a negative
 // uncertainty, and an oversize/garbage body all → 400; unauthenticated → 401.
 func TestPostTraceClockMalformed(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, authSvc, store := newMetricsServer(t, pool)
 	ctx := context.Background()

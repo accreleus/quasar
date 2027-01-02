@@ -160,3 +160,9 @@ describe("composite fields keep the focus ring on the wrapper", () => {
     );
   });
 });
+
+describe(".cset", () => {
+  it("stacks on a track an unbroken digest cannot widen (override 18)", () => {
+    expect(css).toMatch(/@media \(max-width: 1200px\) \{\s*\.cset \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/);
+  });
+});

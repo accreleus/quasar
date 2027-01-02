@@ -9,7 +9,7 @@ import { useAuth } from "../../../auth/context";
 import { Button } from "../../../components/Button";
 import { IconArrowDown, IconArrowUp } from "../../../components/icons";
 import { ResourceStates } from "../../../components/ResourceStates";
-import { Switch } from "../../../components/TextField";
+import { Switch } from "../../../components/Switch";
 import { moveItem } from "../../../lib/moveItem";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";

@@ -2,11 +2,11 @@ package session
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/db"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 )
 
 // #416 — before this fix, a Store built over internal/db.Open carried no
@@ -17,6 +17,7 @@ import (
 // context.Background(), exactly as the agent read loop's per-message DB work
 // does — #416) returns an error within 5s instead of hanging.
 func TestTransitionBoundedByLockTimeout(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	s := seed(t, pool, 4)
 	ctx := context.Background()
@@ -30,7 +31,7 @@ func TestTransitionBoundedByLockTimeout(t *testing.T) {
 	// Hold the row's lock from a second, independent connection — mirrors a
 	// concurrent FOR UPDATE holder (another in-flight Transition, or a stuck
 	// long-running statement) rather than reusing the pool under test.
-	dbURL := os.Getenv("TEST_DATABASE_URL")
+	dbURL := dbtest.URLFor(t)
 	holderPool, err := db.Open(ctx, dbURL, 0, 0) // no timeout — this connection deliberately holds
 	if err != nil {
 		t.Fatalf("open holder pool: %v", err)

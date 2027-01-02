@@ -565,6 +565,7 @@ pub struct AppSource {
     container_spec: Option<ContainerSpec>,
     runtime: ContainerRuntime,
     runtime_dir: String,
+    home_root: String,
     /// #375: resolved 32-bit NVIDIA driver-lib host dir, passed to each launch as the
     /// `/opt/quasar/nvidia-lib32` mount src.
     nvidia_lib32_path: String,
@@ -596,7 +597,7 @@ pub struct AppSource {
     /// ([`Self::relaunch_app`]).
     wl_display: Option<String>,
     metrics_probe: Option<(gst::Pad, gst::PadProbeId)>,
-    /// #378: the formatted `self.runtime.run(...)` error from [`Self::launch`]. Take
+    /// #378: the formatted error of a launch that did not start, from [`Self::launch`]. Take
     /// semantics via [`Self::take_launch_error`], so the caller fails the session exactly
     /// once per occurrence rather than on every poll.
     launch_error: Option<String>,
@@ -693,6 +694,7 @@ impl AppSource {
             container_spec,
             runtime: ContainerRuntime::from_env(),
             runtime_dir: res.runtime_dir.clone(),
+            home_root: cfg.home_root.clone(),
             nvidia_lib32_path: cfg.nvidia_lib32_path.clone(),
             display: AppDisplayMode {
                 width: cfg.stream.width,
@@ -1266,7 +1268,9 @@ impl AppSource {
         // The previous observer keeps only its own retired handles and publishes into
         // them harmlessly.
         self.observation = GenerationObservation::new();
-        match self.runtime.run(&container_spec, &params) {
+        let started = super::home::validate_nested_mounts(&container_spec, &self.home_root)
+            .and_then(|()| self.runtime.run(&container_spec, &params));
+        match started {
             Ok(c) => {
                 tracing::info!(
                     "source '{}': app container '{}' launched into compositor socket '{}'",

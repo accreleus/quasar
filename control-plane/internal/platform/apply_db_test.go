@@ -219,6 +219,7 @@ func errCode(t *testing.T, body []byte) string {
 
 // The gate is the server's, not the UI's.
 func TestApplyEndpointsAreAdminOnly(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	if code, _ := h.post(t, h.applyURL(), "", HostApplyRequest{ReleaseID: h.release.ID}); code != http.StatusUnauthorized {
 		t.Errorf("anonymous apply = %d, want 401", code)
@@ -233,6 +234,7 @@ func TestApplyEndpointsAreAdminOnly(t *testing.T) {
 }
 
 func TestApplyCreatesAnAttemptAndSendsOnlyTheNodeAgentComponent(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	code, body := h.post(t, h.applyURL(), h.adminToken, HostApplyRequest{ReleaseID: h.release.ID, Force: true})
 	if code != http.StatusAccepted {
@@ -271,6 +273,7 @@ func TestApplyCreatesAnAttemptAndSendsOnlyTheNodeAgentComponent(t *testing.T) {
 // reach the host are the prerelease's. On stable the same id is refused, because
 // that channel does not list it — the endpoint and the button agree.
 func TestApplyAcceptsAPrereleaseReleaseIDOnBetaAndRefusesItOnStable(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	// Upserts onto the harness's own row (channel, source_commit is the key), so
 	// the release the control plane is stamped with IS the prerelease.
@@ -306,6 +309,7 @@ func TestApplyAcceptsAPrereleaseReleaseIDOnBetaAndRefusesItOnStable(t *testing.T
 // The second click loses to the database's partial unique index, not to a code
 // check — which is why two admins cannot both win.
 func TestSecondOpenAttemptForAHostIsRefused(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	if code, body := h.post(t, h.applyURL(), h.adminToken, HostApplyRequest{ReleaseID: h.release.ID, Force: true}); code != http.StatusAccepted {
 		t.Fatalf("first apply = %d (%s)", code, body)
@@ -337,6 +341,7 @@ func TestSecondOpenAttemptForAHostIsRefused(t *testing.T) {
 // control-plane attempts are impossible too — a plain partial index on a
 // nullable column would not have collided.
 func TestControlPlaneAttemptsCollideOnTheZeroUUID(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	insert := func() error {
@@ -354,6 +359,7 @@ func TestControlPlaneAttemptsCollideOnTheZeroUUID(t *testing.T) {
 }
 
 func TestApplyRefusesAnUnknownHostReleaseAndAnUnofferedOne(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	missing := "44444444-4444-4444-8444-444444444444"
 	if code, _ := h.post(t, "/v1/admin/platform/hosts/"+missing+"/apply", h.adminToken,
@@ -379,6 +385,7 @@ func TestApplyRefusesAnUnknownHostReleaseAndAnUnofferedOne(t *testing.T) {
 // The button's absence and the endpoint's refusal are explained by the SAME
 // identifier, carried as a top-level sibling of the error.
 func TestApplyRefusesAnIneligibleHostWithTheEligibilityReason(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	mustExec(t, h.pool, `UPDATE hosts SET install_mode = 'source' WHERE id = $1::uuid`, h.hostID)
 	code, body := h.post(t, h.applyURL(), h.adminToken, HostApplyRequest{ReleaseID: h.release.ID})
@@ -396,6 +403,7 @@ func TestApplyRefusesAnIneligibleHostWithTheEligibilityReason(t *testing.T) {
 // A drain that never reaches zero is what waiting_sessions means, and the
 // endpoint answers with the count before anything is sent.
 func TestApplyWaitsForSessionsAndReportsHowMany(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	seedSession(t, h.pool, h.hostID)
 
@@ -421,6 +429,7 @@ func TestApplyWaitsForSessionsAndReportsHowMany(t *testing.T) {
 // The success evidence, end to end against the real store: the host registers
 // on the requested commit and the attempt resolves.
 func TestRegisterOnTheRequestedCommitResolvesTheAttempt(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	if code, body := h.post(t, h.applyURL(), h.adminToken, HostApplyRequest{ReleaseID: h.release.ID, Force: true}); code != http.StatusAccepted {
 		t.Fatalf("apply = %d (%s)", code, body)
@@ -441,6 +450,7 @@ func TestRegisterOnTheRequestedCommitResolvesTheAttempt(t *testing.T) {
 }
 
 func TestStandaloneApplyReleasesOnlyItsOwnHoldOnSuccessOrFailure(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"success", "failure"} {
 		t.Run(outcome, func(t *testing.T) {
 			h := newApplyHarness(t)
@@ -486,6 +496,7 @@ func TestStandaloneApplyReleasesOnlyItsOwnHoldOnSuccessOrFailure(t *testing.T) {
 }
 
 func TestStandaloneApplyKeepsItsHoldAcrossControlPlaneRestart(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	ctx := context.Background()
 	holds := admission.NewStore(h.pool)
@@ -519,6 +530,7 @@ func TestStandaloneApplyKeepsItsHoldAcrossControlPlaneRestart(t *testing.T) {
 }
 
 func TestAdoptRetriesTerminalStandaloneHoldRelease(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{KindApply, KindRevert} {
 		t.Run(kind, func(t *testing.T) {
 			h := newApplyHarness(t)
@@ -587,6 +599,7 @@ func TestAdoptRetriesTerminalStandaloneHoldRelease(t *testing.T) {
 // A relayed release_state writes the previous digests — in every state, not
 // only failing ones, because they are what a restore is copied from.
 func TestReleaseStateRecordsProgressAndPreviousDigests(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	if code, _ := h.post(t, h.applyURL(), h.adminToken, HostApplyRequest{ReleaseID: h.release.ID, Force: true}); code != http.StatusAccepted {
 		t.Fatal("apply was refused")
@@ -629,6 +642,7 @@ func TestReleaseStateRecordsProgressAndPreviousDigests(t *testing.T) {
 // History is newest first, spans the instance by default, and narrows by host —
 // with an unknown host answering an empty list rather than a 404.
 func TestAttemptHistoryOrderingAndFilter(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	ctx := context.Background()
 	other := seedHost(t, h.pool, "gpu-02", commitA, "online")
@@ -703,6 +717,7 @@ func TestAttemptHistoryOrderingAndFilter(t *testing.T) {
 // starts mid-rune, the JSON hop turns each bad byte into a 3-byte U+FFFD, and
 // the wire hop cuts it back by bytes.
 func TestAnOversizedMidRuneOutputStillResolvesTheAttempt(t *testing.T) {
+	t.Parallel()
 	h := newApplyHarness(t)
 	ctx := context.Background()
 
@@ -787,6 +802,7 @@ func TestAnOversizedMidRuneOutputStillResolvesTheAttempt(t *testing.T) {
 // The state predicate lives in two places — Go and SQL — so they are pinned
 // together rather than left to drift.
 func TestTerminalSplitMatchesSQL(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	for _, state := range []string{AttemptQueued, AttemptWaitingSessions, AttemptPending,
@@ -804,6 +820,7 @@ func TestTerminalSplitMatchesSQL(t *testing.T) {
 
 // 0075 goes down and comes back up: the tables are dropped in FK order.
 func TestMigration0075IsReversible(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx := context.Background()
 	for _, table := range []string{"platform_apply_attempts", "platform_apply_runs"} {
@@ -832,6 +849,7 @@ func TestMigration0075IsReversible(t *testing.T) {
 }
 
 func TestNodeAgentComponentsDropsTheControlPlane(t *testing.T) {
+	t.Parallel()
 	m, err := ParseManifest(applyManifest(commitB, 75))
 	if err != nil {
 		t.Fatalf("manifest: %v", err)

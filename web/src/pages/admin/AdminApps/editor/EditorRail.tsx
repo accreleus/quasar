@@ -5,7 +5,7 @@
 import { Link } from "react-router-dom";
 import type { AdminApp } from "../../../../api/types";
 import { Button } from "../../../../components/Button";
-import { Switch } from "../../../../components/TextField";
+import { Switch } from "../../../../components/Switch";
 import { AppFrame, Fact } from "./primitives";
 import { appSourceLabel } from "./editorTabs";
 

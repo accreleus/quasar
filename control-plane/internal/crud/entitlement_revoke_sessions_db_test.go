@@ -106,6 +106,7 @@ func grant(t *testing.T, pool *pgxpool.Pool, appID string, userID *string) strin
 }
 
 func TestRevokeRouteStopsTheSessionsItLeftUnentitled(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, tok := newRevokerTestServer(t, pool, nil)
 	ctx := context.Background()
@@ -153,6 +154,7 @@ func TestRevokeRouteStopsTheSessionsItLeftUnentitled(t *testing.T) {
 }
 
 func TestEntitlementModeStopsDerivedTileSessions(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	srv, tok := newRevokerTestServer(t, pool, nil)
 	ctx := context.Background()
@@ -196,6 +198,7 @@ func (sendFailsDispatcher) Send(string, any) error { return errors.New("send que
 // row is `stopping`, the heartbeat re-sends), and the activity row says the stop
 // was not clean.
 func TestRevokeFlagsAStopThatDidNotReachTheAgent(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	coord := session.NewCoordinator(session.NewStore(pool), sendFailsDispatcher{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	t.Cleanup(coord.Close)
@@ -223,6 +226,7 @@ func TestRevokeFlagsAStopThatDidNotReachTheAgent(t *testing.T) {
 // sweeps nothing, and the periodic sweep finishes the job. A long stopped list
 // must stay inside the audit row's 4096-byte CHECK.
 func TestRevokeRecordsAFailedStopAndBoundsTheAuditList(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	stopped := make([]string, 60)
 	for i := range stopped {

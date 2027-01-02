@@ -189,6 +189,12 @@ COPY --chmod=0755 deploy/control-entrypoint.sh /usr/local/bin/quasar-control-ent
 COPY --from=web-builder /web/dist /app/web
 COPY --from=photon-play /play-bundle/ /app/web/
 COPY --from=photon-play /play-meta/photon-play.sha256 /etc/quasar/photon-play.sha256
+# A /play that reads the time of a tab-only sign-in needs an app that writes it, or it sends
+# that person back to the sign-in form every time.
+RUN if grep -rqF signed_in_at /app/web/play /app/web/play.html 2>/dev/null \
+       && ! grep -rqF quasar.auth.signed_in_at /app/web/assets; then \
+      echo "ERROR: this /play bundle needs an app that writes quasar.auth.signed_in_at" >&2; exit 1; \
+    fi
 
 ENV QUASAR_WEB_ROOT=/app/web
 

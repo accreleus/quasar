@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -279,6 +280,42 @@ func TestOwnedAdoptTimesOutFailClosedWhenTheActorIsSilent(t *testing.T) {
 	a := store.snapshot("cp-1")
 	if a.State != AttemptFailed || a.Reason == nil || *a.Reason != ReasonTimeout {
 		t.Fatalf("state=%q reason=%v, want failed/timeout", a.State, a.Reason)
+	}
+}
+
+// firstReadFails is an actor that is not answering yet on the first read.
+type firstReadFails struct {
+	UpdaterAPI
+	reads int
+}
+
+func (f *firstReadFails) Result(ctx context.Context, requestID string) (SelfResult, error) {
+	if f.reads++; f.reads == 1 {
+		return SelfResult{}, errors.New("the recovery actor is not answering yet")
+	}
+	return f.UpdaterAPI.Result(ctx, requestID)
+}
+
+// An attempt a restored database brings back can be past its deadline when the
+// control plane boots. One failed read is not VerdictSilence (#1870).
+func TestOwnedAdoptPastTheDeadlineSurvivesAFailedFirstRead(t *testing.T) {
+	actor := &fakeActor{}
+	store, self, open, id := adoptingOwned(t, actor)
+	actor.set(func(a *fakeActor) {
+		a.result = actorResult(id, actorsocket.StateFailed, actorsocket.ReasonRolledBack, true)
+	})
+	self.updater = &firstReadFails{UpdaterAPI: self.updater}
+	// Long enough that the second read cannot race it.
+	self.VerdictSilence = time.Minute
+	self.Identity = func() buildinfo.Identity { return buildinfo.Identity{Version: "dev"} } // restored: the old build
+	past := time.Now().Add(-time.Hour)
+	open.StartedAt = &past
+
+	if !self.Adopt(context.Background(), open, testCommit) {
+		t.Fatal("Adopt reported the attempt unresolved")
+	}
+	if a := store.snapshot("cp-1"); a.State != AttemptFailed || a.Reason == nil || *a.Reason != ReasonRolledBack {
+		t.Fatalf("state=%q reason=%v, want failed/rolled_back", a.State, a.Reason)
 	}
 }
 

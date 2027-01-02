@@ -58,6 +58,7 @@ func seedStateSpread(t *testing.T, pool *pgxpool.Pool) (running, stopped, failed
 }
 
 func TestAdminSessionsStateFilter(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	running, stopped, failed, _ := seedStateSpread(t, pool)
@@ -92,6 +93,7 @@ func TestAdminSessionsStateFilter(t *testing.T) {
 // state that is not terminal must be returned, `pending` included — it holds no
 // GPU reservation, but it is a session an operator can see and stop.
 func TestAdminSessionsActiveCoversEveryNonTerminalState(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	s := seed(t, pool, 8)
@@ -116,6 +118,7 @@ func TestAdminSessionsActiveCoversEveryNonTerminalState(t *testing.T) {
 }
 
 func TestAdminSessionsRejectsUnknownState(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	seedStateSpread(t, pool)
@@ -142,6 +145,7 @@ func TestAdminSessionsRejectsUnknownState(t *testing.T) {
 // the lookahead counts FILTERED rows — a next_cursor computed over the unfiltered
 // set would page past the end of a narrow filter.
 func TestAdminSessionsStateFilterPages(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	base, adminTok, _ := newProfileAdminServer(t, pool)
 	s := seed(t, pool, 8)

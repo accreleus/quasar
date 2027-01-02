@@ -85,7 +85,7 @@ function PairStart({ onRestart }: { onRestart: () => void }) {
           Sign in again to continue. Signing in a phone needs a password sign-in from the last 15 minutes.
         </p>
         {/* RequireAuth sends the signed-out page to /login and back here. */}
-        <Button variant="primary" className="btn-block" onClick={() => void logout()}>
+        <Button variant="primary" className="btn-block" onClick={() => void logout({ hereOnly: true })}>
           Sign in again
         </Button>
       </div>

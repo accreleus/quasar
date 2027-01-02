@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/dbtest"
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -72,6 +72,7 @@ func rowLocked(t *testing.T, pool *pgxpool.Pool, table, id string) bool {
 // `OF g, h`, or no list at all, would be GPU first and invert it against every
 // other writer of the two tables.
 func TestRecheckLocksHostBeforeGPU(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	s := seed(t, pool, 8)
@@ -150,7 +151,7 @@ func gatedPool(t *testing.T, marker string, deadlockTimeout ...string) (*pgxpool
 	t.Helper()
 	g := &stmtGate{marker: marker, reached: make(chan struct{}), release: make(chan struct{})}
 	g.open = sync.OnceFunc(func() { close(g.release) })
-	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	cfg, err := pgxpool.ParseConfig(dbtest.URLFor(t))
 	must(t, err)
 	cfg.ConnConfig.Tracer = g
 	for _, d := range deadlockTimeout {
@@ -167,6 +168,7 @@ func gatedPool(t *testing.T, marker string, deadlockTimeout ...string) (*pgxpool
 // capacity message for the same host, each parked in turn holding the row the
 // other asks for first. Opposite lock orders would end one of them with 40P01.
 func TestLaunchAndCapacityWriteDoNotDeadlock(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*lockOrderWait)
 	defer cancel()

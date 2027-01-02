@@ -53,6 +53,7 @@ func teardownHandler(t *testing.T, ev Events) *Handler {
 // exactly the post-disable state handleConsoleAutoStart re-evaluates when the
 // agent re-sends capacity after the config_update push.
 func TestConsoleAutoStartStopsTrackedSessionWhenDisabled(t *testing.T) {
+	t.Parallel()
 	ev := &teardownEvents{active: true}
 	h := teardownHandler(t, ev)
 	hostID := "00000000-0000-0000-0000-000000000001"
@@ -74,6 +75,7 @@ func TestConsoleAutoStartStopsTrackedSessionWhenDisabled(t *testing.T) {
 // A tracked session that already terminated on its own is cleared as stale
 // first — the disable path must not issue a spurious stop for it.
 func TestConsoleAutoStartDisabledSkipsStopForDeadSession(t *testing.T) {
+	t.Parallel()
 	ev := &teardownEvents{active: false}
 	h := teardownHandler(t, ev)
 	hostID := "00000000-0000-0000-0000-000000000002"

@@ -13,6 +13,7 @@ import (
 )
 
 func TestImageInventoryReconcileSendsEmptyIdentityArray(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry(nil)
 	c := newConn("host", nil)
 	c.imageCleanupV1 = true
@@ -30,6 +31,7 @@ func TestImageInventoryReconcileSendsEmptyIdentityArray(t *testing.T) {
 }
 
 func TestImageCleanupInventoryUsesOnlyCurrentAuthenticatedConnection(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry(nil)
 	old := newConn("host", nil)
 	old.connectionIncarnation = "old"
@@ -70,6 +72,7 @@ func TestImageCleanupInventoryUsesOnlyCurrentAuthenticatedConnection(t *testing.
 }
 
 func TestImageCleanupRejectsMalformedCompleteInventory(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry(nil)
 	c := newConn("host", nil)
 	c.imageCleanupV1 = true
@@ -91,6 +94,7 @@ func TestImageCleanupRejectsMalformedCompleteInventory(t *testing.T) {
 }
 
 func TestImageCleanupReferenceEvidenceRequiresBooleanOnlyOnPresent(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry(nil)
 	c := newConn("host", nil)
 	c.imageCleanupV1 = true
@@ -130,6 +134,7 @@ func TestImageCleanupReferenceEvidenceRequiresBooleanOnlyOnPresent(t *testing.T)
 }
 
 func TestImageVersionEntryRejectsNullContainerReference(t *testing.T) {
+	t.Parallel()
 	var entry ImageVersionEntry
 	err := json.Unmarshal([]byte(`{"image_id":"steam","version":"v1","image_ref":"ref","runtime_image_id":"sha256:one","state":"present","container_referenced":null}`), &entry)
 	if err == nil {
@@ -138,6 +143,7 @@ func TestImageVersionEntryRejectsNullContainerReference(t *testing.T) {
 }
 
 func TestRegisterKeepsAuthenticationWhenCleanupInventoryIsMalformed(t *testing.T) {
+	t.Parallel()
 	var reg RegisterMsg
 	err := json.Unmarshal([]byte(`{"type":"register","node_name":"host","agent_version":"test","auth":{"enrollment_token":"test-token"},"image_cleanup_v1":true,"image_versions_complete":true,"image_versions":[{"image_id":"steam","version":"v1","image_ref":"ref","runtime_image_id":"sha256:one","state":"present","container_referenced":null}]}`), &reg)
 	if err != nil {
@@ -149,6 +155,7 @@ func TestRegisterKeepsAuthenticationWhenCleanupInventoryIsMalformed(t *testing.T
 }
 
 func TestImageCleanupMalformedReferenceWireRevokesInventory(t *testing.T) {
+	t.Parallel()
 	pool := testPool(t)
 	h := NewHandler(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil)
 	t.Cleanup(h.Close)
@@ -235,6 +242,7 @@ func TestImageCleanupMalformedReferenceWireRevokesInventory(t *testing.T) {
 }
 
 func TestImageReconcileAckMarksOnlyFollowingCurrentRevision(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry(nil)
 	c := newConn("host", nil)
 	c.connectionIncarnation = "current"

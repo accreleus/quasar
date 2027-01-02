@@ -9,6 +9,7 @@ import (
 // the active states (assigned, starting, running) and ignores terminal ones.
 // It is a DB integration test — skipped without TEST_DATABASE_URL.
 func TestLiveSessions(t *testing.T) {
+	t.Parallel()
 	pool := testDB(t)
 	store := NewStore(pool)
 	ctx := context.Background()
