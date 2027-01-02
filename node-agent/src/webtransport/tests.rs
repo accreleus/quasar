@@ -2745,11 +2745,12 @@ fn feedback_carrying_decoded_reads_the_same_in_both_capacity_modes() {
 #[test]
 fn a_loss_while_a_keyframe_has_room_raises_no_fec() {
     let base = std::time::Instant::now();
+    let rate = rate(true);
     let fec = |room: bool| {
         let governor = congestion::Governor::default();
         governor.govern(8000.0);
         assert!(!room || governor.keyframe(base, 145_000));
-        let mut control = Control::new(&rate(true), Arc::default(), true, governor);
+        let mut control = Control::new(&rate, Arc::default(), true, governor);
         answered_but(&mut control, 0, base, |i| i % 20 == 4);
         control.fec.unwrap().overhead()
     };
