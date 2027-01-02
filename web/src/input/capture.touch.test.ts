@@ -88,8 +88,6 @@ beforeEach(async () => {
   // No Pointer Lock: this is the whole point of the touch path.
   delete (Element.prototype as unknown as Record<string, unknown>).requestPointerLock;
   Object.defineProperty(document, "pointerLockElement", { value: null, configurable: true });
-  vi.stubGlobal("requestAnimationFrame", () => 0);
-  vi.stubGlobal("cancelAnimationFrame", () => {});
 
   video = document.createElement("video");
   chrome = document.createElement("button"); // stands in for .session-summon
@@ -106,7 +104,6 @@ afterEach(() => {
   harness.cleanup();
   document.body.innerHTML = "";
   vi.useRealTimers();
-  vi.unstubAllGlobals();
 });
 
 describe("gating", () => {

@@ -43,6 +43,11 @@ const INPUT_TRACE =
   typeof URLSearchParams !== "undefined" &&
   new URLSearchParams(typeof location !== "undefined" ? location.search : "").get("itrace") === "1";
 
+/** Never poll on requestAnimationFrame: while anything asks for every refresh, Chrome draws a
+ *  WebTransport frame that lands near one over the frame before it (#1930). 8 ms is no
+ *  staler than one refresh at 60 or 120 Hz; less only adds messages while a stick moves. */
+const PAD_POLL_MS = 8;
+
 /** `index` is the W3C Gamepad.index (sparse slots). `id` is the raw vendor
  *  string, kept verbatim — the vendor/product ids are what dead-pad debugging
  *  needs; callers shorten for display. `mapping` is the browser's
@@ -320,7 +325,7 @@ export function setupCapture({
   let virtualSent: VirtualPadState | null = null;
   // Pad ids already reported through onNonStandardGamepad (one notice each).
   const nonStandardReported = new Set<string>();
-  let rafId: number;
+  let padTimer: ReturnType<typeof setInterval> | null = null;
 
   // Held keys already forwarded (evdev codes), flushed as key-ups on release —
   // otherwise a key held when capture drops sticks down on the host.
@@ -450,7 +455,8 @@ export function setupCapture({
 
   const setVirtualPad = (pad: VirtualPadState | null) => {
     virtualPad = pad;
-    if (!pad) releaseVirtualPad();
+    if (pad) startPadPoll();
+    else releaseVirtualPad();
   };
 
   /** Single writer for `captured`. The captured→released transition releases
@@ -471,6 +477,7 @@ export function setupCapture({
       // a mid-gesture finger must not leave a long-press right button held
       resetTouch();
     }
+    if (captured) startPadPoll();
     updateKeyboardLock();
   };
 
@@ -601,8 +608,8 @@ export function setupCapture({
     setCaptured(false);
   };
 
-  // A hidden page gets no rAF and may get no pointer events, so nothing would release what the
-  // host holds. Releases at once through the same path as any other release; the lock's own
+  // A hidden page gets no gamepad poll and may get no pointer events, so nothing would release what
+  // the host holds. Releases at once through the same path as any other release; the lock's own
   // pointerlockchange arrives later and finds nothing left to do.
   const onPageHidden = () => {
     // A page can report a hide twice (visibilitychange, then pagehide). The second report runs
@@ -1000,7 +1007,7 @@ export function setupCapture({
   document.addEventListener("keydown", onKeyDown);
   document.addEventListener("keyup", onKeyUp);
 
-  // ── Gamepad (W3C Standard Gamepad — polled in rAF, send on delta only) ───
+  // ── Gamepad (W3C Standard Gamepad — polled on a timer, send on delta only) ─
 
   function swapButtons(buttons: number[], i: number, j: number) {
     const t = buttons[i];
@@ -1009,10 +1016,10 @@ export function setupCapture({
   }
 
   function pollGamepads() {
-    // Gated on `captured`, never `pointerLocked` (see header). The rAF loop
-    // keeps running so forwarding resumes on re-capture — gpPrev was cleared on
+    // Gated on `captured`, never `pointerLocked` (see header). gpPrev was cleared on
     // release, so the first post-capture poll resends full state.
-    if (captured) {
+    if (!captured) return stopPadPoll();
+    if (!document.hidden) {
       const pads = navigator.getGamepads ? navigator.getGamepads() : [];
       const realPad = Array.prototype.some.call(pads, Boolean);
       // Release before any real pad's state goes out: the host has one pad, so a later
@@ -1070,10 +1077,20 @@ export function setupCapture({
           gpSendCount++;
         }
       }
+      if (!realPad && !virtualPad) stopPadPoll();
     }
-    rafId = requestAnimationFrame(pollGamepads);
   }
-  rafId = requestAnimationFrame(pollGamepads);
+
+  /** Starts on capture, a pad's arrival or the on-screen pad; the first poll that finds no pad ends it. */
+  function startPadPoll() {
+    if (captured && padTimer === null) padTimer = setInterval(pollGamepads, PAD_POLL_MS);
+  }
+  function stopPadPoll() {
+    if (padTimer !== null) clearInterval(padTimer);
+    padTimer = null;
+  }
+  // Browsers show a page a pad only once it is used, and fire this then.
+  window.addEventListener("gamepadconnected", startPadPoll);
 
   // ── AS10-13: metrics accessor ─────────────────────────────────────────────
 
@@ -1097,6 +1114,7 @@ export function setupCapture({
       gamepadCount++;
       padIdentities.push(padIdentity(p, padEnv));
     }
+    if (gamepadCount > 0) startPadPoll(); // a pad that came without its event
 
     const snapshot: CaptureMetrics = {
       pointerLocked,
@@ -1161,7 +1179,8 @@ export function setupCapture({
       videoEl.removeEventListener("resize", updateGain);
       videoEl.removeEventListener("loadedmetadata", updateGain);
     }
-    cancelAnimationFrame(rafId);
+    stopPadPoll();
+    window.removeEventListener("gamepadconnected", startPadPoll);
     // the pointerlockchange listener is gone, so unlock here
     if (keyboardLocked) {
       keyboardLocked = false;

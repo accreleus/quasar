@@ -23,11 +23,12 @@ class FakePointerEvent extends Event {
 let video: HTMLVideoElement;
 let overlay: HTMLButtonElement;
 let sent: Msg[];
-let poll: (() => void) | null;
 let harness: ReturnType<typeof setupCapture>;
 let pads: unknown[];
 
 const gp = () => sent.filter((m) => m.t === "gp");
+/** One period of the poll timer. */
+const poll = () => vi.advanceTimersByTime(8);
 const pressA = () => setButton(neutralPad(), BTN.A, true);
 
 beforeEach(async () => {
@@ -35,12 +36,6 @@ beforeEach(async () => {
   (globalThis as unknown as { PointerEvent: typeof FakePointerEvent }).PointerEvent = FakePointerEvent;
   delete (Element.prototype as unknown as Record<string, unknown>).requestPointerLock;
   Object.defineProperty(document, "pointerLockElement", { value: null, configurable: true });
-  poll = null;
-  vi.stubGlobal("requestAnimationFrame", (cb: () => void) => {
-    poll = cb;
-    return 1;
-  });
-  vi.stubGlobal("cancelAnimationFrame", () => {});
   pads = [];
   Object.defineProperty(navigator, "getGamepads", { value: () => pads, configurable: true });
 
@@ -60,18 +55,17 @@ afterEach(() => {
   harness.cleanup();
   document.body.innerHTML = "";
   vi.useRealTimers();
-  vi.unstubAllGlobals();
 });
 
 describe("setVirtualPad", () => {
   it("sends the state through the gp path, on change only", () => {
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     expect(gp()).toEqual([{ t: "gp", i: 0, buttons: pressA().buttons, axes: [0, 0, 0, 0] }]);
-    poll!();
+    poll();
     expect(gp()).toHaveLength(1);
     harness.setVirtualPad(neutralPad());
-    poll!();
+    poll();
     expect(gp()).toHaveLength(2);
   });
 
@@ -79,36 +73,47 @@ describe("setVirtualPad", () => {
     harness.release();
     sent.length = 0;
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     expect(gp()).toEqual([]);
   });
 
   it("null leaves nothing held: one neutral state, and nothing again", () => {
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     sent.length = 0;
     harness.setVirtualPad(null);
     expect(gp()).toEqual([{ t: "gp", i: 0, buttons: neutralPad().buttons, axes: [0, 0, 0, 0] }]);
     harness.setVirtualPad(null);
-    poll!();
+    poll();
     expect(gp()).toHaveLength(1);
   });
 
   it("releasing capture sends the neutral state, and re-capture resends the held one", async () => {
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     sent.length = 0;
     harness.release();
     expect(gp()).toEqual([{ t: "gp", i: 0, buttons: neutralPad().buttons, axes: [0, 0, 0, 0] }]);
     await harness.engage();
     sent.length = 0;
-    poll!();
+    poll();
     expect(gp()[0]?.buttons).toEqual(pressA().buttons);
+  });
+
+  it("the poll runs while the pad is on screen and ends with it", () => {
+    poll();
+    expect(vi.getTimerCount()).toBe(0);
+    harness.setVirtualPad(neutralPad());
+    vi.advanceTimersByTime(1000);
+    expect(vi.getTimerCount()).toBe(1);
+    harness.setVirtualPad(null);
+    poll();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("cleanup sends the neutral state", () => {
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     sent.length = 0;
     harness.cleanup();
     expect(gp()).toEqual([{ t: "gp", i: 0, buttons: neutralPad().buttons, axes: [0, 0, 0, 0] }]);
@@ -116,29 +121,29 @@ describe("setVirtualPad", () => {
 
   it("is never sent beside a real pad: neutral first, then the real pad's full state", () => {
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     sent.length = 0;
     pads = [{ index: 0, id: "pad", mapping: "standard", buttons: [{ value: 1 }], axes: [0.5] }];
-    poll!();
+    poll();
     expect(gp()).toEqual([
       { t: "gp", i: 0, buttons: neutralPad().buttons, axes: [0, 0, 0, 0] },
       { t: "gp", i: 0, buttons: [1], axes: [0.5] },
     ]);
     sent.length = 0;
-    poll!();
+    poll();
     expect(gp()).toEqual([]);
   });
 
   it("the same real pad returning after the virtual one is sent in full again (gpPrev cleared)", () => {
     const real = { index: 0, id: "pad", mapping: "standard", buttons: [{ value: 1 }], axes: [0.5] };
     pads = [real];
-    poll!();
+    poll();
     pads = [];
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     sent.length = 0;
     pads = [real]; // unchanged since it was last sent: only a cleared gpPrev resends it
-    poll!();
+    poll();
     expect(gp()).toEqual([
       { t: "gp", i: 0, buttons: neutralPad().buttons, axes: [0, 0, 0, 0] },
       { t: "gp", i: 0, buttons: [1], axes: [0.5] },
@@ -154,9 +159,9 @@ describe("page hidden", () => {
   };
   afterEach(() => delete (document as unknown as { hidden?: boolean }).hidden);
 
-  it.each(["visibility", "pagehide"] as const)("%s: a held virtual pad is released at once, rAF or not", (how) => {
+  it.each(["visibility", "pagehide"] as const)("%s: a held virtual pad is released at once, poll or not", (how) => {
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     sent.length = 0;
     const frame = poll;
     hide(how);
@@ -176,7 +181,7 @@ describe("page hidden", () => {
 
   it("a real pad gets one neutral state", () => {
     pads = [{ index: 0, id: "pad", mapping: "standard", buttons: [{ value: 1 }], axes: [0.5] }];
-    poll!();
+    poll();
     sent.length = 0;
     hide("visibility");
     hide("pagehide");
@@ -205,7 +210,7 @@ describe("page hidden", () => {
     });
     await harness.engage();
     harness.setVirtualPad(pressA());
-    poll!();
+    poll();
     closed = true;
     attempts = 0;
     hide("pagehide");

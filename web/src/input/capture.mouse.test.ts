@@ -1,5 +1,5 @@
 // Relative mouse speed through setupCapture (mouseScale.ts holds the arithmetic).
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { setupCapture } from "./capture";
 import type { MouseSettings } from "./mouseScale";
 
@@ -37,12 +37,7 @@ const move = (movementX: number, movementY = 0) => {
 
 const MATCH = { match: true, sensitivity: 1, raw: false, flip: false, nintendo: false };
 
-beforeEach(() => {
-  vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
-  vi.stubGlobal("cancelAnimationFrame", vi.fn());
-});
 afterEach(() => {
-  vi.unstubAllGlobals();
   Object.defineProperty(document, "pointerLockElement", { value: null, configurable: true });
 });
 
