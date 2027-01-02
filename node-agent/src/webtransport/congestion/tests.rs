@@ -10050,12 +10050,19 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 
 /// #1792: where the link has no room, the keyframe's costs nothing. Per row, with it against without:
 /// over the seeds no more freezes or forced keyframes, and at the median seed no later audio at its
-/// p99, no more queued on the link at most (beyond the row's own ms: the new pace, near 60 Mbit/s,
-/// fills a slower link's buffer further), the mean setpoint within 1 % and at most one keyframe's
-/// share of datagrams (30) more dropped in the minute. The first eight also on capacity `v2`. The first three have a buffer that loses more of the keyframe at the new pace than
-/// at the old one, which at 87 kB loses a few packets of each already. At 108 kB it is under the
-/// `LOSS_LOW` that ends room, so only QUIC's loss of a packet sent with room refuses the next. Every row is at 40 or 50 ms, where the old pace spreads a
-/// keyframe (`Governor::spreads`): each has keyframes that want room.
+/// p99, no more queued on the link at most (beyond the row's own ms, below), the mean setpoint within
+/// 1 % and at most one keyframe's share of datagrams (30) more dropped in the minute. The first eight
+/// also on capacity `v2`. Every row is at 40 or 50 ms, where the old pace spreads a keyframe
+/// (`Governor::spreads`): each has keyframes that want room.
+///
+/// The first three have a buffer that loses more of the keyframe at the new pace than at the old one,
+/// which at 87 kB loses a few packets of each already. At 108 kB it is under the `LOSS_LOW` that ends
+/// room, so only QUIC's loss of a packet sent with room refuses the next.
+///
+/// A row's own ms is for its deepest queue, which one keyframe sent near 60 Mbit/s and not near 35
+/// sets before any loss can refuse the next. Measured without and with room: 36 and 43 ms at 108 kB
+/// (10 allowed, and 43 ms is that buffer full), 2 and 4 ms with reordering (5 allowed). The audio's
+/// p99 has no allowance, so a queue that delays it still fails the row.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
     const WHAT: [&str; 6] = [
