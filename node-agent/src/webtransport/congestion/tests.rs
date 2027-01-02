@@ -7323,6 +7323,7 @@ fn a_keyframe_at_risk_for_its_room_gives_no_reading_and_sets_no_hold() {
     let mut est = Estimator::new(CEILING, start);
     let stretched = Measured {
         arrived_sent_kbps: Some(7000.0),
+        sent_kbps: Some(7000.0),
         ..received(5000.0, 0.0)
     };
     let mut report = |risked: bool, ms: u64| {
@@ -10050,19 +10051,20 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 /// #1792: where the link has no room, the keyframe's costs nothing. Per row, with it against without:
 /// over the seeds no more freezes or forced keyframes, and at the median seed no later audio at its
 /// p99, no more queued on the link at most (beyond the row's own ms: the new pace, near 60 Mbit/s,
-/// fills a slower link's buffer further) and the mean setpoint within 1 %. The first eight also on
-/// capacity `v2`. The first three have a buffer that loses more of the keyframe at the new pace than
+/// fills a slower link's buffer further), the mean setpoint within 1 % and at most one keyframe's
+/// share of datagrams (30) more dropped in the minute. The first eight also on capacity `v2`. The first three have a buffer that loses more of the keyframe at the new pace than
 /// at the old one, which at 87 kB loses a few packets of each already: QUIC's loss of a packet sent
 /// with room is what refuses the next. Every row is at 40 or 50 ms, where the old pace spreads a
 /// keyframe (`Governor::spreads`): each has keyframes that want room.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
-    const WHAT: [&str; 5] = [
+    const WHAT: [&str; 6] = [
         "freezes",
         "forced keys",
         "audio p99 ms",
         "queue ms",
         "setpoint",
+        "dropped",
     ];
     let faster = |kbps: f64, queue: f64| {
         move |s: &mut Sim, _: u64| {
@@ -10154,6 +10156,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                         audio_late_at(&s, 10.0, 70.0, 0.99),
                         queue.max().unwrap(),
                         set.iter().sum::<u64>() / set.len() as u64,
+                        u64::from(s.queue_drops),
                     ];
                     (figures, s.key_rooms)
                 })
@@ -10175,6 +10178,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                 let worse = match i {
                     3 => on > off + queue_ms,
                     4 => on * 100 < off * 99,
+                    5 => on > off + 30,
                     _ => on > off,
                 };
                 if worse {
