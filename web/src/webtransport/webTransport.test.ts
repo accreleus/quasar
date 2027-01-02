@@ -34,7 +34,7 @@ import {
   repairOf,
   type FakeFrame,
 } from "./testSupport";
-import { parseVideoDatagram } from "./framing";
+import { CHANNEL_AUDIO, parseVideoDatagram } from "./framing";
 import { FEC_HOLD_MS, RTT_SLACK_MS } from "./reassembly";
 import { oldSharpenPreference } from "./transportSwitch";
 
@@ -1667,7 +1667,7 @@ describe("WebTransportMedia unreachable agent", () => {
 });
 
 describe("createWebTransportRuntime fallback", () => {
-  function setup(deps: Partial<WebTransportRuntimeDeps> = {}) {
+  function setup(deps: Partial<WebTransportRuntimeDeps> = {}, pyrowave?: boolean) {
     /** One per connection the runtime brought up; `sendInput` is what that capture sends with. */
     const captures: { sendInput: (m: InputMsg) => void; cleanup: ReturnType<typeof vi.fn>; engage: ReturnType<typeof vi.fn> }[] = [];
     const agent = new FakeAgent();
@@ -1679,6 +1679,7 @@ describe("createWebTransportRuntime fallback", () => {
       authToken: "auth",
       coords: COORDS,
       canvas: document.createElement("canvas"),
+      pyrowave,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -1789,13 +1790,41 @@ describe("createWebTransportRuntime fallback", () => {
   });
 
   describe("a path that reorders and damages the picture (#1330)", () => {
+    /** The audio of a `streamFor` stream: packets sent so far, since when, and those on their way. */
+    type Audio = { n: number; startMs: number; due: { at: number; n: number }[] };
     /** Up with a known round trip and retransmit window (the reorder window opens only then), then
      *  60 fps, a keyframe every `gop` frames (30): `swap` sends each pair of frames second one first, the first
      *  that many ms later (`true`: 25 ms, as a 20 ms spread; a function of the time: per pair, `false`
      *  in order); `lose` drops one delta in ten, which the
-     *  client gives up and asks a keyframe for. Runs `ms` or until the connection closes; returns how
-     *  long it ran. */
-    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number }, from = { seq: 0, pkt: { n: 0 } }) {
+     *  client NACKs and gives up. Something to read every 5 ms, and audio as the agent sends it (100
+     *  packets a second, in blocks of 512 samples) over a path that delays each 0 to 2 x `audio` ms
+     *  (10); null: no such audio; false: not even something to read between video datagrams. Frames are `size` bytes (10: one fragment). Runs `ms` or until the connection closes; returns how long it ran. */
+    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number; audio?: number | false | null; size?: number }, from: { seq: number; pkt: { n: number }; audio?: Audio } = { seq: 0, pkt: { n: 0 } }) {
+      const audio = (from.audio ??= { n: 0, startMs: performance.now(), due: [] });
+      const send = (packetSeq?: number) => {
+        const d = new Uint8Array(packetSeq === undefined ? 5 : 7); // too short to play
+        const v = new DataView(d.buffer);
+        d[0] = CHANNEL_AUDIO;
+        v.setUint32(1, from.pkt.n++, true); // in order: only the video reorders
+        if (packetSeq !== undefined) v.setUint16(5, packetSeq & 0xffff, true);
+        s.agent.last.datagrams([d]);
+      };
+      const wait = async (total: number) => {
+        let left = total;
+        for (; o.audio !== false && left > 5; left -= 5) {
+          await vi.advanceTimersByTimeAsync(5);
+          if (!s.rt.getSnapshot().channelOpen) return;
+          send();
+          if (o.audio === null) continue;
+          const now = performance.now() - audio.startMs;
+          for (let sent = 0; (sent = (Math.ceil(((audio.n + 1) * 480) / 512) * 512) / 48) <= now; audio.n++) {
+            audio.due.push({ at: sent + 2 * (o.audio ?? 10) * ((audio.n * 0.618034) % 1), n: audio.n });
+          }
+          for (const p of audio.due.filter((p) => p.at <= now).sort((x, y) => x.at - y.at)) send(p.n);
+          audio.due = audio.due.filter((p) => p.at > now);
+        }
+        await vi.advanceTimersByTimeAsync(left);
+      };
       let ran = 0;
       for (; ran < ms && s.rt.getSnapshot().channelOpen; ran += 33) {
         const lose = typeof o.lose === "function" ? o.lose(ran) : o.lose;
@@ -1803,23 +1832,23 @@ describe("createWebTransportRuntime fallback", () => {
         const lateMs = swap === true ? 25 : Number(swap);
         const pair = [from.seq, from.seq + 1].filter((q) => !(lose && q % 10 === 3));
         from.seq += 2;
-        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % (o.gop ?? 30) === 0, data: bytes(10, q) }, from.pkt));
+        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % (o.gop ?? 30) === 0, data: bytes(o.size ?? 10, q) }, from.pkt));
         if (swap === false || d.length < 2) {
           s.agent.last.datagrams(d.flat());
-          await vi.advanceTimersByTimeAsync(33);
+          await wait(33);
           continue;
         }
         s.agent.last.datagrams(d[1]);
-        await vi.advanceTimersByTimeAsync(lateMs);
+        await wait(lateMs);
         if (!s.rt.getSnapshot().channelOpen) break;
         s.agent.last.datagrams(d[0]);
-        await vi.advanceTimersByTimeAsync(33 - lateMs);
+        await wait(33 - lateMs);
       }
       return ran;
     }
-    async function up(rttMs = 20) {
+    async function up(rttMs = 20, make: () => ReturnType<typeof setup> = setup) {
       vi.useFakeTimers();
-      const s = setup();
+      const s = make();
       s.agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
       s.rt.start();
       await vi.advanceTimersByTimeAsync(10);
@@ -1827,60 +1856,97 @@ describe("createWebTransportRuntime fallback", () => {
       return s;
     }
     /** One second the reorder rule counted, as its cause names it. */
-    const SECOND = String.raw`\d+ late p99 (\d+|\?) ms \d+ kf`;
+    const SECOND = String.raw`\d+/\d+/\d+/\d+\.\d`;
 
-    it("falls back with a reorder: cause, without the reconnect, once the picture has been up 5 s and frames are given up 3 seconds running", async () => {
+    it("falls back with a reorder: cause, without the reconnect, once the picture has been up 5 s and fragments are lost 8 seconds running", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };
-      expect(await streamFor(s, 7_500, { swap: true, lose: true }, from)).toBeGreaterThanOrEqual(7_500);
+      expect(await streamFor(s, 12_000, { swap: true, lose: true }, from)).toBeGreaterThanOrEqual(12_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
-      await streamFor(s, 2_000, { swap: true, lose: true }, from);
+      await streamFor(s, 3_000, { swap: true, lose: true }, from);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: ${SECOND}, `)));
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: late/fills/lost/jitter (${SECOND}, ){7}${SECOND}$`)));
       expect(s.agent.sent("hello")).toHaveLength(1);
       s.rt.destroy();
     });
 
-    it("falls back once frames are given up in 3 of 5 seconds, never 3 in a row (#1446)", async () => {
+    it("falls back once fragments are lost in 8 of 10 seconds, never 8 in a row (#1446)", async () => {
       const s = await up();
-      // Loss 300-700 ms into every second second: the reorder rule ticks each second from the connect.
-      const ran = await streamFor(s, 15_000, { swap: true, lose: (ms) => ms % 2_000 >= 1_300 && ms % 2_000 < 1_700 });
-      expect(ran).toBeLessThan(15_000);
+      const ran = await streamFor(s, 20_000, { swap: true, lose: (ms) => ms % 5_000 < 4_000 });
+      expect(ran).toBeLessThan(20_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: (${SECOND}, ){2}${SECOND}$`)));
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: late/fills/lost/jitter (${SECOND}, ){7}${SECOND}$`)));
       s.rt.destroy();
     });
 
-    it("falls back once frames are given up in 3 of 10 seconds, never 3 of 5 (#1446: a 20 ms spread at 360p)", async () => {
-      const s = await up();
-      // The same loss in every fourth second: no five seconds hold three damaged, nine do.
-      const ran = await streamFor(s, 20_000, { swap: true, lose: (ms) => ms % 4_000 >= 1_300 && ms % 4_000 < 1_700 });
-      expect(ran).toBeLessThan(20_000);
+    it("falls back on the standard codec of a session that offered PyroWave (#1446)", async () => {
+      const presenter: Presenter = { present: (f) => (f.close(), true), destroy: vi.fn(), device: {} as GPUDevice, presentTexture: () => true };
+      const s = await up(20, () => setup({ createPresenter: async () => presenter, warmPyroWave: async () => true }, true));
+      expect(s.agent.sent("hello")[0].pyrowave).toBe(true);
+      expect(await streamFor(s, 15_000, { swap: true, lose: true })).toBeLessThan(15_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: (${SECOND}, ){2}${SECOND}$`)));
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("never while a queue stands on the path: a round trip over 100 ms above the lowest (#1446)", async () => {
+      for (const [rttMs, falls] of [[121, false], [119, true]] as const) {
+        const s = await up(20);
+        s.agent.last.control({ type: "pong", id: 2, tc: performance.now() - rttMs, ts: 0, tw: 0 });
+        const ran = await streamFor(s, 15_000, { swap: true, lose: true });
+        expect(ran < 15_000).toBe(falls);
+        s.rt.destroy();
+      }
+    });
+
+    it("forgets how late the fills were while a queue stood, once it has drained (#1446)", async () => {
+      const s = await up(20);
+      const from = { seq: 0, pkt: { n: 0 } };
+      s.agent.last.control({ type: "pong", id: 2, tc: performance.now() - 121, ts: 0, tw: 0 });
+      expect(await streamFor(s, 8_000, { swap: true, lose: true }, from)).toBeGreaterThanOrEqual(8_000);
+      s.agent.last.control({ type: "pong", id: 3, tc: performance.now() - 20, ts: 0, tw: 0 });
+      expect(await streamFor(s, 12_000, { swap: 2, lose: true }, from)).toBeGreaterThanOrEqual(12_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("never while under REORDER_LATE_PCT of many fills are late, however many that is (#1446)", async () => {
+      // 8 fragments a frame, one pair in 24 (about 4 %) or in 6 (16 %) 25 ms late, the others 2 ms.
+      for (const [every, falls] of [[24, false], [6, true]] as const) {
+        const s = await up();
+        const ran = await streamFor(s, 20_000, { swap: (ms) => ((ms / 33) % every === 0 ? 25 : 2), lose: true, size: 8_000 });
+        expect(ran < 20_000).toBe(falls);
+        s.rt.destroy();
+      }
+    });
+
+    it("never on lateness that is only the page not reading (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 15_000, { swap: true, lose: true, audio: false })).toBeGreaterThanOrEqual(15_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
     it("never on Wi-Fi's few-ms swaps beside interference bursts that lose frames (#1446)", async () => {
       const s = await up();
-      // 2 ms late in every pair, and a burst losing frames in every fourth second: damaged 3 of 10.
-      expect(await streamFor(s, 30_000, { swap: 2, lose: (ms) => ms % 4_000 >= 1_300 && ms % 4_000 < 1_700 })).toBeGreaterThanOrEqual(30_000);
+      // 2 ms late in every pair, and a burst losing frames in every second.
+      expect(await streamFor(s, 30_000, { swap: 2, lose: (ms) => ms % 1_000 >= 300 && ms % 1_000 < 700 })).toBeGreaterThanOrEqual(30_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
-    it("never on fills 14 ms late, just under REORDER_SEVERE_MS, that lose frames every second (#1446)", async () => {
+    it("never on fills 9 ms late, just under REORDER_LATE_MS, that lose frames every second (#1446)", async () => {
       const s = await up();
-      expect(await streamFor(s, 15_000, { swap: 14, lose: true })).toBeGreaterThanOrEqual(15_000);
+      expect(await streamFor(s, 15_000, { swap: 9, lose: true })).toBeGreaterThanOrEqual(15_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
-    it("falls back within 10 s of the onset on fills 15 ms late, at REORDER_SEVERE_MS, that lose frames (#1446)", async () => {
+    it("falls back within 10 s of the onset on fills 10 ms late, at REORDER_LATE_MS, that lose frames (#1446)", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };
       expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      expect(await streamFor(s, 10_000, { swap: 15, lose: true }, from)).toBeLessThan(10_000);
+      expect(await streamFor(s, 10_000, { swap: 10, lose: true }, from)).toBeLessThan(10_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();
@@ -1898,14 +1964,14 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it("falls back when frames keep being lost with too few late fills to judge, once reordering was seen severe (#1446)", async () => {
+    it("falls back when frames keep being lost with few fills, most of them late (#1446)", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };
       expect(await streamFor(s, 6_000, { swap: true, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      // One late pair in eight: about 4 fills a second, under REORDER_MIN_SAMPLES.
-      expect(await streamFor(s, 10_000, { swap: (ms) => ms % 264 === 0 && 25, lose: true }, from)).toBeLessThan(10_000);
+      // One late pair in eight: about 4 fills a second, as when Chrome discards most late datagrams.
+      expect(await streamFor(s, 12_000, { swap: (ms) => ms % 264 === 0 && 25, lose: true }, from)).toBeLessThan(12_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: .*p99 \\? ms`)));
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();
     });
 
@@ -1935,21 +2001,21 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    /** Sparse 396 ms bursts every 3.5 s (12 pairs, ~2 dropped -> ~10 fills per burst, well under
+    /** Sparse 396 ms bursts every second (12 pairs, ~2 dropped -> ~10 fills per burst, well under
      *  100/s): `lateCount` non-dropped pairs arrive `lateMs` late, the rest 2 ms late, with loss
      *  across the burst. */
     function sparseBursts(lateCount: number, lateMs: number) {
       let curBurst = -1;
       let remaining = 0;
       const inBurst = (ms: number) => {
-        const p = ms % 3_500;
-        return p >= 2_300 && p < 2_696;
+        const p = ms % 1_000;
+        return p >= 300 && p < 696;
       };
       return {
         lose: inBurst,
         swap: (ms: number): number | false => {
           if (!inBurst(ms)) return false;
-          const b = Math.floor(ms / 3_500);
+          const b = Math.floor(ms / 1_000);
           if (b !== curBurst) {
             curBurst = b;
             remaining = lateCount;
@@ -1965,14 +2031,14 @@ describe("createWebTransportRuntime fallback", () => {
       };
     }
 
-    it("never on sparse bursts with a single 20 ms outlier: ~10 fills per burst (one 20 ms, rest 2 ms) and a lost frame every 3.5 s (#1446)", async () => {
+    it("never on sparse bursts with a single 20 ms outlier: ~10 fills per burst (one 20 ms, rest 2 ms) and a lost frame every second (#1446)", async () => {
       const s = await up();
       expect(await streamFor(s, 30_000, sparseBursts(1, 20))).toBeGreaterThanOrEqual(30_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
-    it("falls back on sparse bursts when several fills per burst are at least REORDER_SEVERE_MS late (#1446)", async () => {
+    it("falls back on sparse bursts when four fills per burst are at least REORDER_LATE_MS late (#1446)", async () => {
       const s = await up();
       expect(await streamFor(s, 30_000, sparseBursts(4, 20))).toBeLessThan(30_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
@@ -1980,35 +2046,39 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it.each([[2, 15], [2, 20], [3, 20]])("never on sparse bursts every 3.5 s with %i fills %i ms late in each (#1836)", async (count, lateMs) => {
+    it.each([[2, 15], [2, 20], [3, 20]])("never on sparse bursts every second with %i fills %i ms late in each, on a path that reorders at 5 ms or less (#1836)", async (count, lateMs) => {
       const s = await up();
-      expect(await streamFor(s, 30_000, sparseBursts(count, lateMs))).toBeGreaterThanOrEqual(30_000);
+      expect(await streamFor(s, 30_000, { ...sparseBursts(count, lateMs), audio: 5 })).toBeGreaterThanOrEqual(30_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
-    it("a sparse second with 2 or 3 severe fills keeps the last severe verdict (#1836)", async () => {
-      const s = await up();
-      const from = { seq: 0, pkt: { n: 0 } };
-      expect(await streamFor(s, 6_000, { swap: true, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      // About 25 fills a second, 2 or 3 of them 25 ms late and the rest 2 ms. Every 15th pair: never
-      // one that loses a frame (every 5th, from the 5th), which would leave a second with one.
-      const thin = { swap: (ms: number) => (ms % 495 === 0 ? 25 : 2), lose: true };
-      expect(await streamFor(s, 10_000, thin, from)).toBeLessThan(10_000);
-      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
-      s.rt.destroy();
+    it("never at a 5 ms spread, however many fills are late; at 10 ms it falls back (#1446)", async () => {
+      for (const [audio, falls] of [[5, false], [10, true]] as const) {
+        const s = await up();
+        expect((await streamFor(s, 20_000, { swap: true, lose: true, audio })) < 20_000).toBe(falls);
+        s.rt.destroy();
+      }
     });
 
-    it("never when frames are given up in 2 of 10 seconds (#1446)", async () => {
+    it("without audio falls back on a share of late fills alone, a higher one (#1446)", async () => {
+      // 8 fragments a frame, one pair in 12 (about 8 %) or in 4 (25 %) 25 ms late, the others 2 ms.
+      for (const [every, falls] of [[12, false], [4, true]] as const) {
+        const s = await up();
+        const ran = await streamFor(s, 20_000, { swap: (ms) => ((ms / 33) % every === 0 ? 25 : 2), lose: true, size: 8_000, audio: null });
+        expect(ran < 20_000).toBe(falls);
+        s.rt.destroy();
+      }
+    });
+
+    it("never when fragments are lost in 7 of 10 seconds (#1446)", async () => {
       const s = await up();
-      // The same loss in every sixth second: no ten seconds hold three damaged.
-      expect(await streamFor(s, 25_000, { swap: true, lose: (ms) => ms % 6_000 >= 1_300 && ms % 6_000 < 1_700 })).toBeGreaterThanOrEqual(25_000);
+      expect(await streamFor(s, 35_000, { swap: true, lose: (ms) => ms % 10_000 < 7_000 && ms % 1_000 >= 300 && ms % 1_000 < 700 })).toBeGreaterThanOrEqual(35_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
-    it("never on loss without reordering, nor on reordering that costs no frame", async () => {
+    it("never on loss without reordering, nor on reordering that loses nothing", async () => {
       for (const o of [{ swap: false, lose: true }, { swap: true, lose: false }]) {
         const s = await up();
         expect(await streamFor(s, 12_000, o)).toBeGreaterThanOrEqual(12_000);

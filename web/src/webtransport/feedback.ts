@@ -1,6 +1,8 @@
 // Receiver feedback for congestion control: protocol/transport-webtransport.md §Feedback.
 // The agent turns it into the rate estimate that drives the session's ABR.
 
+import { CHANNEL_AUDIO } from "./framing";
+
 /** §Feedback: every 50 ms while datagrams arrive. */
 export const FEEDBACK_MS = 50;
 const MAX_COUNT = 8192;
@@ -18,14 +20,23 @@ export const REORDER_HISTORY_MS = 1_000;
 export const REORDER_MIN_SAMPLES = 8;
 /** Below about 100 measurements in the history this is the largest one or two. */
 const REORDER_PERCENTILE = 0.99;
-/** Below this many fills `ceil(0.99 * n) === n` (the single largest fill); the reorder judge uses
- *  the 2nd-largest instead so one outlier in a sparse second cannot mark the path severe (#1446). */
-export const REORDER_PERCENTILE_MIN_SAMPLES = 100;
+/** Below this many fills `ceil(0.99 * n) === n` (the single largest fill); `lateness` uses the
+ *  2nd-largest instead, so it is not one outlier in a sparse second (#1446). */
+const REORDER_PERCENTILE_MIN_SAMPLES = 100;
 const BUCKET_MS = 5;
-/** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
- *  (#1446), a multiple of {@link BUCKET_MS}. Lab pass 2: `delay 10ms 10ms` measured 17-19 ms,
- *  `delay 5ms 5ms` 9-10, so 15 leaves 5 ms margin. */
-export const REORDER_SEVERE_MS = 15;
+/** A fill at least this late is one the reorder fallback counts (#1446), a multiple of
+ *  {@link BUCKET_MS}: the most a 5 ms spread (netem `delay 5ms 5ms`) delivers late. */
+export const REORDER_LATE_MS = 10;
+/** No agent datagram read for longer than this is a stall, not the stream: audio sends one every
+ *  10 ms. The reorder fallback takes a fill's longest stall off its lateness (#1446). */
+export const STALL_MS = 10;
+/** Audio leaves the agent every 10 ms whatever the picture does, in a rhythm: its sound server's
+ *  blocks (512 or 1024 samples, `deploy/audio/`) against Opus packets of 480. That repeats every 16
+ *  or 32 packets, so two packets this many apart leave exactly this many times 10 ms apart. */
+const AUDIO_LAG = 32;
+const AUDIO_PACKET_MS = 10;
+/** Fewer pairs than this in a second give no jitter: half of what a second of audio has. */
+const AUDIO_MIN_PAIRS = 50;
 /** The most missing ranges held for the reorder window: past it, the oldest go first (read as lost). */
 export const MAX_GAPS = 4096;
 /** Channels whose datagrams carry `pkt_seq` (§Channels): video, audio, audio redundancy, FEC. */
@@ -123,8 +134,14 @@ class LatenessWindow {
 export interface Lateness {
   samples: number;
   p99Ms: number | null;
-  /** The fills at least {@link REORDER_SEVERE_MS} late. */
-  severe: number;
+}
+
+/** What the reorder fallback judges of the last second: its fills, those {@link REORDER_LATE_MS} late,
+ *  and how unevenly the path delivered the audio (null: too little of it, or none). */
+export interface PathLateness {
+  fills: number;
+  late: number;
+  jitterMs: number | null;
 }
 
 export interface FeedbackMessage {
@@ -160,6 +177,17 @@ export class FeedbackRecorder {
   /** Every fill of a gap still tracked, whatever the gap was judged and whatever {@link capMs} is:
    *  how late the path really delivers, for the reorder fallback (#1446). */
   private readonly rawWin = new LatenessWindow();
+  /** The same fills less the longest stall each waited through: a page that reads late, in bursts,
+   *  makes mild reordering look severe (#1446 lab: 5 ms read as 15-25 ms late for 7 s). */
+  private readonly pathWin = new LatenessWindow();
+  /** The stalls of the last {@link MAX_REORDER_MS}, when each ended; longest first, each later one
+   *  shorter, so the first after a gap opened is the longest it saw. */
+  private stalls: { at: number; ms: number }[] = [];
+  /** When each of the last 64 audio packets arrived, by `packet_seq`. */
+  private readonly audioAt: { seq: number; at: number }[] = [];
+  /** The last second's audio packets: how much later than {@link AUDIO_LAG} packets before it each
+   *  came than it was sent, squared. */
+  private audioShifts: { at: number; sq: number }[] = [];
   private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
   /** Datagrams that arrived since the last emitted message (for judging pending burst gaps). */
   private received = 0;
@@ -192,22 +220,32 @@ export class FeedbackRecorder {
    *  hold budget ({@link capMs}): the fills, and the 99th percentile's 5 ms bucket as its lower edge
    *  in ms (at least that late), null below {@link REORDER_MIN_SAMPLES} fills. Below
    *  {@link REORDER_PERCENTILE_MIN_SAMPLES} fills, `ceil(0.99 * n)` is the single largest fill, so
-   *  the 2nd-largest fill is used instead: one outlier in a sparse second must not mark the path
-   *  severe. Only datagrams that reached the page count: Chrome discards some of the latest unread (#1446). */
+   *  the 2nd-largest fill is used instead, so it is not one outlier in a sparse second. Only
+   *  datagrams that reached the page count: Chrome discards some of the latest unread (#1446). */
   lateness(now: number): Lateness {
     const b = this.rawWin.bucket(now, true);
-    return {
-      samples: this.rawWin.count(now),
-      p99Ms: b === null ? null : b * BUCKET_MS,
-      severe: this.rawWin.atLeast(REORDER_SEVERE_MS, now),
-    };
+    return { samples: this.rawWin.count(now), p99Ms: b === null ? null : b * BUCKET_MS };
+  }
+
+  /** The same fills, less the page's own stalls ({@link STALL_MS}), and the standard deviation of the
+   *  path's delay as the audio saw it, for the reorder fallback: that measures the link, whatever
+   *  the picture's size (#1446 lab: 3 ms at a 5 ms spread, 5.7 ms at 10 ms). */
+  pathLateness(now: number): PathLateness {
+    this.audioShifts = this.audioShifts.filter((d) => now - d.at <= REORDER_HISTORY_MS);
+    const n = this.audioShifts.length;
+    // Each shift is the difference of two packets' delays: twice the variance of one.
+    const jitterMs = n < AUDIO_MIN_PAIRS ? null : Math.sqrt(this.audioShifts.reduce((sum, d) => sum + d.sq, 0) / n / 2);
+    return { fills: this.pathWin.count(now), late: this.pathWin.atLeast(REORDER_LATE_MS, now), jitterMs };
   }
 
   /** One datagram as it arrived, at `at` ms on the monotonic clock. */
   record(datagram: Uint8Array, at: number): void {
     if (datagram.length < 5 || !COUNTED.has(datagram[0])) return;
-    const pktSeq = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength).getUint32(1, true);
+    const view = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength);
+    const pktSeq = view.getUint32(1, true);
     this.timeReordering(pktSeq, at);
+    // §Audio: the u16 `packet_seq` follows. Not its `0x06` copy, which leaves one packet later.
+    if (datagram[0] === CHANNEL_AUDIO && datagram.length >= 7) this.timeAudio(view.getUint16(5, true), at);
     this.received++;
     this.rateReceived++;
     if (this.next === null) this.next = pktSeq;
@@ -219,6 +257,13 @@ export class FeedbackRecorder {
     this.bytes += datagram.length;
   }
 
+  private timeAudio(seq: number, at: number): void {
+    const before = (seq - AUDIO_LAG) & 0xffff;
+    const was = this.audioAt[before % 64];
+    if (was?.seq === before) this.audioShifts.push({ at, sq: (at - was.at - AUDIO_LAG * AUDIO_PACKET_MS) ** 2 });
+    this.audioAt[seq % 64] = { seq, at };
+  }
+
   private timeReordering(pktSeq: number, at: number): void {
     // Expire first: a fill past the bound is not reordering.
     let old = 0;
@@ -226,6 +271,10 @@ export class FeedbackRecorder {
     this.drop(old);
     const quietMs = at - (this.lastAt ?? at);
     this.lastAt = at;
+    if (quietMs > STALL_MS) {
+      this.stalls = this.stalls.filter((q) => q.ms > quietMs && at - q.at <= MAX_REORDER_MS);
+      this.stalls.push({ at, ms: quietMs });
+    }
     if (this.highest === null || after(pktSeq, this.highest)) {
       const width = (pktSeq - (this.highest ?? pktSeq) - 1) >>> 0;
       if (this.highest !== null && width > 0) {
@@ -255,8 +304,10 @@ export class FeedbackRecorder {
     const m = this.gaps[lo - 1];
     if (!m || ((pktSeq - m.from) >>> 0) >= ((m.to - m.from) >>> 0)) return;
     const gap = m.gap;
-    const bucket = Math.min(Math.floor((at - gap.at) / BUCKET_MS), this.bucketCount - 1);
+    const bucketOf = (ms: number) => Math.min(Math.floor(ms / BUCKET_MS), this.bucketCount - 1);
+    const bucket = bucketOf(at - gap.at);
     this.rawWin.add(bucket, 1, at);
+    this.pathWin.add(bucketOf(at - gap.at - (this.stalls.find((q) => q.at > gap.at)?.ms ?? 0)), 1, at);
     if (gap.state === "reorder") this.measure(bucket, 1, at, gap.fromOpen);
     else if (gap.state === "pending") (gap.late ??= new Array<number>(this.bucketCount).fill(0))[bucket]++;
     if (((m.to - m.from) >>> 0) === 1) {
