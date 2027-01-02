@@ -847,6 +847,8 @@ pub(crate) struct Estimator {
     /// What the encoder is asked to send now, setpoint plus FEC, kbit/s on the wire; `None`
     /// counts every window busy. Only a busy window sets or renews the hold.
     pub(crate) encoder_kbps: Option<f64>,
+    /// [`Governor::keyframe_risked`] at the report being taken: it gives no reading.
+    pub(crate) keyframe_risked: bool,
     /// v2: the open loss-floor bin (start, received, lost), the closed ones (datagrams a
     /// second, loss), and the loss floor ([`Self::loss_floor`]).
     floor_bin: Option<(Instant, i64, i64)>,
@@ -1212,6 +1214,7 @@ impl Estimator {
             heavy_since: None,
             random_burst: None,
             encoder_kbps: None,
+            keyframe_risked: false,
             floor_bin: None,
             floor_bins: VecDeque::new(),
             floor: 0.0,
@@ -2495,9 +2498,12 @@ impl Estimator {
 
         // Rule 2 (#1433): arrivals stretched past their send spacing after the gap correction.
         // Loss is no reading: the datagrams that arrived are measured against their own sending.
+        // Nor is a keyframe at risk for its room: it was sent over what a slower link carries, and
+        // the hold it set took 13 % off the setpoint for 10 s (sim, 20 Mbit/s and 87 kB).
         let read = m
             .delivered_kbps
             .zip(m.arrived_sent_kbps)
+            .filter(|_| !self.keyframe_risked)
             .filter(|&(d, s)| m.fresh && !app_limited && d < LINK_LIMITED * s)
             .map(|(d, _)| BETA * d);
         // The hold (`HOLD`): what a congested window delivered, or a confirmed reading. Only while
@@ -3868,7 +3874,7 @@ impl Governor {
     /// The estimator's loss may be the last keyframe's own, for the room it was given: that is not
     /// all acknowledged, or lost a packet no longer ago than a loss takes to be counted and leave
     /// `LOSS_WINDOW`. The refusal answers such a loss; FEC for it took 17 % off the setpoint for 12 s
-    /// (sim, 20 Mbit/s and 87 kB).
+    /// (sim, 20 Mbit/s and 87 kB). Nor is a reading then the link's ([`Estimator::measured`]).
     pub(crate) fn keyframe_risked(&self, now: Instant) -> bool {
         self.4.lock().risked(now)
     }

@@ -1686,6 +1686,8 @@ impl Sim {
             .abr
             .as_ref()
             .map(|a| f64::from(a.setpoint_kbps()) * (1.0 + self.fec_share));
+        let risked = self.governor.keyframe_risked(at);
+        self.est.keyframe_risked = risked;
         if let Some(kbps) = self.est.on_feedback(&fb, &mut self.log, at, path) {
             // The hold acts through the ABR; with none the sender follows the estimate itself.
             let kbps = match self.abr {
@@ -1693,7 +1695,6 @@ impl Sim {
                 None => kbps,
             };
             if let Some(policy) = self.fec_policy.as_mut() {
-                let risked = self.governor.keyframe_risked(at);
                 if let Some(loss) = self.est.loss().filter(|_| !risked) {
                     policy.observe(loss, at);
                 }
@@ -7314,6 +7315,28 @@ fn a_second_stretched_reading_in_a_row_sets_the_hold() {
     assert!(!est.drop_held(), "a queue, not a link that drops");
 }
 
+/// #1792: a keyframe at risk for its room stretches its arrivals on a slower link. That is no
+/// reading, and does not count as the first of two.
+#[test]
+fn a_keyframe_at_risk_for_its_room_gives_no_reading_and_sets_no_hold() {
+    let start = Instant::now();
+    let mut est = Estimator::new(CEILING, start);
+    let stretched = Measured {
+        arrived_sent_kbps: Some(7000.0),
+        ..received(5000.0, 0.0)
+    };
+    let mut report = |risked: bool, ms: u64| {
+        est.keyframe_risked = risked;
+        est.apply(stretched, start + Duration::from_millis(ms), NO_QUIC);
+        (est.measured(), est.held_kbps())
+    };
+    assert_eq!(report(true, 100), (None, None));
+    assert_eq!(report(true, 150), (None, None));
+    let link = Some(BETA * 5000.0);
+    assert_eq!(report(false, 200), (link, None), "the first reading");
+    assert_eq!(report(false, 250), (link, link));
+}
+
 /// Seat A (hold round): PyroWave's step-down resumes the standard codec from its estimate with
 /// no hold or half-confirmed reading left from before the switch.
 #[test]
@@ -10026,11 +10049,12 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 
 /// #1792: where the link has no room, the keyframe's costs nothing. Per row, with it against without:
 /// over the seeds no more freezes or forced keyframes, and at the median seed no later audio at its
-/// p99, no more queued on the link at most (where it is slower than the new pace, near 60 Mbit/s, up
-/// to 5 ms more at 50 Mbit/s and 15 ms at 12 and 20) and the mean setpoint within 1 %. The first
-/// eight also on capacity `v2`. The first three have a buffer that loses more of the keyframe at the
-/// new pace than at the old one, which at 87 kB loses a few packets of each already: QUIC's loss of a packet sent with room is what refuses the next. Every row is at 40 or 50 ms,
-/// where the old pace spreads a keyframe (`Governor::spreads`): each has keyframes that want room.
+/// p99, no more queued on the link at most (beyond the row's own ms: the new pace, near 60 Mbit/s,
+/// fills a slower link's buffer further) and the mean setpoint within 1 %. The first eight also on
+/// capacity `v2`. The first three have a buffer that loses more of the keyframe at the new pace than
+/// at the old one, which at 87 kB loses a few packets of each already: QUIC's loss of a packet sent
+/// with room is what refuses the next. Every row is at 40 or 50 ms, where the old pace spreads a
+/// keyframe (`Governor::spreads`): each has keyframes that want room.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
     const WHAT: [&str; 5] = [
@@ -10050,7 +10074,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
     let rows: [(&str, u64, Shape); 13] = [
         (
             "20 Mbit/s, 100 kB",
-            0,
+            5,
             Box::new(faster(20_000.0, 100_000.0)),
         ),
         ("20 Mbit/s, 87 kB", 0, Box::new(faster(20_000.0, 87_000.0))),

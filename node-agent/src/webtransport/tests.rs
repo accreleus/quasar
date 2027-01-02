@@ -2741,7 +2741,7 @@ fn feedback_carrying_decoded_reads_the_same_in_both_capacity_modes() {
 }
 
 /// #1792: a loss reported while a keyframe given room is on its way is that room's, which a refusal
-/// answers: it raises no FEC.
+/// answers: it raises no FEC, and the estimator is told.
 #[test]
 fn a_loss_while_a_keyframe_has_room_raises_no_fec() {
     let base = std::time::Instant::now();
@@ -2752,9 +2752,12 @@ fn a_loss_while_a_keyframe_has_room_raises_no_fec() {
         assert!(!room || governor.keyframe(base, 145_000));
         let mut control = Control::new(&rate, Arc::default(), true, governor);
         answered_but(&mut control, 0, base, |i| i % 20 == 4);
-        control.fec.unwrap().overhead()
+        (
+            control.fec.unwrap().overhead(),
+            control.estimator.keyframe_risked,
+        )
     };
-    assert_eq!([fec(false), fec(true)], [0.25, 0.0]);
+    assert_eq!([fec(false), fec(true)], [(0.25, false), (0.0, true)]);
 }
 
 /// #1433 lab R3 (NVIDIA lab host, 2026-11-22): the hold's line reaches the ABR as video under the
