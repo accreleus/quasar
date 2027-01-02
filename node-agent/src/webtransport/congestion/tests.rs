@@ -10053,8 +10053,8 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 /// p99, no more queued on the link at most (beyond the row's own ms: the new pace, near 60 Mbit/s,
 /// fills a slower link's buffer further), the mean setpoint within 1 % and at most one keyframe's
 /// share of datagrams (30) more dropped in the minute. The first eight also on capacity `v2`. The first three have a buffer that loses more of the keyframe at the new pace than
-/// at the old one, which at 87 kB loses a few packets of each already: QUIC's loss of a packet sent
-/// with room is what refuses the next. Every row is at 40 or 50 ms, where the old pace spreads a
+/// at the old one, which at 87 kB loses a few packets of each already. At 108 kB it is under the
+/// `LOSS_LOW` that ends room, so only QUIC's loss of a packet sent with room refuses the next. Every row is at 40 or 50 ms, where the old pace spreads a
 /// keyframe (`Governor::spreads`): each has keyframes that want room.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
@@ -10075,9 +10075,9 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
     type Shape<'a> = Box<dyn Fn(&mut Sim, u64) + Sync + 'a>;
     let rows: [(&str, u64, Shape); 13] = [
         (
-            "20 Mbit/s, 100 kB",
-            5,
-            Box::new(faster(20_000.0, 100_000.0)),
+            "20 Mbit/s, 108 kB",
+            10,
+            Box::new(faster(20_000.0, 108_000.0)),
         ),
         ("20 Mbit/s, 87 kB", 0, Box::new(faster(20_000.0, 87_000.0))),
         (
