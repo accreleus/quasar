@@ -40,6 +40,7 @@
 //! be late where neither witness sees it, but a pacer that oversleeps does it in every run. The
 //! bounds don't move with load.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use glib::translate::UnsafeFrom;
@@ -1506,6 +1507,91 @@ fn a_real_rtprtxsend_repair_leaves_ahead_of_queued_media() {
         waited <= RTX_LIMIT_MS + TIMER_SLACK_MS,
         "the repair waited {waited:.1} ms, over {RTX_LIMIT_MS:.1} ms"
     );
+}
+
+/// #1963: the element `enable_abr` hands `webrtcbin` passes on retransmission requests only up
+/// to the resend share, and every other upstream event.
+#[test]
+fn requests_past_the_resend_share_do_not_reach_rtprtxsend() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut cfg = host_cfg(false);
+    cfg.stream.bitrate_kbps = KBPS;
+    cfg.stream.fps = 60;
+    let webrtc = gst::ElementFactory::make("webrtcbin").build().unwrap();
+    let encoder = gst::ElementFactory::make("openh264enc").build().unwrap();
+    encoder.set_property("bitrate", KBPS * 1000);
+    let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+    let (tx, _trace) = mpsc::channel(16);
+    let trace = DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+    abr_glue::enable_abr(
+        &webrtc,
+        &encoder,
+        &cfg,
+        metrics.clone(),
+        trace,
+        "resend-limit".into(),
+        None,
+        super::super::webrtc_transport::VideoEncoderGate::accepted_for_test(),
+    );
+    let bwe = webrtc
+        .emit_by_name::<Option<gst::Element>>(
+            "request-aux-sender",
+            &[&None::<gstreamer_webrtc::WebRTCDTLSTransport>],
+        )
+        .expect("enable_abr hands webrtcbin an rtpgccbwe");
+
+    // Stands where `rtprtxsend` does.
+    let passed = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+    let into = passed.clone();
+    let before = gst::Pad::builder(gst::PadDirection::Src)
+        .event_function(move |_, _, event| {
+            if let Some(s) = event.structure() {
+                *into
+                    .lock()
+                    .unwrap()
+                    .entry(s.name().to_string())
+                    .or_default() += 1;
+            }
+            true
+        })
+        .build();
+    before.link(&bwe.static_pad("sink").unwrap()).unwrap();
+    before.set_active(true).unwrap();
+    bwe.set_state(gst::State::Paused).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
+
+    let src = bwe.static_pad("src").unwrap();
+    let ask = |name: &str, n: u32| {
+        for seq in 0..n {
+            src.send_event(gst::event::CustomUpstream::new(
+                gst::Structure::builder(name)
+                    .field("seqnum", seq)
+                    .field("ssrc", 1u32)
+                    .build(),
+            ));
+        }
+    };
+    let asked = Instant::now();
+    ask("GstRTPRetransmissionRequest", 1000);
+    let took = asked.elapsed().as_secs_f64();
+    ask("GstForceKeyUnit", 50);
+
+    let passed = std::mem::take(&mut *passed.lock().unwrap());
+    // One second of a quarter of 8 Mbit/s, and what the asking itself earned.
+    let packets = 2_000_000.0 / (f64::from(cfg.rtp_mtu) * 8.0);
+    let resends = passed.get("GstRTPRetransmissionRequest").copied();
+    let resends = resends.unwrap_or(0) as f64;
+    assert!(
+        (packets - 1.0..=packets * (1.0 + took) + 1.0).contains(&resends),
+        "{resends} of 1000 requests passed, not {packets:.0}"
+    );
+    assert_eq!(passed.get("GstForceKeyUnit"), Some(&50));
+    bwe.set_state(gst::State::Null).unwrap();
+    before.set_active(false).unwrap();
+    metrics.clear_hooks();
 }
 
 /// Parsed `rtpgccbwe` per-tick `TRACE` log emitted by `State::create_buffer_list()`:

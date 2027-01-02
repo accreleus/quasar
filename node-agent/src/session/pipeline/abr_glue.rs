@@ -1042,6 +1042,78 @@ impl FecPacing {
     }
 }
 
+/// Resends may take this share of the bitrate (#1963). `rtprtxsend` answers every request and
+/// has no limit of its own: on a full link its resends are lost and asked for again, and they
+/// keep the link full with the encoder at its floor.
+const RTX_SHARE: f64 = 0.25;
+/// Unused share is saved up for this long, so the repairs of a 200 ms outage leave at once.
+const RTX_CREDIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The resends one transport may still make, in bits. Starts full.
+struct RtxBudget {
+    bits: f64,
+    at: std::time::Instant,
+}
+
+impl RtxBudget {
+    fn new(now: std::time::Instant) -> Self {
+        RtxBudget {
+            bits: f64::INFINITY,
+            at: now,
+        }
+    }
+
+    /// Whether a resend of `packet_bits` fits at `kbps`; takes it when it does.
+    fn take(&mut self, kbps: u32, packet_bits: f64, now: std::time::Instant) -> bool {
+        let rate = f64::from(kbps) * 1000.0 * RTX_SHARE;
+        let earned = rate * now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.bits = (self.bits + earned).min(rate * RTX_CREDIT.as_secs_f64());
+        if self.bits < packet_bits {
+            return false;
+        }
+        self.bits -= packet_bits;
+        true
+    }
+}
+
+/// Drop the retransmission requests that would take resends past [`RTX_SHARE`] of `kbps()`.
+/// The request does not say how large the packet is, so each counts as a full one. The browser
+/// asks again for what it still misses.
+fn limit_resends(
+    bwe: &gst::Element,
+    rtp_mtu: u32,
+    session_id: String,
+    kbps: impl Fn() -> u32 + Send + Sync + 'static,
+) {
+    let Some(pad) = bwe.static_pad("src") else {
+        return;
+    };
+    let packet_bits = f64::from(rtp_mtu) * 8.0;
+    let budget = Mutex::new(RtxBudget::new(std::time::Instant::now()));
+    let said = std::sync::Once::new();
+    pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+        let asks = info.event().is_some_and(|e| {
+            e.structure()
+                .is_some_and(|s| s.name() == "GstRTPRetransmissionRequest")
+        });
+        let now = std::time::Instant::now();
+        if !asks || budget.lock().unwrap().take(kbps(), packet_bits, now) {
+            return gst::PadProbeReturn::Ok;
+        }
+        said.call_once(|| {
+            tracing::info!(
+                token = "abr-resends-limited",
+                session_id = %session_id,
+                "the browser asks for more resends than {:.0} % of the bitrate; the rest are \
+                 left out (said once per transport)",
+                RTX_SHARE * 100.0
+            );
+        });
+        gst::PadProbeReturn::Drop
+    });
+}
+
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
 /// `QUASAR_ABR`, `QUASAR_ABR_MODE`.
 ///
@@ -1130,6 +1202,7 @@ pub(super) fn enable_abr(
     let choice = cfg.encoder;
     let codec = cfg.stream.codec;
     let fps = abr_loop.fps();
+    let rtp_mtu = cfg.rtp_mtu;
     let floor_bps = (plan.launch_floor_kbps as u64).saturating_mul(1000);
     let ceiling_bps = (plan.ceiling_kbps as u64).saturating_mul(1000);
 
@@ -1154,6 +1227,14 @@ pub(super) fn enable_abr(
             *fec_pacing.pacer.lock().unwrap() = Some(bwe.downgrade());
             fec_pacing.apply();
         }
+        let rate_loop = abr_loop.clone();
+        limit_resends(&bwe, rtp_mtu, fec_pacing.session_id.clone(), move || {
+            // `Off` leaves the encoder at the launch rate whatever the governor says.
+            match rate_loop.mode {
+                AbrMode::Off => (ceiling_bps / 1000) as u32,
+                _ => rate_loop.governor.lock().unwrap().setpoint_kbps(),
+            }
+        });
         // Keep the estimator's own search within the tier bounds (bps); guarded in case a
         // future plugin rev renames these.
         if bwe.find_property("min-bitrate").is_some() {
@@ -2387,6 +2468,26 @@ mod tests {
 
     fn init() {
         gst::init().unwrap();
+    }
+
+    #[test]
+    fn resends_stay_within_a_quarter_of_the_bitrate() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let packet = 1200.0 * 8.0;
+        let asked = |budget: &mut RtxBudget, kbps, ms| {
+            (0..2000)
+                .filter(|_| budget.take(kbps, packet, at(ms)))
+                .count()
+        };
+        let mut budget = RtxBudget::new(start);
+        assert_eq!(asked(&mut budget, 8000, 0), 208, "1 s of 2 Mbit/s at once");
+        assert_eq!(asked(&mut budget, 8000, 500), 104, "500 ms of it");
+        assert_eq!(asked(&mut budget, 8000, 60_000), 208, "never more than 1 s");
+        // A step down takes the saved credit with it.
+        assert_eq!(asked(&mut budget, 8000, 61_000), 208);
+        assert!(budget.take(8000, packet, at(61_900)));
+        assert_eq!(asked(&mut budget, 4000, 61_900), 104);
     }
 
     // ---- amendment 5: which floor is ABSOLUTE ----
