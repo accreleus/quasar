@@ -1693,7 +1693,8 @@ impl Sim {
                 None => kbps,
             };
             if let Some(policy) = self.fec_policy.as_mut() {
-                if let Some(loss) = self.est.loss() {
+                let risked = self.governor.keyframe_risked(at);
+                if let Some(loss) = self.est.loss().filter(|_| !risked) {
                     policy.observe(loss, at);
                 }
                 let room = (kbps / self.floor_kbps - 1.0).max(0.0);
@@ -3140,6 +3141,8 @@ fn a_keyframes_room_is_its_own_bytes_until_they_are_acknowledged() {
 /// #1792: QUIC losing a packet sent with room refuses the next keyframes any for `HOLD`, also when
 /// the room was given back by then: quinn counts the ACK's packets, headers and all, before it
 /// declares the keyframe's last datagrams lost. A packet sent before or after the room says nothing.
+/// FEC waits (`keyframe_risked`) from the keyframe to its last acknowledgement, and on a loss until
+/// the estimator has counted and dropped it.
 #[test]
 fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
     let start = Instant::now();
@@ -3152,9 +3155,12 @@ fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
 
     assert!(governor.keyframe(at(100), 145_000));
     w.on_congestion_event(at(130), at(99), false, 1200);
+    assert!(!governor.keyframe_risked(at(131)), "not its own loss");
     assert!(governor.keyframe(at(1100), 145_000), "sent before it");
+    assert!(governor.keyframe_risked(at(1156)), "not all in");
     w.acknowledged(at(1157), at(1100), 146_000, false);
     w.on_congestion_event(at(1300), at(1200), false, 1200);
+    assert!(!governor.keyframe_risked(at(1301)), "all in, none lost");
     assert!(governor.keyframe(at(2100), 145_000), "sent after the room");
 
     w.acknowledged(at(2157), at(2100), 146_000, false);
@@ -3162,6 +3168,8 @@ fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
     w.on_congestion_event(at(2157), at(2130), false, 1200);
     assert!(!governor.keyframe(at(3100), 145_000), "its last datagram");
     assert_eq!(w.window(), 200_000);
+    assert!(governor.keyframe_risked(at(3156)), "its loss still counts");
+    assert!(!governor.keyframe_risked(at(3157)), "no longer");
     assert!(!governor.keyframe(at(2157 + hold - 1), 145_000));
     assert!(governor.keyframe(at(2157 + hold), 145_000));
     w.on_congestion_event(at(2200 + hold), at(2160 + hold), false, 1200);
@@ -10018,10 +10026,10 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 
 /// #1792: where the link has no room, the keyframe's costs nothing. Per row, with it against without:
 /// over the seeds no more freezes or forced keyframes, and at the median seed no later audio at its
-/// p99, no more queued on the link at most (on links a little over the rate, which take the keyframe
-/// faster than they carry it, up to 15 ms more) and the mean setpoint within 1 %. The first seven also
-/// on capacity `v2`. The first two have a buffer the keyframe fits at the old pace and not at the new
-/// one: QUIC's loss of a packet sent with room is what refuses the next. Every row is at 40 or 50 ms,
+/// p99, no more queued on the link at most (where it is slower than the new pace, near 60 Mbit/s, up
+/// to 5 ms more at 50 Mbit/s and 15 ms at 12 and 20) and the mean setpoint within 1 %. The first
+/// eight also on capacity `v2`. The first three have a buffer that loses more of the keyframe at the
+/// new pace than at the old one, which at 87 kB loses a few packets of each already: QUIC's loss of a packet sent with room is what refuses the next. Every row is at 40 or 50 ms,
 /// where the old pace spreads a keyframe (`Governor::spreads`): each has keyframes that want room.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
@@ -10039,14 +10047,19 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
         }
     };
     type Shape<'a> = Box<dyn Fn(&mut Sim, u64) + Sync + 'a>;
-    let rows: [(&str, u64, Shape); 12] = [
+    let rows: [(&str, u64, Shape); 13] = [
+        (
+            "20 Mbit/s, 100 kB",
+            0,
+            Box::new(faster(20_000.0, 100_000.0)),
+        ),
         ("20 Mbit/s, 87 kB", 0, Box::new(faster(20_000.0, 87_000.0))),
         (
-            "policed 20 Mbit/s, 90 kB",
+            "policed 20 Mbit/s, 100 kB",
             0,
             Box::new(|s, k| {
                 faster(20_000.0, 256_000.0)(s, k);
-                s.bucket_bytes = Some(90_000.0);
+                s.bucket_bytes = Some(100_000.0);
             }),
         ),
         ("5 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 5000.0))),
@@ -10069,7 +10082,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
         ),
         (
             "reordering 20 ms",
-            0,
+            5,
             Box::new(|s, k| {
                 s.with_line(0, false);
                 s.reorder_us = Box::new(move |seq| netem_us(seq, k, 20_000));
@@ -10099,7 +10112,7 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
         ("20 Mbit/s, 60 kB", 0, Box::new(faster(20_000.0, 60_000.0))),
     ];
     let mut bad = Vec::new();
-    for (legacy, rows) in [(true, &rows[..]), (false, &rows[..7])] {
+    for (legacy, rows) in [(true, &rows[..]), (false, &rows[..8])] {
         for (name, queue_ms, shape) in rows {
             let runs = over(KEY_ROOM_SEEDS, |k| {
                 [false, true].map(|on| {

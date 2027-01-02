@@ -3744,6 +3744,14 @@ impl Room {
     fn clean(&self) -> bool {
         self.lost.zip(self.at).is_none_or(|(lost, at)| lost < at)
     }
+
+    /// [`Governor::keyframe_risked`].
+    fn risked(&self, now: Instant) -> bool {
+        match self.lost.filter(|_| !self.clean()) {
+            Some(at) => now.saturating_duration_since(at) < RUN_MAX_WAIT + LOSS_WINDOW,
+            None => self.left > 0,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3855,6 +3863,14 @@ impl Governor {
         let bps = self.0.load(Ordering::Relaxed) as f64;
         let most = governed_window(bps, WINDOW_RTT_MIN);
         self.4.give(now, bytes.min(most as u64))
+    }
+
+    /// The estimator's loss may be the last keyframe's own, for the room it was given: that is not
+    /// all acknowledged, or lost a packet no longer ago than a loss takes to be counted and leave
+    /// `LOSS_WINDOW`. The refusal answers such a loss; FEC for it took 17 % off the setpoint for 12 s
+    /// (sim, 20 Mbit/s and 87 kB).
+    pub(crate) fn keyframe_risked(&self, now: Instant) -> bool {
+        self.4.lock().risked(now)
     }
 
     /// A keyframe of `bytes` wants room ([`Self::keyframe`]): at the governed window's own pace

@@ -2740,6 +2740,22 @@ fn feedback_carrying_decoded_reads_the_same_in_both_capacity_modes() {
     }
 }
 
+/// #1792: a loss reported while a keyframe given room is on its way is that room's, which a refusal
+/// answers: it raises no FEC.
+#[test]
+fn a_loss_while_a_keyframe_has_room_raises_no_fec() {
+    let base = std::time::Instant::now();
+    let fec = |room: bool| {
+        let governor = congestion::Governor::default();
+        governor.govern(8000.0);
+        assert!(!room || governor.keyframe(base, 145_000));
+        let mut control = Control::new(&rate(true), Arc::default(), true, governor);
+        answered_but(&mut control, 0, base, |i| i % 20 == 4);
+        control.fec.unwrap().overhead()
+    };
+    assert_eq!([fec(false), fec(true)], [0.25, 0.0]);
+}
+
 /// #1433 lab R3 (NVIDIA lab host, 2026-11-22): the hold's line reaches the ABR as video under the
 /// FEC its loss called for, kept as the level calms, never the share the floor leaves. At 1080p's
 /// floor that share was 3 %, and the rung read the line as 720p video for 37 s.

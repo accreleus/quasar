@@ -302,7 +302,11 @@ impl<'a> Control<'a> {
         self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
         let estimate = self.estimator.on_feedback(&fb, &mut self.log, now, path);
         // Before the estimate is fed: the encoder's share follows the level this loss sets.
-        if let (Some(fec), Some(loss)) = (self.fec.as_mut(), self.estimator.loss()) {
+        let loss = self
+            .estimator
+            .loss()
+            .filter(|_| !self.governor.keyframe_risked(now));
+        if let (Some(fec), Some(loss)) = (self.fec.as_mut(), loss) {
             let was = fec.overhead();
             fec.observe(loss, now);
             if fec.overhead() != was {
