@@ -622,6 +622,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     let lostOnThisConnection = 0;
     let pyroPendingDropsOnThisConnection = 0;
+    /** The picture is PyroWave, whose losses are not NACKed: an offer alone does not say so. */
+    let pyroPicture = false;
     // Amendment 85: the fragments FEC rebuilt on THIS connection, so a reconnect sums instead
     // of replacing the page's total (as `lostOnThisConnection` does for packets_lost).
     let repairedOnThisConnection = 0;
@@ -657,7 +659,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           cfg.canvas.dataset.streamW = String(c.width);
           cfg.canvas.dataset.streamH = String(c.height);
           presenter?.setFps?.(c.fps);
-          if (c.codec !== "pyrowave") {
+          pyroPicture = c.codec === "pyrowave";
+          if (!pyroPicture) {
             pyroStage?.leave();
             playout?.setFps(c.fps);
             stage?.config(c);
@@ -703,7 +706,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           // The count is this connection's own, from 0: a reconnect's must add, not replace.
           if (t === transport) {
             telemetry.addLost(fragments - lostOnThisConnection);
-            if (!pyroStage) nacked += fragments - lostOnThisConnection;
+            if (!pyroPicture) nacked += fragments - lostOnThisConnection;
           }
           lostOnThisConnection = fragments;
         },

@@ -1667,7 +1667,7 @@ describe("WebTransportMedia unreachable agent", () => {
 });
 
 describe("createWebTransportRuntime fallback", () => {
-  function setup(deps: Partial<WebTransportRuntimeDeps> = {}) {
+  function setup(deps: Partial<WebTransportRuntimeDeps> = {}, pyrowave?: boolean) {
     /** One per connection the runtime brought up; `sendInput` is what that capture sends with. */
     const captures: { sendInput: (m: InputMsg) => void; cleanup: ReturnType<typeof vi.fn>; engage: ReturnType<typeof vi.fn> }[] = [];
     const agent = new FakeAgent();
@@ -1679,6 +1679,7 @@ describe("createWebTransportRuntime fallback", () => {
       authToken: "auth",
       coords: COORDS,
       canvas: document.createElement("canvas"),
+      pyrowave,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -1829,9 +1830,9 @@ describe("createWebTransportRuntime fallback", () => {
       }
       return ran;
     }
-    async function up(rttMs = 20) {
+    async function up(rttMs = 20, make: () => ReturnType<typeof setup> = setup) {
       vi.useFakeTimers();
-      const s = setup();
+      const s = make();
       s.agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
       s.rt.start();
       await vi.advanceTimersByTimeAsync(10);
@@ -1859,6 +1860,16 @@ describe("createWebTransportRuntime fallback", () => {
       expect(ran).toBeLessThan(20_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: late/fills/lost (${SECOND}, ){6}${SECOND}$`)));
+      s.rt.destroy();
+    });
+
+    it("falls back on the standard codec of a session that offered PyroWave (#1446)", async () => {
+      const presenter: Presenter = { present: (f) => (f.close(), true), destroy: vi.fn(), device: {} as GPUDevice, presentTexture: () => true };
+      const s = await up(20, () => setup({ createPresenter: async () => presenter, warmPyroWave: async () => true }, true));
+      expect(s.agent.sent("hello")[0].pyrowave).toBe(true);
+      expect(await streamFor(s, 15_000, { swap: true, lose: true })).toBeLessThan(15_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();
     });
 
