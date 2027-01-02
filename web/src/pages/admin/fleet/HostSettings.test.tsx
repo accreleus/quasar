@@ -338,6 +338,63 @@ describe("HostSettings", () => {
     expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
   });
 
+  it("saves a live edit without restart confirmation when an existing restart override is unchanged", async () => {
+    vi.mocked(adminApi.getHostSettings).mockResolvedValue(settingsResponse({
+      resolved: { idle_timeout_secs: 1800, encoder: "nvenc", gop: 120 },
+      overrides: { encoder: "nvenc" },
+      effective: { encoder: "nvenc" },
+    }) as never);
+    vi.mocked(adminApi.updateHostSettings).mockResolvedValue({
+      resolved: { idle_timeout_secs: 900, encoder: "nvenc", gop: 120 },
+      overrides: { encoder: "nvenc", idle_timeout_secs: 900 },
+      restart_triggered: false,
+      effective: { encoder: "nvenc" },
+    } as never);
+    renderPage();
+    await screen.findByText("Idle timeout");
+    expect(screen.queryByText(/restart-class change is pending/)).toBeNull();
+    fireEvent.change(screen.getByRole("spinbutton", { name: "idle_timeout_secs" }), { target: { value: "900" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(adminApi.updateHostSettings).toHaveBeenCalledWith(
+      "token", "host-1", { encoder: "nvenc", idle_timeout_secs: 900 }, false,
+    ));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled());
+    expect(screen.queryByText(/restart-class change is pending/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save & restart" })).toBeNull();
+  });
+
+  it("treats an unsaved restart edit as a draft, not an unapplied saved setting", async () => {
+    vi.mocked(adminApi.getHostSettings).mockResolvedValue(settingsResponse({
+      resolved: { idle_timeout_secs: 1800, encoder: "nvenc", gop: 120 },
+      overrides: { encoder: "nvenc" },
+      effective: { encoder: "nvenc" },
+    }) as never);
+    renderPage();
+    await screen.findByText("Idle timeout");
+    const encoder = screen.getByRole("combobox", { name: "encoder" });
+    fireEvent.change(encoder, { target: { value: "software" } });
+    expect(screen.getByText(/1 restart-class change is pending/)).toBeTruthy();
+    expect(screen.queryByText(/A saved change hasn't reached the agent yet/)).toBeNull();
+    expect(screen.queryByText(/Restart pending/)).toBeNull();
+    fireEvent.change(encoder, { target: { value: "nvenc" } });
+    expect(screen.queryByText(/restart-class change is pending/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  });
+
+  it("keeps the warning for a genuinely unapplied saved restart override while editing", async () => {
+    vi.mocked(adminApi.getHostSettings).mockResolvedValue(settingsResponse({
+      resolved: { idle_timeout_secs: 1800, encoder: "nvenc", gop: 120 },
+      overrides: { encoder: "nvenc" },
+      effective: { encoder: "va" },
+    }) as never);
+    renderPage();
+    await screen.findByText("Idle timeout");
+    expect(screen.getByText(/A saved change hasn't reached the agent yet/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "encoder" }), { target: { value: "va" } });
+    expect(screen.getByText(/A saved change hasn't reached the agent yet/)).toBeTruthy();
+    expect(screen.getByText(/Restart pending/)).toBeTruthy();
+  });
+
   it("Discard on a host with persisted overrides reverts to the saved override, not the catalog default", async () => {
     vi.mocked(adminApi.getHostSettings).mockResolvedValue(settingsResponse({
       overrides: { idle_timeout_secs: 60 },
