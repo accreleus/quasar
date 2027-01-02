@@ -26,15 +26,19 @@ const (
 // SQL enforces and the machine depends on: a terminal attempt never changes
 // again, which is what makes a late report a no-op.
 type fakeStore struct {
-	mu       sync.Mutex
-	attempts map[string]*Attempt
-	sessions int
-	status   string
-	release  Release
-	requests map[string]string // request id → attempt id
-	nextReq  int
-	counts   int     // how many times the session count was read
-	actor    *string // hosts.recovery_actor_source_commit
+	mu        sync.Mutex
+	attempts  map[string]*Attempt
+	sessions  int
+	status    string
+	release   Release
+	requests  map[string]string // request id → attempt id
+	nextReq   int
+	counts    int     // how many times the session count was read
+	actor     *string // hosts.recovery_actor_source_commit
+	hostReads int
+	// respectCtx makes HostStatus fail when its context is already done,
+	// like the real store does.
+	respectCtx bool
 }
 
 func newFakeStore(a Attempt) *fakeStore {
@@ -63,10 +67,20 @@ func (f *fakeStore) setSessions(n int) {
 	f.mu.Unlock()
 }
 
-func (f *fakeStore) HostStatus(context.Context, string) (string, error) {
+func (f *fakeStore) HostStatus(ctx context.Context, _ string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.hostReads++
+	if f.respectCtx && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	return f.status, nil
+}
+
+func (f *fakeStore) hostStatusReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hostReads
 }
 
 func (f *fakeStore) NonTerminalSessions(context.Context, string) (int, error) {
@@ -881,5 +895,57 @@ func TestRestoredWithoutAPreviousDigestRecordsNothing(t *testing.T) {
 	r.Close()
 	if n := len(store.autoReverts()); n != 0 {
 		t.Fatalf("auto_revert rows = %d, want none", n)
+	}
+}
+
+// A sent attempt adopted after its deadline (a long control-plane outage, or a
+// database restored from a dump) still gets one short window to ask the host
+// what really happened instead of being marked unreachable at once.
+func TestAttemptAdoptedPastDeadlineStillAsksTheHost(t *testing.T) {
+	a := queuedAttempt(false)
+	a.State = AttemptPending
+	past := time.Now().Add(-time.Hour)
+	a.StartedAt = &past
+	store := newFakeStore(a)
+	store.respectCtx = true
+	agent := &fakeAgent{ack: Ack{OK: true}}
+	r := testRunner(store, agent.deps())
+	r.Deadline = 40 * time.Millisecond
+	defer r.Close()
+
+	r.Start(a)
+	waitFor(t, "the sent attempt to be driven under the grace window", func() bool {
+		return store.snapshot(a.ID).State == AttemptPending && store.hostStatusReads() == 1
+	})
+	time.Sleep(20 * time.Millisecond)
+	if got := store.snapshot(a.ID).State; got != AttemptPending {
+		t.Errorf("state = %q, want the sent attempt still open for the grace window", got)
+	}
+	if n := agent.sentCount(); n != 0 {
+		t.Errorf("release_apply sent %d times, want 0 for an already-sent attempt", n)
+	}
+}
+
+// An unsent attempt adopted past its deadline gets no grace: an old update must
+// not go out after a long outage, forced or not.
+func TestUnsentAttemptAdoptedPastDeadlineIsNotSent(t *testing.T) {
+	a := queuedAttempt(true)
+	past := time.Now().Add(-time.Hour)
+	a.StartedAt = &past
+	store := newFakeStore(a)
+	store.respectCtx = true
+	agent := &fakeAgent{ack: Ack{OK: true}}
+	r := testRunner(store, agent.deps())
+	r.Deadline = 40 * time.Millisecond
+	defer r.Close()
+
+	r.Start(a)
+	waitFor(t, "the unsent expired attempt to fail without being sent",
+		func() bool { return store.snapshot(a.ID).State == AttemptFailed })
+	if n := agent.sentCount(); n != 0 {
+		t.Errorf("release_apply sent %d times, want 0 for an unsent expired attempt", n)
+	}
+	if got := store.snapshot(a.ID).Reason; got == nil || *got != ReasonUpdaterUnreachable {
+		t.Errorf("reason = %v, want %q", got, ReasonUpdaterUnreachable)
 	}
 }

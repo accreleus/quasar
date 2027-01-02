@@ -188,15 +188,18 @@ export function useHostSettings(id: string | undefined) {
   // agent is not a pending-restart situation, just how the box is configured.
   const isStaleEffective = useCallback((k: ConfigKnob): boolean => {
     if (k.class !== "restart") return false;
-    if (!(k.key in overrides)) return false;
-    const ov = overrides[k.key];
+    if (!(k.key in savedOverrides)) return false;
+    const ov = savedOverrides[k.key];
     const target = ov === null ? resolved[k.key] : ov;
     const eff = effectiveValueOf(k);
     return eff !== undefined && eff !== target;
-  }, [overrides, resolved, effectiveValueOf]);
+  }, [savedOverrides, resolved, effectiveValueOf]);
 
   const hasStaleEffectiveKnob = knobs.some(isStaleEffective);
-  const dirtyRestartKnobs = knobs.filter((k) => k.class === "restart" && k.key in overrides);
+  // Null clears the override on PATCH; an absent saved key and a null draft
+  // therefore describe the same persisted state.
+  const dirtyRestartKnobs = knobs.filter((k) => k.class === "restart" && k.key in overrides &&
+    !Object.is(overrides[k.key] ?? undefined, savedOverrides[k.key] ?? undefined));
   const hasDirtyRestart = dirtyRestartKnobs.length > 0;
   // pending_restart is host-wide; hasStaleEffectiveKnob is the per-knob signal
   // that a saved change hasn't reached the agent yet — either means there's a
