@@ -18754,12 +18754,9 @@ mod tests {
 
     /// Drives a real `run_connection_loop` declined-adoption teardown with a 60 s heartbeat
     /// (so no heartbeat tick fires) where `k1` emits `Stopped` BEFORE unwinding its body,
-    /// forcing `prove_home_terminal` onto `pending_home_terminal`. Returns the elapsed time
-    /// from `k1` finishing its runner body to the control plane receiving `k1`'s proof.
-    async fn run_declined_pending_terminal_delivery(
-        backstop: Option<Duration>,
-        drop_signal: bool,
-    ) -> Duration {
+    /// forcing `prove_home_terminal` onto `pending_home_terminal`, and verifies causal
+    /// delivery order without a heartbeat tick.
+    async fn run_declined_pending_terminal_delivery(backstop: Option<Duration>, drop_signal: bool) {
         let _facts = crate::buildinfo::INSTALL_FACTS_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let actor = dir.path().join("actor.sock");
@@ -18928,11 +18925,10 @@ mod tests {
                 }
             }
 
-            // Now wait for k1's terminal proof and p1's `starting` with a tight 2 s read
-            // timeout (30x shorter than the 60 s heartbeat).
-            ws.get_ref()
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            // Wait for k1's terminal proof and p1's `starting` well ahead of the 60 s
+            // heartbeat so a missing wake/backstop times out without being sensitive to
+            // runner disk fsync or scheduler stalls.
+            ws.get_ref().set_read_timeout(Some(WAIT)).unwrap();
             let mut frames = Vec::new();
             let mut proof_received_at = None;
             let mut saw_p1_starting = false;
@@ -19036,34 +19032,28 @@ mod tests {
             retires[0].1 >= finished_at,
             "verified retire must run only after k1 finished unwinding"
         );
-        let latency = proof_received_at.saturating_duration_since(finished_at);
         assert!(
-            latency < Duration::from_millis(200),
-            "k1 terminal proof took {latency:?} after runner exit (expected < 200ms)"
+            proof_received_at >= retires[0].1,
+            "k1 terminal proof must arrive only after verified source retirement"
         );
         assert_eq!(started_rx.recv_timeout(WAIT).unwrap(), "p1");
         sessions.mgr.stop_all();
-        latency
     }
 
     // #1214 U1 (a) Primary path: when `prove_home_terminal` defers on `!runner_finished()`,
-    // the runner thread's last-act exit wake delivers the proof within 200 ms after runner
-    // exit with NO heartbeat tick and with the backstop timer disabled.
+    // the runner thread's last-act exit wake delivers the proof with NO heartbeat tick and
+    // with the backstop timer disabled.
     #[tokio::test(flavor = "multi_thread")]
     async fn pending_home_terminal_primary_wake_delivers_proof_without_heartbeat_or_backstop() {
-        let _ = run_declined_pending_terminal_delivery(None, false).await;
+        run_declined_pending_terminal_delivery(None, false).await;
     }
 
     // #1214 U1 (b) Missed signal: if the runner thread's last-act wake signal is dropped,
-    // the short bounded backstop retry still delivers the proof within 200 ms after runner
-    // exit with NO heartbeat tick.
+    // the bounded backstop retry still delivers the proof with NO heartbeat tick.
     #[tokio::test(flavor = "multi_thread")]
     async fn pending_home_terminal_backstop_delivers_proof_when_exit_signal_is_dropped() {
-        let _ = run_declined_pending_terminal_delivery(
-            Some(PENDING_HOME_TERMINAL_RETRY_INTERVAL),
-            true,
-        )
-        .await;
+        run_declined_pending_terminal_delivery(Some(PENDING_HOME_TERMINAL_RETRY_INTERVAL), true)
+            .await;
     }
 
     /// #1800: a runner thread that has marked its exit and not ended yet does not hold up the
@@ -19194,7 +19184,16 @@ mod tests {
         let second_due = mgr
             .next_pending_home_terminal_retry()
             .expect("backstop retry stays armed inside window");
-        assert!(second_due > first_due);
+        assert_eq!(
+            second_due.duration_since(first_due),
+            PENDING_HOME_TERMINAL_RETRY_INTERVAL,
+            "backstop retry step must match PENDING_HOME_TERMINAL_RETRY_INTERVAL"
+        );
+        assert!(
+            PENDING_HOME_TERMINAL_RETRY_INTERVAL <= Duration::from_millis(50),
+            "backstop retry interval {:?} must stay well below the 5 s heartbeat",
+            PENDING_HOME_TERMINAL_RETRY_INTERVAL
+        );
 
         // Past the retry window, the backstop disarms so the 5 s heartbeat takes over.
         let past_window = first_due + PENDING_HOME_TERMINAL_RETRY_WINDOW + Duration::from_secs(1);
@@ -19207,6 +19206,74 @@ mod tests {
         assert!(
             mgr.running["p0"].pending_home_terminal.is_some(),
             "pending terminal remains queued for the 5 s heartbeat last resort"
+        );
+        mgr.stop_all();
+    }
+
+    // #1965: on a controlled clock, once the runner exits, the very next scheduled backstop
+    // tick proves and delivers the pending home terminal immediately without waiting for the
+    // retry window or a heartbeat.
+    #[test]
+    fn pending_home_terminal_backstop_delivers_on_the_first_due_tick_after_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            dir.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("p0").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+
+        assert!(mgr
+            .prove_home_terminal(
+                "p0",
+                SessionEvent::Stopped {
+                    bytes_used: None,
+                    detail: None,
+                },
+                None,
+            )
+            .is_none());
+        let first_due = mgr
+            .next_pending_home_terminal_retry()
+            .expect("backstop retry must be armed");
+        assert!(mgr.flush_pending_home_terminals_due(first_due).is_empty());
+        let second_due = mgr
+            .next_pending_home_terminal_retry()
+            .expect("backstop retry stays armed while runner is live");
+        assert_eq!(
+            second_due.duration_since(first_due),
+            PENDING_HOME_TERMINAL_RETRY_INTERVAL
+        );
+
+        // Stop the runner and wait until it has exited.
+        mgr.running["p0"].stop.store(true, Ordering::Relaxed);
+        wait_for_finished_thread(&mgr, "p0");
+
+        // Before `second_due`, the timer has not come due yet.
+        assert!(mgr
+            .flush_pending_home_terminals_due(second_due - Duration::from_millis(1))
+            .is_empty());
+        // On `second_due`, the first due tick delivers the proof and disarms the backstop.
+        let delivered = mgr.flush_pending_home_terminals_due(second_due);
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(
+            &delivered[0],
+            AgentMsg::SessionState {
+                session_id,
+                state,
+                ..
+            } if session_id == "p0" && state == "stopped"
+        ));
+        assert_eq!(mgr.next_pending_home_terminal_retry(), None);
+        assert_eq!(
+            mgr.home_cleanup.as_ref().unwrap().state("p0"),
+            Some(crate::home_cleanup::TerminalKind::Stopped)
         );
         mgr.stop_all();
     }
