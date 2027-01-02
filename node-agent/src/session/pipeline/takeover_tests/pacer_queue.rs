@@ -673,18 +673,34 @@ impl Run<'_> {
                  or the {leak_ms} ms leak line allows"
             ));
         }
+        let mut contested = 0usize;
         for &f in &bursts {
+            let first_rtx = repairs(f).next().unwrap();
             let order: Vec<usize> = repairs(f).map(|j| first_out(j).1).collect();
             if !order.is_sorted() {
                 return Err(format!(
                     "{moved}: repairs after frame {f} left out of arrival order"
                 ));
             }
-            if order[0] > self.out[f].last().unwrap().1 {
-                return Err(format!(
-                    "{moved}: repairs after frame {f} left after all of its media (queued behind it)"
-                ));
+            let (media_left, media_seq) = *self.out[f].last().unwrap();
+            // Judge repair-leads-media only when the tick that popped frame `f`'s last
+            // media packet ran after `first_rtx` had entered `rtpgccbwe`'s lock (#1971):
+            // on one-packet frames into an idle pacer (`sub-packet-1000`/`500`), a 5 ms
+            // tick can legitimately drain that lone packet between `src.push(frame)` and
+            // `src.push(first_rtx)`.
+            if self.ticks[tick_of(media_left)].at > self.queued[first_rtx] {
+                contested += 1;
+                if order[0] > media_seq {
+                    return Err(format!(
+                        "{moved}: repairs after frame {f} left after all of its media (queued behind it)"
+                    ));
+                }
             }
+        }
+        if !bursts.is_empty() && contested == 0 {
+            return Err(format!(
+                "{moved}: no repair burst met queued media from its frame"
+            ));
         }
         if let (Some(limits), false) = (&arm.burst, bursts.is_empty()) {
             // The arm's premise: a leak would send past the budget and hide the split.
