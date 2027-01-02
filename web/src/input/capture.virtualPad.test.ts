@@ -159,7 +159,7 @@ describe("page hidden", () => {
   };
   afterEach(() => delete (document as unknown as { hidden?: boolean }).hidden);
 
-  it.each(["visibility", "pagehide"] as const)("%s: a held virtual pad is released at once, rAF or not", (how) => {
+  it.each(["visibility", "pagehide"] as const)("%s: a held virtual pad is released at once, poll or not", (how) => {
     harness.setVirtualPad(pressA());
     poll();
     sent.length = 0;
